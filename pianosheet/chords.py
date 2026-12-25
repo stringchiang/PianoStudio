@@ -61,8 +61,10 @@ QUALITY_TABLE: dict[str, tuple[tuple[int, ...], str]] = {
 }
 
 BASS_DEGREES: dict[str, int] = {
-    "1": 0, "b2": 1, "2": 2, "#2": 3, "b3": 3, "3": 4, "4": 5, "#4": 6,
-    "b5": 6, "5": 7, "#5": 8, "b6": 8, "6": 9, "bb7": 9, "b7": 10, "7": 11,
+    "1": 0, "#1": 1, "b2": 1, "2": 2, "bb3": 2, "#2": 3, "b3": 3, "3": 4,
+    "b4": 4, "4": 5, "#4": 6, "b5": 6, "5": 7, "bb6": 7, "#5": 8, "b6": 8,
+    "6": 9, "bb7": 9, "#6": 10, "b7": 10, "7": 11,
+    "9": 2, "b9": 1, "#9": 3, "11": 5, "#11": 6, "13": 9, "b13": 8,
 }
 
 MAJOR_DEG = (0, 2, 4, 5, 7, 9, 11)
@@ -82,7 +84,18 @@ NATURAL_SPELL = {
     7: ("G", 0), 9: ("A", 0), 11: ("B", 0),
 }
 
-_HARTE_RE = re.compile(r"^([A-G][#b]?)(?::([^/]+))?(?:/(.+))?$")
+_PITCH_NAME_RE = re.compile(r"^([A-G])([#b]{0,2})$")
+_HARTE_RE = re.compile(r"^([A-G][#b]{0,2})(?::([^/]+))?(?:/(.+))?$")
+
+
+def parse_pitch_name_pc(name: str) -> int:
+    """Parse 0–2 accidental pitch name (e.g. 'A', 'Bb', 'Bbb', 'F##') into pitch class 0..11."""
+    m = _PITCH_NAME_RE.match((name or "").strip())
+    if not m:
+        raise PianoSheetError(f"Invalid pitch name: {name!r}")
+    step, acc = m.group(1), m.group(2)
+    alter = acc.count("#") - acc.count("b")
+    return (NAT_PC[step] + alter) % 12
 
 
 def _format_pitch_name(step: str, alter: int) -> str:
@@ -155,11 +168,13 @@ def spell_midi_in_key(midi: int, tonic: str, mode: str) -> tuple[str, int, int]:
 
 
 def respell_root_in_key(root_name: str, tonic: str, mode: str) -> str:
-    """Respell chord root enharmonically if its alternative name is diatonic."""
+    """Respell chord root enharmonically if double-accidental or alternative name is diatonic."""
     _, in_key = diatonic_map(tonic, mode)
     if root_name in in_key:
         return root_name
-    pc = ROOTS[root_name]
+    pc = parse_pitch_name_pc(root_name)
+    if len(root_name) > 2:
+        return spell_pc_name_in_key(pc, tonic, mode)
     for alt_name, alt_pc in ROOTS.items():
         if alt_pc == pc and len(alt_name) <= 2 and alt_name in in_key:
             return alt_name
@@ -167,7 +182,7 @@ def respell_root_in_key(root_name: str, tonic: str, mode: str) -> str:
 
 
 def parse_harte_chord(symbol: str, key_tonic: str = "C", key_mode: str = "major") -> ParsedChord:
-    """Parse Harte chord labels including inversions (e.g. 'C#:min/5', 'F:maj/2', 'A:sus4(b7)')."""
+    """Parse Harte chord labels including inversions and double accidentals (e.g. 'Bbb:maj6', 'C#:min/5')."""
     raw = (symbol or "").strip()
     if not raw or raw in {"N", "X", "?"}:
         return ParsedChord(
@@ -185,9 +200,10 @@ def parse_harte_chord(symbol: str, key_tonic: str = "C", key_mode: str = "major"
     if not m:
         raise PianoSheetError(f"Unrecognized Harte chord label: {raw!r}")
     root_name, qual_raw, bass_raw = m.group(1), (m.group(2) or ""), m.group(3)
-    if root_name not in ROOTS:
-        raise PianoSheetError(f"Invalid chord root {root_name!r} in {raw!r}")
-    root_pc = ROOTS[root_name]
+    root_pc = parse_pitch_name_pc(root_name)
+    # Normalize theoretical double-flat/double-sharp roots (e.g. Bbb -> A) for clean sheet display
+    if len(root_name) > 2:
+        root_name = spell_pc_name_in_key(root_pc, key_tonic, key_mode)
 
     quality = qual_raw.strip()
     if quality in QUALITY_TABLE:
@@ -217,10 +233,10 @@ def parse_harte_chord(symbol: str, key_tonic: str = "C", key_mode: str = "major"
             bass_pc = (root_pc + BASS_DEGREES[b]) % 12
             if bass_pc != root_pc:
                 bass_name = spell_pc_name_in_key(bass_pc, key_tonic, key_mode)
-        elif b in ROOTS:
-            bass_pc = ROOTS[b]
+        elif _PITCH_NAME_RE.match(b):
+            bass_pc = parse_pitch_name_pc(b)
             if bass_pc != root_pc:
-                bass_name = b
+                bass_name = spell_pc_name_in_key(bass_pc, key_tonic, key_mode) if len(b) > 2 else b
         else:
             raise PianoSheetError(f"Invalid chord bass token {b!r} in {raw!r}")
 

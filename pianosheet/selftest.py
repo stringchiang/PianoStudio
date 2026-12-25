@@ -47,6 +47,21 @@ def _test_1_harte_parser() -> str:
     assert cs_gs.bass_pc == 8 and spell_pc_name_in_key(cs_gs.bass_pc, "A", "major") == "G#", cs_gs
     f_g = parse_harte_chord("F:maj/2", key_tonic="C", key_mode="major")
     assert f_g.bass_pc == 7 and f_g.bass_name == "G", f_g
+    # Double-flat / double-sharp regression checks (taeyang-nun-ko-ib Bbb:maj6)
+    bbb = parse_harte_chord("Bbb:maj6", key_tonic="C", key_mode="major")
+    assert bbb.root_pc == 9 and bbb.root_name == "A" and bbb.music21_kind == "major-sixth", bbb
+    fss = parse_harte_chord("F##:min/5", key_tonic="A", key_mode="major")
+    assert fss.root_pc == 7 and fss.bass_pc == 2, fss
+    ebb = parse_harte_chord("Ebb:7/b7", key_tonic="C", key_mode="major")
+    assert ebb.root_pc == 2 and ebb.bass_pc == 0, ebb
+    for sym in (
+        "A:min", "A:min7", "Ab:maj", "Bb:min", "Bbb:maj6", "C:7/b7", "C:maj",
+        "C:maj/5", "Db:maj", "Db:maj/5", "E:7", "E:maj", "E:maj/3", "F:maj",
+        "F:maj7/3", "F:min", "F:min/5", "F:min/b3", "F:min6", "F:min7/b3",
+        "G:maj/3", "Gb:maj", "Gb:min6",
+    ):
+        p = parse_harte_chord(sym, key_tonic="C", key_mode="major")
+        assert not p.is_rest and p.root_pc in range(12) and p.bass_pc in range(12), p
     # Mutation: invalid chord label must raise
     raised = False
     try:
@@ -54,7 +69,7 @@ def _test_1_harte_parser() -> str:
     except Exception:
         raised = True
     assert raised, "Parser failed to reject invalid chord label"
-    return f"{len(ALL_SS2_LABELS)}/51 labels parsed + slash bass verified + invalid rejected"
+    return f"{len(ALL_SS2_LABELS)}/51 + double-accidental + 23 taeyang labels parsed + invalid rejected"
 
 
 def _test_2_zero_spurious_naturals() -> str:
@@ -250,6 +265,47 @@ def _test_6_e2e_synthetic_and_determinism() -> str:
     return "e2e title/ties/round-trip PASS + violations=0 + deterministic JSON/MD"
 
 
+def _test_7_mixed_meter() -> str:
+    measures = [
+        MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "verse"),
+        MeasureInfo(1, 2.0, 3.0, 16, 24, 0, 0, 2, 4, "chorus"),
+        MeasureInfo(2, 3.0, 5.0, 24, 40, 0, 0, 4, 4, "chorus"),
+    ]
+    bp = SongBlueprint(
+        song_id="mixed-meter",
+        title="Mixed Meter Test",
+        audio_path=None,
+        bpm=120.0,
+        meter_num=4,
+        meter_den=4,
+        key_tonic="C",
+        key_mode="major",
+        measures=measures,
+        vocal_notes=[
+            ScoreNote(0, 16, 60, staff="Vocal"),
+            ScoreNote(16, 24, 64, staff="Vocal"),
+            ScoreNote(24, 40, 67, staff="Vocal"),
+        ],
+        ins_notes=[],
+        chords=[
+            ChordEvent(0, 0, parse_harte_chord("C:maj"), "C", None),
+            ChordEvent(16, 1, parse_harte_chord("Bbb:maj6", "C", "major"), "A", None),
+            ChordEvent(24, 2, parse_harte_chord("G:maj"), "G", None),
+        ],
+        sections=[SectionMarker(0, "Verse"), SectionMarker(1, "Chorus")],
+    )
+    score, logical = build_leadsheet_score(bp)
+    with tempfile.TemporaryDirectory() as td:
+        xml = Path(td) / "mm.musicxml"
+        mid = Path(td) / "mm.mid"
+        export_musicxml_and_midi(score, xml, mid)
+        txt = xml.read_text(encoding="utf-8")
+        assert "<beats>2</beats>" in txt, "Missing mid-song 2/4 time signature"
+        rt = verify_roundtrip(xml, mid, logical, bpm=120.0)
+        assert rt["ok"], rt
+    return "4/4 -> 2/4 -> 4/4 MusicXML/MIDI round-trip PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Harte parser", _test_1_harte_parser),
@@ -258,6 +314,7 @@ def run_self_test() -> int:
         ("4 Accompaniment & playability", _test_4_arrange_and_playability),
         ("5 Sync shift math", _test_5_sync_shift_math),
         ("6 E2E synthetic & determinism", _test_6_e2e_synthetic_and_determinism),
+        ("7 Mixed meter 4/4->2/4->4/4", _test_7_mixed_meter),
     ]
     passed = 0
     for name, fn in tests:

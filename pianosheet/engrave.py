@@ -211,13 +211,17 @@ def build_leadsheet_score(bp: SongBlueprint, include_intro_ins: bool = True):
     part = stream.Part(partName="Melody")
     part.partAbbreviation = "Mel."
 
+    prev_ts: str | None = None
     for k, m in enumerate(bp.measures):
         mm = stream.Measure(number=k + 1)
+        ts_str = f"{m.meter_num}/{m.meter_den}"
         if k == 0:
             mm.insert(0.0, clef.TrebleClef())
-            mm.insert(0.0, meter.TimeSignature(f"{bp.meter_num}/{bp.meter_den}"))
             mm.insert(0.0, _build_key_obj(bp.key_tonic, bp.key_mode))
             mm.insert(0.0, tempo.MetronomeMark(number=max(30, round(bp.bpm))))
+        if ts_str != prev_ts:
+            mm.insert(0.0, meter.TimeSignature(ts_str))
+            prev_ts = ts_str
         if m.index in sections_by_m:
             mm.insert(0.0, expressions.RehearsalMark(sections_by_m[m.index]))
         _fill_measure_notes(mm, frags_by_m.get(m.index, []), m)
@@ -260,17 +264,21 @@ def build_piano_vocal_score(bp: SongBlueprint, accomp_notes: list[ScoreNote]):
     s_lh.partAbbreviation = "Pno."
     s_lh.insert(0, instrument.Piano())
 
+    prev_ts: str | None = None
     for k, m in enumerate(bp.measures):
         mv = stream.Measure(number=k + 1)
         mr = stream.Measure(number=k + 1)
         ml = stream.Measure(number=k + 1)
+        ts_str = f"{m.meter_num}/{m.meter_den}"
         if k == 0:
-            ts_str = f"{bp.meter_num}/{bp.meter_den}"
             for target, cl in ((mv, clef.TrebleClef()), (mr, clef.TrebleClef()), (ml, clef.BassClef())):
                 target.insert(0.0, cl)
-                target.insert(0.0, meter.TimeSignature(ts_str))
                 target.insert(0.0, _build_key_obj(bp.key_tonic, bp.key_mode))
             mv.insert(0.0, tempo.MetronomeMark(number=max(30, round(bp.bpm))))
+        if ts_str != prev_ts:
+            for target in (mv, mr, ml):
+                target.insert(0.0, meter.TimeSignature(ts_str))
+            prev_ts = ts_str
         if m.index in sections_by_m:
             mv.insert(0.0, expressions.RehearsalMark(sections_by_m[m.index]))
 
@@ -321,16 +329,20 @@ def build_piano_solo_score(bp: SongBlueprint, piano_notes: list[ScoreNote]):
     s_lh.partAbbreviation = "Pno."
     s_lh.insert(0, instrument.Piano())
 
+    prev_ts: str | None = None
     for k, m in enumerate(bp.measures):
         mr = stream.Measure(number=k + 1)
         ml = stream.Measure(number=k + 1)
+        ts_str = f"{m.meter_num}/{m.meter_den}"
         if k == 0:
-            ts_str = f"{bp.meter_num}/{bp.meter_den}"
             for target, cl in ((mr, clef.TrebleClef()), (ml, clef.BassClef())):
                 target.insert(0.0, cl)
-                target.insert(0.0, meter.TimeSignature(ts_str))
                 target.insert(0.0, _build_key_obj(bp.key_tonic, bp.key_mode))
             mr.insert(0.0, tempo.MetronomeMark(number=max(30, round(bp.bpm))))
+        if ts_str != prev_ts:
+            for target in (mr, ml):
+                target.insert(0.0, meter.TimeSignature(ts_str))
+            prev_ts = ts_str
         if m.index in sections_by_m:
             mr.insert(0.0, expressions.RehearsalMark(sections_by_m[m.index]))
 

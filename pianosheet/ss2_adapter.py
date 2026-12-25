@@ -250,6 +250,16 @@ def load_blueprint_from_ss2(
         s_end = int(round(float(rm["score_end"]) * 16))
         lead_r = int(round(float(rm.get("leading_rest", 0.0)) * 16))
         trail_r = int(round(float(rm.get("trailing_rest", 0.0)) * 16))
+        bar_slots = max(1, s_end - s_start)
+        primary_slots = meter_num * (16 // max(1, meter_den))
+        if bar_slots == primary_slots:
+            m_num, m_den = meter_num, meter_den
+        elif bar_slots % 4 == 0:
+            m_num, m_den = bar_slots // 4, 4
+        elif bar_slots % 2 == 0:
+            m_num, m_den = bar_slots // 2, 8
+        else:
+            m_num, m_den = bar_slots, 16
         label = _best_structure(s, e, structs)
         m_info = MeasureInfo(
             index=idx,
@@ -259,8 +269,8 @@ def load_blueprint_from_ss2(
             slot_end=max(s_start + 1, s_end),
             leading_rest_slots=max(0, lead_r),
             trailing_rest_slots=max(0, trail_r),
-            meter_num=meter_num,
-            meter_den=meter_den,
+            meter_num=m_num,
+            meter_den=m_den,
             structure=label,
         )
         measures.append(m_info)

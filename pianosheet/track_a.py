@@ -183,6 +183,7 @@ def build_track_a_from_notes(
     report = {
         "song_id": bp.song_id,
         "title": bp.title,
+        "audio_path": str(bp.audio_path) if bp.audio_path else None,
         "grid_source": grid_source,
         "key": f"{bp.key_tonic} {bp.key_mode}",
         "key_margin": key_margin,

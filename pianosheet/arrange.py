@@ -342,6 +342,9 @@ def _enforce_non_overlap_per_pitch(notes: list[ScoreNote]) -> list[ScoreNote]:
 def check_playability(
     notes: list[ScoreNote],
     max_lh_notes: int = LH_MAX_NOTES,
+    max_rh_notes: int = RH_MAX_NOTES,
+    max_rh_span: int = RH_MAX_SPAN,
+    max_lh_span: int = LH_MAX_SPAN,
 ) -> list[dict]:
     """Independent playability violation checker for RH/LH ScoreNotes."""
     violations: list[dict] = []
@@ -355,8 +358,8 @@ def check_playability(
             groups.setdefault((n.staff, n.slot_on), []).append(n.midi)
 
     for (staff, slot), midis in sorted(groups.items()):
-        limit = RH_MAX_NOTES if staff == "RH" else max_lh_notes
-        span_lim = RH_MAX_SPAN if staff == "RH" else LH_MAX_SPAN
+        limit = max_rh_notes if staff == "RH" else max_lh_notes
+        span_lim = max_rh_span if staff == "RH" else max_lh_span
         if len(midis) > limit:
             violations.append({"kind": f"{staff.lower()}_count", "slot": slot, "detail": f"{len(midis)} > {limit}"})
         if max(midis) - min(midis) > span_lim:

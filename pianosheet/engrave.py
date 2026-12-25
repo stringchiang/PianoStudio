@@ -27,6 +27,8 @@ class NoteFragment:
     spelling: tuple[str, int, int] | None
     tie_type: str | None  # None | "start" | "continue" | "stop"
     voice: int = 1
+    fingering: int | None = None
+    staff: str = "RH"
 
 
 def _split_notes_across_measures(
@@ -62,14 +64,19 @@ def _split_notes_across_measures(
                 t_type = "stop"
             else:
                 t_type = "continue"
+            # Attach fingering only on initial onset fragment (not tied continuations)
+            frag_fing = nt.fingering if t_type in (None, "start") else None
             by_measure.setdefault(m_idx, []).append(
-                NoteFragment(m_idx, a, b, nt.midi, nt.velocity, sp, t_type, voice=nt.voice)
+                NoteFragment(
+                    m_idx, a, b, nt.midi, nt.velocity, sp, t_type,
+                    voice=nt.voice, fingering=frag_fing, staff=nt.staff,
+                )
             )
     return by_measure
 
 
 def _make_m21_element(frags: list[NoteFragment], ql: float):
-    from music21 import note, tie  # type: ignore
+    from music21 import articulations, note, tie  # type: ignore
     from music21.chord import Chord  # type: ignore
 
     if len(frags) == 1:
@@ -78,6 +85,10 @@ def _make_m21_element(frags: list[NoteFragment], ql: float):
         el.volume.velocity = max(1, min(127, f.velocity))
         if f.tie_type is not None:
             el.tie = tie.Tie(f.tie_type)
+        if f.fingering is not None:
+            fing = articulations.Fingering(str(f.fingering))
+            fing.placement = "above" if f.staff == "RH" else "below"
+            el.articulations.append(fing)
         return el
 
     # Deduplicate same MIDI pitch inside a chord
@@ -100,6 +111,13 @@ def _make_m21_element(frags: list[NoteFragment], ql: float):
         for n_el, f in zip(ch.notes, ordered):
             if f.tie_type is not None:
                 n_el.tie = tie.Tie(f.tie_type)
+    if any(f.fingering is not None for f in ordered):
+        placement = "above" if ordered[0].staff == "RH" else "below"
+        for f in ordered:
+            if f.fingering is not None:
+                fing = articulations.Fingering(str(f.fingering))
+                fing.placement = placement
+                ch.articulations.append(fing)
     return ch
 
 

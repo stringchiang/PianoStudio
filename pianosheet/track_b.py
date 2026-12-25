@@ -169,6 +169,7 @@ def build_track_b_from_blueprint(
     report = {
         "song_id": bp.song_id,
         "title": bp.title,
+        "audio_path": str(bp.audio_path) if bp.audio_path else None,
         "key": f"{bp.key_tonic} {bp.key_mode}",
         "meter": f"{bp.meter_num}/{bp.meter_den}",
         "bpm": round(bp.bpm),

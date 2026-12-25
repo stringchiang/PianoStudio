@@ -57,6 +57,7 @@
   let activeKeyMode = "original"; // original | c_am
   let activeFingering = false;
   let variantBusy = false;
+  let pendingVariantRefresh = false;
   let previewMode = "osmd"; // "osmd" | "pdf"
   let prevDoneCount = 0;
   let pollTimer = null;
@@ -574,8 +575,12 @@
       renderViewer();
       return;
     }
-    if (variantBusy) return;
+    if (variantBusy) {
+      pendingVariantRefresh = true;
+      return;
+    }
     variantBusy = true;
+    pendingVariantRefresh = false;
     setVariantStatus("正在產生簡化譜 / 指法 (約 5–10 秒)...");
     try {
       const resp = await fetch("/api/variants/generate", {
@@ -601,6 +606,11 @@
       setVariantStatus(`產生失敗：${err.message}`, true);
     } finally {
       variantBusy = false;
+      if (pendingVariantRefresh) {
+        pendingVariantRefresh = false;
+        const latestSong = songs.find((s) => s.song_id === activeSongId);
+        if (latestSong) ensureAndRenderVariant(latestSong);
+      }
     }
   }
 
@@ -611,7 +621,7 @@
         if (!song || btn.disabled) return;
         activeProfile = btn.dataset.profile;
         activeFingering = activeProfile !== "original";
-        activeViewKey = "a_piano";
+        activeViewKey = song.has_track_a ? "a_piano" : "variant_solo";
         renderVariantToolbar(song);
         ensureAndRenderVariant(song);
       });
@@ -622,6 +632,7 @@
       const song = songs.find((s) => s.song_id === activeSongId);
       if (!song) return;
       activeKeyMode = btn.dataset.key;
+      if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
       renderVariantToolbar(song);
       ensureAndRenderVariant(song);
     });
@@ -631,13 +642,17 @@
       const song = songs.find((s) => s.song_id === activeSongId);
       if (!song) return;
       activeFingering = fingeringCheck.checked;
+      if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
       ensureAndRenderVariant(song);
     });
   }
 
   function renderVariantToolbar(song) {
     if (!variantToolbar) return;
-    const show = activeViewKey === "a_piano" || (!song.has_track_a && song.has_track_b);
+    const show =
+      activeViewKey === "a_piano" ||
+      activeViewKey === "variant_solo" ||
+      (!song.has_track_a && song.has_track_b);
     variantToolbar.classList.toggle("hidden", !show);
     if (!show) return;
     const needsA = new Set(["original", "accomp_novice", "accomp_beginner"]);
@@ -671,12 +686,15 @@
 
     const views = [];
     if (song.track_a) views.push({ key: "a_piano", label: "Track A 原曲鋼琴 / 簡化譜" });
+    if (!song.track_a && song.track_b) {
+      views.push({ key: "variant_solo", label: "初學者獨奏譜" });
+    }
     if (song.track_b) views.push({ key: "b_piano", label: "Track B Piano-Vocal" });
     if (song.track_b && song.track_b.urls.leadsheet_pdf) {
       views.push({ key: "b_leadsheet", label: "Track B Lead Sheet" });
     }
     if (!views.some((v) => v.key === activeViewKey)) {
-      activeViewKey = views[0]?.key || null;
+      activeViewKey = song.track_a ? "a_piano" : "b_piano";
     }
 
     viewTabs.innerHTML = views
@@ -688,6 +706,11 @@
     viewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeViewKey = btn.dataset.view;
+        if (activeViewKey === "variant_solo") {
+          renderVariantToolbar(song);
+          ensureAndRenderVariant(song);
+          return;
+        }
         renderViewer();
       });
     });
@@ -696,7 +719,7 @@
 
     const vkey = makeVariantKey(activeProfile, activeKeyMode, activeFingering);
     const useVariant =
-      activeViewKey === "a_piano" &&
+      (activeViewKey === "a_piano" || activeViewKey === "variant_solo") &&
       vkey !== "original__original__f0" &&
       song.variants &&
       song.variants[vkey];

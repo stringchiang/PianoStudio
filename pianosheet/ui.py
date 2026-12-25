@@ -68,7 +68,9 @@ def _safe_result_path(track_key: str, song_id: str, filename: str, results_root:
     sub = TRACK_DIR_MAP.get(track_key)
     if not sub:
         return None
-    if not song_id or not filename or "/" in song_id or "\\" in song_id or ".." in song_id:
+    if not song_id or not filename or "\x00" in song_id or "\x00" in filename:
+        return None
+    if "/" in song_id or "\\" in song_id or ".." in song_id:
         return None
     if "/" in filename or "\\" in filename or ".." in filename:
         return None
@@ -148,7 +150,7 @@ def _safe_variant_path(
     results_root: Path,
 ) -> Path | None:
     for seg in (song_id, variant_key, filename):
-        if not seg or "/" in seg or "\\" in seg or ".." in seg:
+        if not seg or "\x00" in seg or "/" in seg or "\\" in seg or ".." in seg:
             return None
     base = (results_root / "v2-variants").resolve()
     target = (base / song_id / variant_key / filename).resolve()
@@ -691,7 +693,7 @@ def create_app(
             key_mode = str(payload.get("key_mode") or "original").strip()
             fing_raw = payload.get("fingering")
             force = bool(payload.get("force", False))
-            if not song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
+            if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
                 return _json_response({"error": f"Invalid song_id: {song_id!r}"}, status=400)
             if profile not in PROFILES:
                 return _json_response({"error": f"Unsupported profile: {profile!r}"}, status=400)

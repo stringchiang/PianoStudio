@@ -231,22 +231,23 @@ def simplify_accomp(
         raw_staff = [n for n in hand_notes if n.staff == staff]
         if not raw_staff:
             continue
-        # For exact-grid priority: keep on-grid notes when present; snap near-grid only if empty
+        # For exact-grid priority: keep on-grid notes first.
+        # For step=4 (novice), group off-grid chords by original slot_on and snap whole chord together.
+        # For step=2 (beginner), drop odd 16th passing fills instead of promoting them.
         on_grid: dict[int, list[ScoreNote]] = {}
-        off_grid: list[ScoreNote] = []
+        off_grid_by_on: dict[int, list[ScoreNote]] = {}
         for nt in raw_staff:
             if nt.slot_on % step == 0 and 0 <= nt.slot_on < max_slot:
                 on_grid.setdefault(nt.slot_on, []).append(nt)
-            else:
-                off_grid.append(nt)
-        for nt in off_grid:
-            if nt.slot_on % step == 0:
-                continue
-            lo = (nt.slot_on // step) * step
-            hi = lo + step
-            cand = lo if (nt.slot_on - lo) <= (hi - nt.slot_on) else hi
-            if 0 <= cand < max_slot and cand not in on_grid and abs(cand - nt.slot_on) <= 1:
-                on_grid.setdefault(cand, []).append(nt)
+            elif step == 4:
+                off_grid_by_on.setdefault(nt.slot_on, []).append(nt)
+        if step == 4:
+            for orig_on in sorted(off_grid_by_on):
+                lo = (orig_on // step) * step
+                hi = lo + step
+                cand = lo if (orig_on - lo) <= (hi - orig_on) else hi
+                if 0 <= cand < max_slot and cand not in on_grid and abs(cand - orig_on) <= 1:
+                    on_grid[cand] = list(off_grid_by_on[orig_on])
 
         onsets = sorted(on_grid)
         for i, s_on in enumerate(onsets):
@@ -438,9 +439,15 @@ def simplify_solo(
                 continue
             bass_pc = sl.chord.bass_pc if sl.chord.bass_pc >= 0 else sl.chord.root_pc
             root_midi = _place_bass_pc(bass_pc, bass_ceiling)
-            fifth_midi = root_midi + 7
-            if fifth_midi > min_rh - 1:
-                fifth_midi = root_midi
+            # Pick alternating upper chord tone from chord root+intervals (not bass_pc + 7)
+            chord_pcs = {(sl.chord.root_pc + iv) % 12 for iv in (sl.chord.intervals or (0, 7))}
+            fifth_midi = root_midi
+            preferred_pcs = [(sl.chord.root_pc + 7) % 12, sl.chord.root_pc % 12]
+            for cand_pc in preferred_pcs + sorted(chord_pcs):
+                delta = (cand_pc - (root_midi % 12)) % 12
+                if 1 <= delta <= 7 and (root_midi + delta) <= min_rh - 2:
+                    fifth_midi = root_midi + delta
+                    break
             sec = (sl.structure or "").strip().lower()
 
             if level == "novice":
@@ -618,6 +625,14 @@ def resolve_song_sources(
     }
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    import os
+
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
 def _render_variant_proofread(report: dict) -> str:
     lines = [
         f"# proofread.md — {report['title']} ({report['variant_key']})",
@@ -712,7 +727,19 @@ def generate_variant(
     var_dir = v_base / song_id / variant_key
     rep_file = var_dir / "report.json"
     pdf_file = var_dir / f"{song_id}.piano.pdf"
-    if rep_file.is_file() and not force and (no_pdf or pdf_file.is_file()):
+    wav_file = var_dir / f"{song_id}.piano.wav"
+    xml_file = var_dir / f"{song_id}.piano.musicxml"
+    mid_file = var_dir / f"{song_id}.piano.mid"
+    sm_file = var_dir / "sync_map.json"
+    cache_ok = (
+        rep_file.is_file()
+        and sm_file.is_file()
+        and xml_file.is_file()
+        and mid_file.is_file()
+        and (no_pdf or pdf_file.is_file())
+        and (no_wav or wav_file.is_file())
+    )
+    if cache_ok and not force:
         cached_rep = json.loads(rep_file.read_text(encoding="utf-8"))
         cached_rep["cached"] = True
         cached_rep["out_dir"] = str(var_dir)
@@ -910,13 +937,13 @@ def generate_variant(
         "cached": False,
         "aliased_track_a": False,
     }
-    rep_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(rep_file, json.dumps(report, ensure_ascii=False, indent=2))
     shift_s = float(outputs.get("compare_wav", {}).get("shift_s", 0.0) or 0.0)
-    (var_dir / "sync_map.json").write_text(
+    _atomic_write_text(
+        var_dir / "sync_map.json",
         json.dumps(build_sync_map(bp.measures, bp.bpm, shift_s), ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
-    (var_dir / "proofread.md").write_text(_render_variant_proofread(report), encoding="utf-8")
+    _atomic_write_text(var_dir / "proofread.md", _render_variant_proofread(report))
     report["out_dir"] = str(var_dir)
     return report
 

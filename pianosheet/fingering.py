@@ -262,11 +262,15 @@ def _assign_hand(hand_notes: list[ScoreNote], staff: str) -> None:
         active = [n for n in active if n.slot_off > s_on and n.fingering is not None]
         held = [(n.midi, n.fingering) for n in active]  # type: ignore[misc]
         grp = sorted(by_onset[s_on], key=lambda n: n.midi)
-        midis = [n.midi for n in grp]
+        # Deduplicate same-MIDI unisons across voices so they share one finger
+        uniq_by_midi: dict[int, list[ScoreNote]] = {}
+        for nt in grp:
+            uniq_by_midi.setdefault(nt.midi, []).append(nt)
+        midis = sorted(uniq_by_midi)
 
         # Build candidates obeying held-finger mask (fall back to unmasked if impossible)
         base_cands = _chord_candidates(midis, staff)
-        if len(midis) > 1 and not any(_respects_held(midis, c, held, staff) for c in base_cands):
+        if len(midis) > 1 and len(midis) <= 5 and not any(_respects_held(midis, c, held, staff) for c in base_cands):
             # Enumerate all strictly ordered tuples of length len(midis) from 1..5
             import itertools
 
@@ -298,8 +302,10 @@ def _assign_hand(hand_notes: list[ScoreNote], staff: str) -> None:
                 best_cost = cost
                 best_cand = c
 
-        for nt, f in zip(grp, best_cand):
-            nt.fingering = f
+        for idx_m, m in enumerate(midis):
+            f_val = best_cand[idx_m] if idx_m < len(best_cand) else (5 if staff == "RH" else 1)
+            for nt in uniq_by_midi[m]:
+                nt.fingering = f_val
         active.extend(grp)
         prev_midis = midis
         prev_fingers = best_cand

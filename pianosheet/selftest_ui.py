@@ -314,9 +314,11 @@ def _test_6_variants_api_and_guards() -> str:
 
         r_tr1 = c.get("/files/variants/..%2Fsecret/solo_novice__original__f1/report.json")
         r_tr2 = c.get("/api/sync-map/variants/vocal-only/..%2Fsecret")
+        r_nul = c.get("/files/variants/vocal-only/solo_novice__original__f1/report.json%00.wav")
         assert r_tr1.status_code in {400, 403, 404}
         assert r_tr2.status_code in {400, 403, 404}
-    return "songs flags + Track-B-only gating + alias + HTTP 206 + traversal guards PASS"
+        assert r_nul.status_code in {400, 403, 404}, r_nul.status_code
+    return "songs flags + Track-B-only gating + alias + HTTP 206 + traversal/NUL guards PASS"
 
 
 def run_self_test() -> int:

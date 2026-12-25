@@ -367,6 +367,64 @@ def _test_7_variant_key_aliasing_and_cache() -> str:
     return "key format + defaults + original__original__f0 alias verified"
 
 
+def _test_8_review_fixes_regression() -> str:
+    from pianosheet.chords import parse_harte_chord
+    from pianosheet.common import ChordEvent, SectionMarker
+    from pianosheet.fingering import assign_fingerings
+    from pianosheet.simplify import PROFILE_LIMITS, simplify_accomp, simplify_solo
+
+    # Fix #3a: off-grid chord shifted by 1 sixteenth snaps ALL tones together (not just first)
+    measures = [MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "chorus")]
+    off_chord = [
+        ScoreNote(1, 5, 60, "RH", 80),
+        ScoreNote(1, 5, 64, "RH", 80),
+        ScoreNote(1, 5, 67, "RH", 90),
+    ]
+    an = simplify_accomp(off_chord, measures, "C", "major", level="novice")
+    assert len(an) == 2 and {n.midi for n in an} == {64, 67}, an
+
+    # Fix #3b: accomp_beginner filters odd 16th passing fills instead of promoting them
+    with_16th = [
+        ScoreNote(0, 4, 60, "RH", 80),
+        ScoreNote(1, 2, 62, "RH", 70),  # odd 16th fill
+        ScoreNote(4, 8, 64, "RH", 80),
+    ]
+    ab = simplify_accomp(with_16th, measures, "C", "major", level="beginner")
+    assert all(n.midi != 62 for n in ab), ab
+
+    # Fix #4: solo_beginner over slash chord C/E must NOT play dissonant B natural in LH
+    ch_ce = parse_harte_chord("C/3", "C", "major")
+    bp = SongBlueprint(
+        song_id="slash-solo",
+        title="Slash Solo",
+        audio_path=None,
+        bpm=120.0,
+        meter_num=4,
+        meter_den=4,
+        key_tonic="C",
+        key_mode="major",
+        measures=measures,
+        vocal_notes=[ScoreNote(0, 8, 72, "Vocal", 85)],
+        ins_notes=[],
+        chords=[ChordEvent(0, 0, ch_ce, "C", "E")],
+        sections=[SectionMarker(0, "Chorus")],
+    )
+    sn, *_ = simplify_solo(bp, None, level="beginner")
+    lh_pcs = {n.midi % 12 for n in sn if n.staff == "LH"}
+    assert 11 not in lh_pcs, f"Dissonant B natural found in C/E chorus LH: {lh_pcs}"
+    assert check_playability(sn, **PROFILE_LIMITS["solo_beginner"]) == []
+
+    # Fix #6: same-MIDI unison across two overlapping voices shares one finger
+    uni = [
+        ScoreNote(0, 8, 64, "RH", 80, voice=1),
+        ScoreNote(0, 4, 64, "RH", 80, voice=2),
+        ScoreNote(4, 8, 67, "RH", 85, voice=2),
+    ]
+    out_u = assign_fingerings(uni)
+    assert out_u[0].fingering == out_u[1].fingering and out_u[0].fingering in {1, 2, 3, 4, 5}, out_u
+    return "off-grid chord snap + 16th filter + C/E bass tone + unison fingering PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Playability limits & fingering XML", _test_1_playability_and_fingering_xml),
@@ -376,6 +434,7 @@ def run_self_test() -> int:
         ("5 Four profiles limits & mutations", _test_5_four_profiles_limits_and_mutations),
         ("6 Pure-piano solo topline fallback", _test_6_solo_pure_piano_fallback),
         ("7 Variant keys, defaults & aliasing", _test_7_variant_key_aliasing_and_cache),
+        ("8 Review fixes regression", _test_8_review_fixes_regression),
     ]
     passed = 0
     for name, fn in tests:

@@ -162,6 +162,51 @@
             </div>
           </div>
 
+          <div id="stem-mixer-card" class="stem-mixer">
+            <div class="stem-mixer-head">
+              <div class="audio-title">🎚 練習分軌混音器 <span class="muted">(練琴去鋼琴 / 只留人聲 / 唱歌去人聲)</span></div>
+              <div id="stem-downloads" class="stem-downloads"></div>
+            </div>
+            <div id="stem-extract-bar" class="stem-extract-bar hidden">
+              <span class="muted small">此曲目尚未保留練習分軌，可一鍵補抽（不影響既有琴譜）：</span>
+              <button id="extract-stems-btn" type="button" class="btn btn-ghost small">✨ 補抽練習分軌（約 15 秒）</button>
+              <span id="stem-extract-msg" class="muted small hidden"></span>
+            </div>
+            <div id="stem-mixer-body" class="hidden">
+              <div id="stem-presets" class="stem-presets">
+                <button type="button" class="vp-btn" data-v="100" data-p="0" data-b="100">🎹 練琴（去鋼琴）</button>
+                <button type="button" class="vp-btn" data-v="100" data-p="25" data-b="100">💡 練琴提示（鋼琴 25%）</button>
+                <button type="button" class="vp-btn" data-v="100" data-p="0" data-b="0">🎤 只留人聲</button>
+                <button type="button" class="vp-btn" data-v="0" data-p="100" data-b="100">🎶 唱歌（去人聲）</button>
+                <button type="button" class="vp-btn" data-v="100" data-p="100" data-b="100">🔊 原曲全開</button>
+              </div>
+              <div class="stem-transport">
+                <button id="stem-play-btn" type="button" class="btn small">▶ 播放分軌</button>
+                <button id="stem-reset-btn" type="button" class="btn btn-ghost small">⏮</button>
+                <input id="stem-seek" type="range" min="0" max="1000" value="0" />
+                <span id="stem-time" class="muted small">0:00 / 0:00</span>
+                <span id="stem-status" class="muted small"></span>
+              </div>
+              <div class="stem-sliders">
+                <label class="stem-slider-row">
+                  <span>🎤 人聲</span>
+                  <input id="slider-vocals" type="range" min="0" max="100" value="100" />
+                  <span id="val-vocals" class="muted small">100%</span>
+                </label>
+                <label class="stem-slider-row">
+                  <span>🎹 原曲鋼琴</span>
+                  <input id="slider-piano" type="range" min="0" max="100" value="0" />
+                  <span id="val-piano" class="muted small">0%</span>
+                </label>
+                <label id="band-slider-row" class="stem-slider-row">
+                  <span>🥁 其他樂器</span>
+                  <input id="slider-band" type="range" min="0" max="100" value="100" />
+                  <span id="val-band" class="muted small">100%</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <div id="download-bar" class="download-bar"></div>
 
           <div class="preview-mode-bar">

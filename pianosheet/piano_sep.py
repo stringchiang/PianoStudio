@@ -1,9 +1,11 @@
 """Piano stem separation adapter via audio-separator (BS-RoFormer) inside .venv-track-a."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from pianosheet.common import (
@@ -84,6 +86,140 @@ def _run_audio_separator(
     )
 
 
+def _encode_wav_array_to_mp3(data, sr: int, out_mp3: Path) -> Path:
+    """Encode a float32 stereo numpy array to 192 kbps MP3 via ffmpeg."""
+    import numpy as np
+    import soundfile as sf
+
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(data, dtype=np.float32)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > 0.98:
+        arr = arr * (0.98 / peak)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=str(out_mp3.parent)) as tf:
+        tmp_wav = Path(tf.name)
+    try:
+        sf.write(str(tmp_wav), arr, sr, subtype="PCM_16")
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(tmp_wav),
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                str(out_mp3),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0 or not out_mp3.is_file() or out_mp3.stat().st_size == 0:
+            raise PianoSheetError(
+                f"ffmpeg MP3 encode failed for {out_mp3.name}: {(proc.stderr or '').strip()[-400:]}"
+            )
+    finally:
+        tmp_wav.unlink(missing_ok=True)
+    return out_mp3
+
+
+def build_practice_stems_from_wavs(
+    stem_wavs: list[Path],
+    stems_dir: Path,
+    sep_mode: str,
+    model_name: str,
+) -> dict:
+    """Build phase-locked practice stems (vocals/piano/band + no_piano/no_vocals MP3s)."""
+    import numpy as np
+    import soundfile as sf
+
+    vocals_p: Path | None = None
+    piano_p: Path | None = None
+    band_ps: list[Path] = []
+
+    for wp in stem_wavs:
+        ln = wp.name.lower()
+        if "(vocals)" in ln or "vocal" in ln:
+            vocals_p = wp
+        elif "(piano)" in ln or "piano" in ln:
+            piano_p = wp
+        elif sep_mode == "instrumental" and ("(instrumental)" in ln or "instrumental" in ln):
+            piano_p = wp
+        else:
+            band_ps.append(wp)
+
+    if vocals_p is None or piano_p is None:
+        raise PianoSheetError(
+            f"Cannot build practice stems: missing vocals or piano stem in {[p.name for p in stem_wavs]}"
+        )
+
+    def _load_stereo(p: Path) -> tuple[np.ndarray, int]:
+        arr, sr_val = sf.read(str(p), dtype="float32", always_2d=True)
+        if arr.shape[1] == 1:
+            arr = np.repeat(arr, 2, axis=1)
+        elif arr.shape[1] > 2:
+            arr = arr[:, :2]
+        return arr, int(sr_val)
+
+    voc, sr = _load_stereo(vocals_p)
+    pno, _sr2 = _load_stereo(piano_p)
+    band_arrs = [_load_stereo(bp)[0] for bp in band_ps]
+
+    all_arrs = [voc, pno] + band_arrs
+    min_len = min(a.shape[0] for a in all_arrs)
+    voc = voc[:min_len]
+    pno = pno[:min_len]
+    band: np.ndarray | None = None
+    if band_arrs:
+        band = np.zeros((min_len, 2), dtype=np.float32)
+        for ba in band_arrs:
+            band += ba[:min_len]
+
+    # Shared headroom scaling so 100%+100%+100% sum never clips while preserving relative balance
+    full_sum = voc + pno + (band if band is not None else 0.0)
+    sum_peak = float(np.max(np.abs(full_sum))) if full_sum.size else 0.0
+    if sum_peak > 0.98:
+        scale = 0.98 / sum_peak
+        voc = voc * scale
+        pno = pno * scale
+        if band is not None:
+            band = band * scale
+
+    no_piano = (voc + band) if band is not None else voc
+    no_vocals = (pno + band) if band is not None else pno
+
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    files: list[str] = []
+    _encode_wav_array_to_mp3(voc, sr, stems_dir / "vocals.mp3")
+    files.append("vocals.mp3")
+    _encode_wav_array_to_mp3(pno, sr, stems_dir / "piano.mp3")
+    files.append("piano.mp3")
+    if band is not None:
+        _encode_wav_array_to_mp3(band, sr, stems_dir / "band.mp3")
+        files.append("band.mp3")
+    _encode_wav_array_to_mp3(no_piano, sr, stems_dir / "no_piano.mp3")
+    files.append("no_piano.mp3")
+    _encode_wav_array_to_mp3(no_vocals, sr, stems_dir / "no_vocals.mp3")
+    files.append("no_vocals.mp3")
+
+    meta = {
+        "mode": sep_mode,
+        "model": model_name,
+        "duration_s": round(min_len / max(1, sr), 3),
+        "has_band": band is not None,
+        "files": files,
+    }
+    meta_path = stems_dir / "stems.json"
+    tmp_meta = meta_path.with_suffix(".json.tmp")
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(str(tmp_meta), str(meta_path))
+    return meta
+
+
 def separate_piano(
     audio_path: Path,
     song_out: Path,
@@ -101,6 +237,7 @@ def separate_piano(
             "model": None,
             "piano_path": str(audio_path),
             "rms_ratio": 1.0,
+            "stems_dir": None,
             "warnings": [],
         }
 
@@ -114,6 +251,8 @@ def separate_piano(
 
     song_out.mkdir(parents=True, exist_ok=True)
     piano_wav = song_out / "piano.wav"
+    stems_dir = song_out / "stems"
+    warnings: list[str] = []
 
     if not piano_wav.is_file() or force:
         tmp_dir = song_out / "_sep_tmp"
@@ -121,12 +260,17 @@ def separate_piano(
             shutil.rmtree(tmp_dir, ignore_errors=True)
         try:
             stem_path = _run_audio_separator(audio_path, tmp_dir, chosen_model, keywords)
+            try:
+                build_practice_stems_from_wavs(
+                    sorted(tmp_dir.glob("*.wav")), stems_dir, sep_mode, chosen_model
+                )
+            except Exception as exc:
+                warnings.append(f"Practice stems encode skipped: {type(exc).__name__}: {exc}")
             shutil.move(str(stem_path), str(piano_wav))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # No-piano energy gate
-    warnings: list[str] = []
     try:
         orig_rms = _rms_mono_any(audio_path)
         piano_rms = _rms_mono_any(piano_wav)
@@ -146,5 +290,46 @@ def separate_piano(
         "model": chosen_model,
         "piano_path": str(piano_wav),
         "rms_ratio": round(ratio, 4) if ratio is not None else None,
+        "stems_dir": str(stems_dir) if (stems_dir / "stems.json").is_file() else None,
         "warnings": warnings,
     }
+
+
+def extract_practice_stems(
+    audio_path: Path,
+    song_out: Path,
+    sep_mode: str = "piano",
+    model_name: str | None = None,
+    force: bool = False,
+) -> dict:
+    """Extract practice stems for an already-converted song without touching sheets or MIDI."""
+    if not audio_path.is_file():
+        raise PianoSheetError(f"Audio file missing: {audio_path}")
+    if sep_mode not in {"piano", "instrumental"}:
+        raise PianoSheetError(f"Unsupported sep_mode for stems: {sep_mode!r}")
+
+    stems_dir = song_out / "stems"
+    meta_file = stems_dir / "stems.json"
+    if meta_file.is_file() and not force:
+        return json.loads(meta_file.read_text(encoding="utf-8"))
+
+    chosen_model = model_name or (
+        DEFAULT_PIANO_MODEL if sep_mode == "piano" else DEFAULT_INSTRUMENTAL_MODEL
+    )
+    keywords = ("(piano)", "piano") if sep_mode == "piano" else ("(instrumental)", "instrumental")
+
+    song_out.mkdir(parents=True, exist_ok=True)
+    tmp_dir = song_out / "_sep_tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        stem_path = _run_audio_separator(audio_path, tmp_dir, chosen_model, keywords)
+        meta = build_practice_stems_from_wavs(
+            sorted(tmp_dir.glob("*.wav")), stems_dir, sep_mode, chosen_model
+        )
+        piano_wav = song_out / "piano.wav"
+        if not piano_wav.is_file():
+            shutil.move(str(stem_path), str(piano_wav))
+        return meta
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

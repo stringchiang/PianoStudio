@@ -410,6 +410,88 @@ def _test_7_youtube_url_validation_and_queue() -> str:
     return "URL validation + 400 reject + mock dl->queue done + error handling PASS"
 
 
+def _test_8_practice_stems_and_api() -> str:
+    import numpy as np
+    import soundfile as sf
+    from pianosheet.piano_sep import build_practice_stems_from_wavs
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        _make_fixture(r_root)
+        # Create fake original audio so POST /api/stems/extract can find it
+        orig_audio = r_root / "ui-uploads" / "demo-song.mp3"
+        orig_audio.parent.mkdir(parents=True, exist_ok=True)
+        orig_audio.write_bytes(b"ID3fake")
+
+        # Synthesize 4 short WAV stems (0.5s stereo) and build practice MP3s
+        sr = 44100
+        t = np.linspace(0, 0.5, int(sr * 0.5), endpoint=False, dtype=np.float32)
+        wav_dir = tdp / "wavs"
+        wav_dir.mkdir()
+        stems_in = []
+        for label, freq in [("Vocals", 440.0), ("Piano", 523.25), ("Drums", 110.0), ("Bass", 65.4)]:
+            wp = wav_dir / f"demo_({label})_model.wav"
+            sig = (0.25 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+            sf.write(str(wp), np.column_stack([sig, sig]), sr, subtype="PCM_16")
+            stems_in.append(wp)
+
+        stems_dir = r_root / "v2-track-a" / "demo-song" / "stems"
+        meta = build_practice_stems_from_wavs(stems_in, stems_dir, "piano", "BS-Roformer-SW.ckpt")
+        assert meta["has_band"] is True
+        for fn in ("vocals.mp3", "piano.mp3", "band.mp3", "no_piano.mp3", "no_vocals.mp3", "stems.json"):
+            assert (stems_dir / fn).is_file() and (stems_dir / fn).stat().st_size > 0, fn
+
+        extracted = []
+
+        def mock_stems_runner(job, _rr, log_cb):
+            log_cb("mock stems extracted")
+            extracted.append(job["song_id"])
+            return meta
+
+        app = create_app(
+            results_root=r_root,
+            uploads_root=r_root / "ui-uploads",
+            stems_runner=mock_stems_runner,
+        )
+        c = Client(app, Response)
+
+        # GET /api/songs includes stems metadata
+        songs = c.get("/api/songs").get_json()["songs"]
+        demo = next(s for s in songs if s["song_id"] == "demo-song")
+        assert demo["stems"] is not None and demo["stems"]["has_band"] is True
+        assert demo["stems"]["urls"]["no_piano"].endswith("no_piano.mp3")
+
+        # HTTP 206 Range + download + traversal/NUL guards
+        r_206 = c.get(
+            "/files/stems/demo-song/no_piano.mp3",
+            headers={"Range": "bytes=0-127"},
+        )
+        assert r_206.status_code == 206 and len(r_206.data) == 128, r_206.status_code
+        r_dl = c.get("/files/stems/demo-song/no_vocals.mp3?download=1")
+        assert r_dl.status_code == 200 and "attachment" in (r_dl.headers.get("Content-Disposition") or "")
+        assert c.get("/files/stems/..%2Fsecret/no_piano.mp3").status_code in {400, 403, 404}
+        assert c.get("/files/stems/demo-song/no_piano.mp3%00.txt").status_code in {400, 403, 404}
+
+        # POST /api/stems/extract -> 202 and completes
+        r_ext = c.post("/api/stems/extract", json={"song_id": "demo-song", "sep_mode": "piano"})
+        assert r_ext.status_code == 202, r_ext.data
+        deadline = time.time() + 5.0
+        st = None
+        while time.time() < deadline:
+            jobs = c.get("/api/jobs").get_json()["jobs"]
+            if jobs and jobs[0]["status"] in {"done", "error"}:
+                st = jobs[0]["status"]
+                break
+            time.sleep(0.05)
+        assert st == "done" and extracted == ["demo-song"], (st, extracted)
+
+        # HTML/JS mixer presence check
+        assert b"stem-mixer-card" in c.get("/").data
+        assert b"/api/stems/extract" in c.get("/static/app.js").data
+    return "5 MP3 stems + HTTP 206/download/guards + extract queue + UI mixer PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -419,6 +501,7 @@ def run_self_test() -> int:
         ("5 OSMD bundle & sync-map", _test_5_osmd_bundle_and_sync_map),
         ("6 Variants API & guards", _test_6_variants_api_and_guards),
         ("7 YouTube URL import & queue", _test_7_youtube_url_validation_and_queue),
+        ("8 Practice stems & mixer API", _test_8_practice_stems_and_api),
     ]
     passed = 0
     for name, fn in tests:

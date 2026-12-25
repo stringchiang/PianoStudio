@@ -198,6 +198,54 @@ def _build_variant_entry(song_id: str, variant_key: str, rep: dict, vdir: Path) 
     }
 
 
+def _stem_file_url(song_id: str, filename: str) -> str:
+    return f"/files/stems/{urllib.parse.quote(song_id)}/{urllib.parse.quote(filename)}"
+
+
+def _safe_stem_path(song_id: str, filename: str, results_root: Path) -> Path | None:
+    for seg in (song_id, filename):
+        if not seg or "\x00" in seg or "/" in seg or "\\" in seg or ".." in seg:
+            return None
+    base = (results_root / "v2-track-a").resolve()
+    target = (base / song_id / "stems" / filename).resolve()
+    try:
+        if not target.is_relative_to(base):
+            return None
+    except AttributeError:
+        if str(base) not in str(target):
+            return None
+    return target if target.is_file() else None
+
+
+def _scan_song_stems(song_id: str, results_root: Path) -> dict | None:
+    stems_dir = results_root / "v2-track-a" / song_id / "stems"
+    meta_path = stems_dir / "stems.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    urls: dict[str, str] = {}
+    for key, fn in (
+        ("vocals", "vocals.mp3"),
+        ("piano", "piano.mp3"),
+        ("band", "band.mp3"),
+        ("no_piano", "no_piano.mp3"),
+        ("no_vocals", "no_vocals.mp3"),
+    ):
+        if (stems_dir / fn).is_file():
+            urls[key] = _stem_file_url(song_id, fn)
+    if "vocals" not in urls or "piano" not in urls:
+        return None
+    return {
+        "mode": meta.get("mode", "piano"),
+        "duration_s": float(meta.get("duration_s") or 0.0),
+        "has_band": bool(meta.get("has_band", "band" in urls)),
+        "urls": urls,
+    }
+
+
 def _existing_urls(track_key: str, song_dir: Path, mapping: dict[str, str]) -> dict[str, str]:
     sid = song_dir.name
     out: dict[str, str] = {}
@@ -326,6 +374,7 @@ def scan_songs(results_root: Path) -> list[dict]:
     for entry in merged.values():
         entry["has_track_a"] = entry["track_a"] is not None
         entry["has_track_b"] = entry["track_b"] is not None
+        entry["stems"] = _scan_song_stems(entry["song_id"], results_root)
 
     songs = list(merged.values())
     songs.sort(key=lambda s: (-s["updated_ts"], s["song_id"].lower()))
@@ -404,17 +453,54 @@ class JobManager:
         runner: Callable | None = None,
         uploads_root: Path | None = None,
         youtube_downloader: Callable | None = None,
+        stems_runner: Callable | None = None,
     ) -> None:
         self.results_root = results_root
         self.uploads_root = uploads_root or (results_root / "ui-uploads")
         self.runner = runner or _default_pipeline_runner
         self.youtube_downloader = youtube_downloader
+        self.stems_runner = stems_runner
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._order: list[str] = []
         self._queue: queue.Queue[str] = queue.Queue()
         self._worker = threading.Thread(target=self._loop, daemon=True, name="pianosheet-gpu-worker")
         self._worker.start()
+
+    def enqueue_stems(
+        self,
+        song_id: str,
+        title: str,
+        audio_path: Path,
+        sep_mode: str,
+        force: bool,
+    ) -> dict:
+        job_id = uuid.uuid4().hex[:8]
+        job = {
+            "id": job_id,
+            "source_type": "stems",
+            "song_id": song_id,
+            "title": title or song_id,
+            "audio_path": str(audio_path),
+            "filename": audio_path.name,
+            "mode": "stems",
+            "sep_mode": sep_mode,
+            "vocal_octave": "auto",
+            "force": force,
+            "status": "queued",
+            "stage": "排隊等待抽取練習分軌",
+            "logs": [],
+            "error": None,
+            "created_ts": time.time(),
+            "started_ts": None,
+            "finished_ts": None,
+            "elapsed_s": 0.0,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.insert(0, job_id)
+        self._queue.put(job_id)
+        return dict(job)
 
     def enqueue_youtube(
         self,
@@ -522,31 +608,52 @@ class JobManager:
                 self._jobs[job_id]["stage"] = "啟動轉換..."
             t0 = time.perf_counter()
             try:
-                if job.get("source_type") == "youtube":
-                    self._log(job_id, "正在解析與下載 YouTube 音訊...")
-                    yt_dl = self.youtube_downloader
-                    if yt_dl is None:
-                        from pianosheet.youtube_dl import download_youtube_audio
+                if job.get("source_type") == "stems":
+                    self._log(job_id, f"抽取練習分軌（模式={job['sep_mode']}，產生去鋼琴／純人聲／去人聲 MP3）...")
+                    sr = self.stems_runner
+                    if sr is None:
+                        from pianosheet.piano_sep import extract_practice_stems
 
-                        yt_dl = download_youtube_audio
-                    custom_t = job["title"] if job["title"] != job["youtube_url"] else ""
-                    dl_sid, dl_title, dl_path = yt_dl(
-                        job["youtube_url"],
-                        self.uploads_root,
-                        custom_title=custom_t,
-                        log_cb=lambda m: self._log(job_id, m),
+                        def _default_stems(j: dict, rr: Path, _log: Callable[[str], None]) -> dict:
+                            return extract_practice_stems(
+                                Path(j["audio_path"]),
+                                rr / "v2-track-a" / j["song_id"],
+                                sep_mode=j["sep_mode"],
+                                force=bool(j.get("force")),
+                            )
+
+                        sr = _default_stems
+                    meta = sr(job, self.results_root, lambda m: self._log(job_id, m))
+                    self._log(
+                        job_id,
+                        f"練習分軌完成：{', '.join(meta.get('files', [])) if isinstance(meta, dict) else 'OK'}",
                     )
-                    job["song_id"] = dl_sid
-                    job["title"] = dl_title
-                    job["audio_path"] = str(dl_path)
-                    job["filename"] = dl_path.name
-                    with self._lock:
-                        j = self._jobs[job_id]
-                        j["song_id"] = dl_sid
-                        j["title"] = dl_title
-                        j["audio_path"] = str(dl_path)
-                        j["filename"] = dl_path.name
-                self.runner(job, self.results_root, lambda m: self._log(job_id, m))
+                else:
+                    if job.get("source_type") == "youtube":
+                        self._log(job_id, "正在解析與下載 YouTube 音訊...")
+                        yt_dl = self.youtube_downloader
+                        if yt_dl is None:
+                            from pianosheet.youtube_dl import download_youtube_audio
+
+                            yt_dl = download_youtube_audio
+                        custom_t = job["title"] if job["title"] != job["youtube_url"] else ""
+                        dl_sid, dl_title, dl_path = yt_dl(
+                            job["youtube_url"],
+                            self.uploads_root,
+                            custom_title=custom_t,
+                            log_cb=lambda m: self._log(job_id, m),
+                        )
+                        job["song_id"] = dl_sid
+                        job["title"] = dl_title
+                        job["audio_path"] = str(dl_path)
+                        job["filename"] = dl_path.name
+                        with self._lock:
+                            j = self._jobs[job_id]
+                            j["song_id"] = dl_sid
+                            j["title"] = dl_title
+                            j["audio_path"] = str(dl_path)
+                            j["filename"] = dl_path.name
+                    self.runner(job, self.results_root, lambda m: self._log(job_id, m))
             except Exception as exc:
                 err_txt = f"{type(exc).__name__}: {exc}"
                 with self._lock:
@@ -674,6 +781,7 @@ def create_app(
     runner: Callable | None = None,
     variant_runner: Callable | None = None,
     youtube_downloader: Callable | None = None,
+    stems_runner: Callable | None = None,
 ) -> Callable:
     """Create the PianoSheet Studio WSGI application."""
     r_root = (results_root or (REPO_ROOT / "results")).resolve()
@@ -684,6 +792,7 @@ def create_app(
         runner=runner,
         uploads_root=u_root,
         youtube_downloader=youtube_downloader,
+        stems_runner=stems_runner,
     )
     variant_lock = threading.Lock()
     v_runner = variant_runner
@@ -895,6 +1004,48 @@ def create_app(
                     )
                 )
             return _json_response({"jobs": saved_jobs}, status=202)
+
+        if method == "POST" and path == "/api/stems/extract":
+            from pianosheet.simplify import resolve_song_sources
+
+            try:
+                payload = req.get_json(force=True, silent=False) or {}
+            except Exception:
+                return _json_response({"error": "Invalid JSON body"}, status=400)
+            song_id = str(payload.get("song_id") or "").strip()
+            if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
+                return _json_response({"error": f"Invalid song_id: {song_id!r}"}, status=400)
+            sep_mode = str(payload.get("sep_mode") or "piano").strip()
+            if sep_mode not in {"piano", "instrumental"}:
+                return _json_response({"error": f"不支援的分離方式：{sep_mode}"}, status=400)
+            force = bool(payload.get("force", False))
+
+            srcs = resolve_song_sources(song_id, r_root)
+            if srcs["audio_path"] is None:
+                return _json_response(
+                    {"error": f"找不到 {song_id} 的原始音檔，無法補抽練習分軌"},
+                    status=400,
+                )
+            job = jobs.enqueue_stems(
+                song_id=song_id,
+                title=srcs["title"] or song_id,
+                audio_path=srcs["audio_path"],
+                sep_mode=sep_mode,
+                force=force,
+            )
+            return _json_response({"jobs": [job]}, status=202)
+
+        if method == "GET" and path.startswith("/files/stems/"):
+            rest = path[len("/files/stems/") :].split("/")
+            if len(rest) != 2:
+                return Response("Bad file path", status=400)
+            song_id = urllib.parse.unquote(rest[0])
+            filename = urllib.parse.unquote(rest[1])
+            target = _safe_stem_path(song_id, filename, r_root)
+            if target is None:
+                return Response("Not found", status=404)
+            download = req.args.get("download") in {"1", "true"}
+            return _serve_file(req, target, download=download)
 
         if method == "GET" and path.startswith("/files/variants/"):
             rest = path[len("/files/variants/") :].split("/")

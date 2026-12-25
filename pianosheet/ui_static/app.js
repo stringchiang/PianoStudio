@@ -31,6 +31,24 @@
   const audioPianoMissing = document.getElementById("audio-piano-missing");
   const audioCompare = document.getElementById("audio-compare");
   const audioCompareMissing = document.getElementById("audio-compare-missing");
+  const stemExtractBar = document.getElementById("stem-extract-bar");
+  const extractStemsBtn = document.getElementById("extract-stems-btn");
+  const stemExtractMsg = document.getElementById("stem-extract-msg");
+  const stemMixerBody = document.getElementById("stem-mixer-body");
+  const stemDownloads = document.getElementById("stem-downloads");
+  const stemPresets = document.getElementById("stem-presets");
+  const stemPlayBtn = document.getElementById("stem-play-btn");
+  const stemResetBtn = document.getElementById("stem-reset-btn");
+  const stemSeek = document.getElementById("stem-seek");
+  const stemTime = document.getElementById("stem-time");
+  const stemStatus = document.getElementById("stem-status");
+  const sliderVocals = document.getElementById("slider-vocals");
+  const sliderPiano = document.getElementById("slider-piano");
+  const sliderBand = document.getElementById("slider-band");
+  const bandSliderRow = document.getElementById("band-slider-row");
+  const valVocals = document.getElementById("val-vocals");
+  const valPiano = document.getElementById("val-piano");
+  const valBand = document.getElementById("val-band");
 
   const modeOsmdBtn = document.getElementById("mode-osmd-btn");
   const modePdfBtn = document.getElementById("mode-pdf-btn");
@@ -71,8 +89,271 @@
   let currentStep = -1;
   let activeHighlightEls = [];
   let currentSyncMap = null;
-  let activeAudioMode = "piano"; // "piano" | "compare"
+  let activeAudioMode = "piano"; // "piano" | "compare" | "stems"
   let rafId = null;
+
+  // ---- Web Audio 3-stem practice mixer state ----
+  let audioCtx = null;
+  const stemBufferCache = {}; // songId -> { vocals, piano, band, duration }
+  let stemSources = null;
+  let stemGains = null;
+  let stemPlaying = false;
+  let stemLoading = false;
+  let stemStartCtxTime = 0;
+  let stemOffsetSec = 0;
+  let stemDurationSec = 0;
+  let stemRafId = null;
+
+  function fmtSec(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    return `${m}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  function applyStemGains() {
+    const v = Number(sliderVocals?.value || 0) / 100.0;
+    const p = Number(sliderPiano?.value || 0) / 100.0;
+    const b = Number(sliderBand?.value || 0) / 100.0;
+    if (valVocals) valVocals.textContent = `${Math.round(v * 100)}%`;
+    if (valPiano) valPiano.textContent = `${Math.round(p * 100)}%`;
+    if (valBand) valBand.textContent = `${Math.round(b * 100)}%`;
+    if (stemGains) {
+      if (stemGains.vocals) stemGains.vocals.gain.value = v;
+      if (stemGains.piano) stemGains.piano.gain.value = p;
+      if (stemGains.band) stemGains.band.gain.value = b;
+    }
+  }
+
+  function stopStemPlayback(keepOffset = true) {
+    if (stemRafId !== null) {
+      cancelAnimationFrame(stemRafId);
+      stemRafId = null;
+    }
+    if (stemPlaying && audioCtx && keepOffset) {
+      stemOffsetSec = Math.max(0, Math.min(stemDurationSec, audioCtx.currentTime - stemStartCtxTime));
+    }
+    if (stemSources) {
+      for (const node of Object.values(stemSources)) {
+        if (node) {
+          try {
+            node.stop();
+          } catch {
+            /* ignore */
+          }
+          try {
+            node.disconnect();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      stemSources = null;
+    }
+    stemGains = null;
+    stemPlaying = false;
+    if (stemPlayBtn) stemPlayBtn.textContent = "▶ 播放分軌";
+    if (!keepOffset) {
+      stemOffsetSec = 0;
+      if (stemSeek) stemSeek.value = "0";
+      if (stemTime) stemTime.textContent = `0:00 / ${fmtSec(stemDurationSec)}`;
+    }
+    if (activeAudioMode === "stems" && audioPiano.paused && audioCompare.paused) {
+      syncStatus.textContent = "跟隨：已暫停";
+    }
+  }
+
+  async function ensureStemBuffers(song) {
+    if (!song?.stems?.urls) return null;
+    if (stemBufferCache[song.song_id]) return stemBufferCache[song.song_id];
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new Ctx();
+    }
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    stemLoading = true;
+    if (stemStatus) stemStatus.textContent = "載入分軌音訊中...";
+    try {
+      const urls = song.stems.urls;
+      const keys = ["vocals", "piano", ...(urls.band ? ["band"] : [])];
+      const loaded = {};
+      let maxDur = 0;
+      await Promise.all(
+        keys.map(async (k) => {
+          const resp = await fetch(urls[k]);
+          if (!resp.ok) throw new Error(`${k} HTTP ${resp.status}`);
+          const buf = await resp.arrayBuffer();
+          const audioBuf = await audioCtx.decodeAudioData(buf);
+          loaded[k] = audioBuf;
+          if (audioBuf.duration > maxDur) maxDur = audioBuf.duration;
+        })
+      );
+      const entry = {
+        vocals: loaded.vocals || null,
+        piano: loaded.piano || null,
+        band: loaded.band || null,
+        duration: maxDur || song.stems.duration_s || 0,
+      };
+      stemBufferCache[song.song_id] = entry;
+      if (stemStatus) stemStatus.textContent = "就緒";
+      return entry;
+    } catch (err) {
+      if (stemStatus) stemStatus.textContent = `分軌載入失敗：${err.message}`;
+      return null;
+    } finally {
+      stemLoading = false;
+    }
+  }
+
+  function stemTick() {
+    if (!stemPlaying || !audioCtx) return;
+    const cur = audioCtx.currentTime - stemStartCtxTime;
+    if (cur >= stemDurationSec) {
+      stopStemPlayback(false);
+      return;
+    }
+    if (stemSeek && stemDurationSec > 0) {
+      stemSeek.value = String(Math.round((cur / stemDurationSec) * 1000));
+    }
+    if (stemTime) stemTime.textContent = `${fmtSec(cur)} / ${fmtSec(stemDurationSec)}`;
+    syncCursorToTime(cur, "compare");
+    stemRafId = requestAnimationFrame(stemTick);
+  }
+
+  async function startStemPlayback(song, offsetSec) {
+    if (!song?.stems || stemLoading) return;
+    if (!audioPiano.paused) audioPiano.pause();
+    if (!audioCompare.paused) audioCompare.pause();
+    const bufs = await ensureStemBuffers(song);
+    if (!bufs) return;
+    stopStemPlayback(false);
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    stemDurationSec = bufs.duration;
+    const off = Math.max(0, Math.min(stemDurationSec - 0.05, offsetSec || 0));
+    const t0 = audioCtx.currentTime + 0.03;
+    const sources = {};
+    const gains = {};
+    for (const k of ["vocals", "piano", "band"]) {
+      if (!bufs[k]) continue;
+      const src = audioCtx.createBufferSource();
+      const gain = audioCtx.createGain();
+      src.buffer = bufs[k];
+      src.connect(gain);
+      gain.connect(audioCtx.destination);
+      src.start(t0, off);
+      sources[k] = src;
+      gains[k] = gain;
+    }
+    stemSources = sources;
+    stemGains = gains;
+    stemStartCtxTime = t0 - off;
+    stemOffsetSec = off;
+    stemPlaying = true;
+    activeAudioMode = "stems";
+    applyStemGains();
+    if (stemPlayBtn) stemPlayBtn.textContent = "⏸ 暫停";
+    syncStatus.textContent = "▶ 跟隨分軌混音器";
+    if (stemRafId !== null) cancelAnimationFrame(stemRafId);
+    stemRafId = requestAnimationFrame(stemTick);
+  }
+
+  function renderStemMixer(song) {
+    if (!stemExtractBar || !stemMixerBody || !stemDownloads) return;
+    const stems = song?.stems;
+    if (!stems || !stems.urls) {
+      stemExtractBar.classList.remove("hidden");
+      stemMixerBody.classList.add("hidden");
+      stemDownloads.innerHTML = "";
+      return;
+    }
+    stemExtractBar.classList.add("hidden");
+    stemMixerBody.classList.remove("hidden");
+    if (bandSliderRow) bandSliderRow.classList.toggle("hidden", !stems.has_band);
+    stemDurationSec = stems.duration_s || stemDurationSec || 0;
+    if (stemTime && !stemPlaying) {
+      stemTime.textContent = `${fmtSec(stemOffsetSec)} / ${fmtSec(stemDurationSec)}`;
+    }
+    const dl = [
+      ["⬇ 去鋼琴 MP3", stems.urls.no_piano],
+      ["⬇ 去人聲 MP3", stems.urls.no_vocals],
+      ["⬇ 純人聲 MP3", stems.urls.vocals],
+    ];
+    stemDownloads.innerHTML = dl
+      .filter(([, u]) => Boolean(u))
+      .map(([lbl, u]) => `<a class="btn small" href="${u}?download=1">${escapeHtml(lbl)}</a>`)
+      .join("");
+    applyStemGains();
+  }
+
+  if (stemPlayBtn) {
+    stemPlayBtn.addEventListener("click", () => {
+      const song = songs.find((s) => s.song_id === activeSongId);
+      if (!song?.stems) return;
+      if (stemPlaying) stopStemPlayback(true);
+      else startStemPlayback(song, stemOffsetSec);
+    });
+  }
+  if (stemResetBtn) {
+    stemResetBtn.addEventListener("click", () => {
+      const song = songs.find((s) => s.song_id === activeSongId);
+      const wasPlaying = stemPlaying;
+      stopStemPlayback(false);
+      syncCursorToTime(0, "compare");
+      if (wasPlaying && song?.stems) startStemPlayback(song, 0);
+    });
+  }
+  if (stemSeek) {
+    stemSeek.addEventListener("change", () => {
+      const song = songs.find((s) => s.song_id === activeSongId);
+      if (!song?.stems || stemDurationSec <= 0) return;
+      const target = (Number(stemSeek.value) / 1000) * stemDurationSec;
+      const wasPlaying = stemPlaying;
+      stemOffsetSec = target;
+      if (stemTime) stemTime.textContent = `${fmtSec(target)} / ${fmtSec(stemDurationSec)}`;
+      syncCursorToTime(target, "compare");
+      if (wasPlaying) startStemPlayback(song, target);
+    });
+  }
+  [sliderVocals, sliderPiano, sliderBand].forEach((sl) => {
+    if (sl) sl.addEventListener("input", applyStemGains);
+  });
+  if (stemPresets) {
+    stemPresets.querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (sliderVocals) sliderVocals.value = btn.dataset.v;
+        if (sliderPiano) sliderPiano.value = btn.dataset.p;
+        if (sliderBand) sliderBand.value = btn.dataset.b;
+        applyStemGains();
+      });
+    });
+  }
+  if (extractStemsBtn) {
+    extractStemsBtn.addEventListener("click", async () => {
+      const song = songs.find((s) => s.song_id === activeSongId);
+      if (!song) return;
+      extractStemsBtn.disabled = true;
+      if (stemExtractMsg) {
+        stemExtractMsg.textContent = "已加入佇列，抽取中...";
+        stemExtractMsg.classList.remove("hidden");
+      }
+      try {
+        const resp = await fetch("/api/stems/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ song_id: song.song_id, sep_mode: "piano" }),
+        });
+        const data = await resp.json();
+        if (!resp.ok && stemExtractMsg) {
+          stemExtractMsg.textContent = data.error || `失敗 (HTTP ${resp.status})`;
+        } else {
+          await pollJobs();
+        }
+      } catch (err) {
+        if (stemExtractMsg) stemExtractMsg.textContent = `連線失敗：${err.message}`;
+      } finally {
+        extractStemsBtn.disabled = false;
+      }
+    });
+  }
 
   function fmtSize(bytes) {
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -284,11 +565,13 @@
       .join("");
     songStrip.querySelectorAll(".song-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
+        stopStemPlayback(false);
         activeSongId = btn.dataset.id;
         activeViewKey = null;
         activeProfile = "original";
         activeKeyMode = "original";
         activeFingering = false;
+        if (stemExtractMsg) stemExtractMsg.classList.add("hidden");
         renderSongStrip();
         renderViewer();
       });
@@ -463,6 +746,7 @@
   }
 
   audioPiano.addEventListener("play", () => {
+    if (stemPlaying) stopStemPlayback(true);
     if (!audioCompare.paused) audioCompare.pause();
     startSyncLoop("piano");
   });
@@ -471,6 +755,7 @@
   audioPiano.addEventListener("seeked", () => syncCursorToTime(audioPiano.currentTime || 0, "piano"));
 
   audioCompare.addEventListener("play", () => {
+    if (stemPlaying) stopStemPlayback(true);
     if (!audioPiano.paused) audioPiano.pause();
     startSyncLoop("compare");
   });
@@ -787,6 +1072,7 @@
 
     setAudio(audioPiano, audioPianoMissing, urls.piano_wav);
     setAudio(audioCompare, audioCompareMissing, urls.compare_wav);
+    renderStemMixer(song);
     if (!urls.compare_wav && useVariant && info.compare_skipped) {
       audioCompareMissing.textContent = "移調版本不產出原曲對照音檔（請試聽 piano.wav）";
     } else {

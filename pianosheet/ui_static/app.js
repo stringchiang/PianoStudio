@@ -86,6 +86,7 @@
   const pdfControls = document.getElementById("pdf-controls");
   const pianoControls = document.getElementById("piano-controls");
   const pianoRangeSelect = document.getElementById("piano-range-select");
+  const pianoBarLabelSelect = document.getElementById("piano-bar-label-select");
   const pianoLabelSelect = document.getElementById("piano-label-select");
   const stageWorkspace = document.getElementById("stage-workspace");
   const stageSplitter = document.getElementById("stage-splitter");
@@ -122,6 +123,7 @@
   let sheetTheme = "light"; // "light" | "dark"
   let stageLayout = "split"; // "sheet" | "split" | "piano"
   let pianoRangeMode = "auto"; // "auto" | "88"
+  let pianoBarLabelMode = "solfege"; // "solfege" | "note" | "fingering" | "none"
   let pianoLabelMode = "solfege"; // "solfege" | "note" | "none"
   try {
     const savedTheme = localStorage.getItem("pianosheet_sheet_theme");
@@ -130,6 +132,8 @@
     if (savedLayout === "sheet" || savedLayout === "split" || savedLayout === "piano") stageLayout = savedLayout;
     const savedRange = localStorage.getItem("pianosheet_piano_range");
     if (savedRange === "auto" || savedRange === "88") pianoRangeMode = savedRange;
+    const savedBarLabel = localStorage.getItem("pianosheet_piano_bar_label");
+    if (["solfege", "note", "fingering", "none"].includes(savedBarLabel)) pianoBarLabelMode = savedBarLabel;
     const savedLabel = localStorage.getItem("pianosheet_piano_label");
     if (savedLabel === "solfege" || savedLabel === "note" || savedLabel === "none") pianoLabelMode = savedLabel;
   } catch {
@@ -139,10 +143,12 @@
     typeof window !== "undefined" && window.PianoRollEngine && pianoRollCanvas
       ? new window.PianoRollEngine.PianoRollView(pianoRollCanvas, {
           rangeMode: pianoRangeMode,
+          barLabelMode: pianoBarLabelMode,
           keyLabelMode: pianoLabelMode,
         })
       : null;
   if (pianoRangeSelect) pianoRangeSelect.value = pianoRangeMode;
+  if (pianoBarLabelSelect) pianoBarLabelSelect.value = pianoBarLabelMode;
   if (pianoLabelSelect) pianoLabelSelect.value = pianoLabelMode;
   let pendingOsmdXml = null;
   let osmdRenderedKey = "";
@@ -1114,6 +1120,13 @@
     try { localStorage.setItem("pianosheet_piano_range", pianoRangeMode); } catch { /* ignore */ }
     pianoRoll?.setOptions({ rangeMode: pianoRangeMode });
   });
+  pianoBarLabelSelect?.addEventListener("change", () => {
+    pianoBarLabelMode = ["solfege", "note", "fingering", "none"].includes(pianoBarLabelSelect.value)
+      ? pianoBarLabelSelect.value
+      : "solfege";
+    try { localStorage.setItem("pianosheet_piano_bar_label", pianoBarLabelMode); } catch { /* ignore */ }
+    pianoRoll?.setOptions({ barLabelMode: pianoBarLabelMode });
+  });
   pianoLabelSelect?.addEventListener("change", () => {
     pianoLabelMode = ["solfege", "note", "none"].includes(pianoLabelSelect.value) ? pianoLabelSelect.value : "solfege";
     try { localStorage.setItem("pianosheet_piano_label", pianoLabelMode); } catch { /* ignore */ }
@@ -1487,6 +1500,9 @@
       pdfLabel.textContent = "無 PDF 檔案";
     }
     applyPreviewMode();
+    if (stageLayout !== "sheet") {
+      requestAnimationFrame(() => pianoRoll?.resize());
+    }
   }
 
   refreshBtn?.addEventListener("click", loadSongs);

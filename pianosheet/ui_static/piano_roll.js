@@ -14,6 +14,7 @@
   const BLACK_PCS = new Set([1, 3, 6, 8, 10]);
   const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
   const SOLFEGE_MAP = { 0: "1", 2: "2", 4: "3", 5: "4", 7: "5", 9: "6", 11: "7" };
+  const SOLFEGE_BAR_LABELS = ["1", "#1", "2", "#2", "3", "4", "#4", "5", "#5", "6", "#6", "7"];
   // Offset ratio of black key left edge relative to the boundary between adjacent white keys.
   const BLACK_OFFSET_RATIO = { 1: 0.60, 3: 0.40, 6: 0.62, 8: 0.50, 10: 0.38 };
 
@@ -316,6 +317,7 @@
       this.isPlaying = false;
       this.rangeMode = options.rangeMode || "auto";
       this.keyLabelMode = options.keyLabelMode || "solfege";
+      this.barLabelMode = options.barLabelMode || "solfege";
       this.lookaheadSec = options.lookaheadSec || 2.8;
 
       this.cssWidth = 0;
@@ -345,6 +347,7 @@
       if (this.cssWidth <= 0 || this.cssHeight <= 0) return;
 
       this.kbH = Math.round(Math.max(88, Math.min(156, this.cssHeight * 0.30)));
+      this.kbH = Math.min(this.kbH, Math.max(48, this.cssHeight - 40));
       this.waterfallH = Math.max(40, this.cssHeight - this.kbH);
       this.hitY = this.waterfallH;
 
@@ -373,9 +376,9 @@
 
     resize() {
       if (!this.canvas || !this.canvas.parentElement) return;
-      const rect = this.canvas.parentElement.getBoundingClientRect();
-      const w = Math.max(0, Math.floor(rect.width));
-      const h = Math.max(0, Math.floor(rect.height));
+      const parent = this.canvas.parentElement;
+      const w = Math.max(0, Math.floor(parent.clientWidth || 0));
+      const h = Math.max(0, Math.floor(parent.clientHeight || 0));
       if (w === 0 || h === 0) return;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       if (w === this.cssWidth && h === this.cssHeight && dpr === this.dpr) return;
@@ -407,6 +410,7 @@
       }
       if (bpm && Number.isFinite(bpm) && bpm > 0) this.bpm = bpm;
       this.currentWn = 0;
+      if (this.cssWidth <= 0 || this.cssHeight <= 0) this.resize();
       this._recomputeGeometry();
       this.render();
     }
@@ -436,9 +440,13 @@
       if (opts.keyLabelMode && opts.keyLabelMode !== this.keyLabelMode) {
         this.keyLabelMode = opts.keyLabelMode;
       }
+      if (opts.barLabelMode && opts.barLabelMode !== this.barLabelMode) {
+        this.barLabelMode = opts.barLabelMode;
+      }
       if (opts.bpm && Number.isFinite(opts.bpm) && opts.bpm > 0) {
         this.bpm = opts.bpm;
       }
+      if (this.cssWidth <= 0 || this.cssHeight <= 0) this.resize();
       if (needGeom) this._recomputeGeometry();
       this.render();
     }
@@ -537,18 +545,29 @@
           ctx.lineWidth = 0.8;
           ctx.stroke();
 
-          // Fingering badge inside note bar
-          if (nt.fingering && barH >= 15 && bw >= 11) {
-            const fontSize = Math.max(9, Math.min(13, Math.floor(bw * 0.62)));
+          // Note label (solfege / note name / fingering) inside falling bar
+          let barText = "";
+          if (this.barLabelMode === "solfege") {
+            barText = SOLFEGE_BAR_LABELS[kr.pc] || "";
+          } else if (this.barLabelMode === "note") {
+            barText = NOTE_NAMES[kr.pc] || "";
+          } else if (this.barLabelMode === "fingering" && nt.fingering) {
+            barText = String(nt.fingering);
+          }
+          if (barText && barH >= 14 && bw >= (barText.length > 1 ? 12 : 10)) {
+            const fontSize =
+              barText.length > 1
+                ? Math.max(8, Math.min(11, Math.floor(bw * 0.52)))
+                : Math.max(9, Math.min(13, Math.floor(bw * 0.65)));
             ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
             ctx.textAlign = "center";
             ctx.textBaseline = "bottom";
             const ty = Math.min(hitY - 4, yBottom - 3);
             ctx.lineWidth = 3;
             ctx.strokeStyle = "rgba(10, 12, 18, 0.88)";
-            ctx.strokeText(String(nt.fingering), bx + bw / 2, ty);
+            ctx.strokeText(barText, bx + bw / 2, ty);
             ctx.fillStyle = "#ffffff";
-            ctx.fillText(String(nt.fingering), bx + bw / 2, ty);
+            ctx.fillText(barText, bx + bw / 2, ty);
           }
         }
       };
@@ -565,7 +584,7 @@
       ctx.fillRect(0, hitY - 2, w, 4);
 
       // 4. Piano keyboard (white keys first, black keys on top)
-      const whiteFontSize = Math.max(9, Math.min(13, Math.floor(this.whiteW * 0.45)));
+      const whiteFontSize = Math.max(8, Math.min(16, Math.floor(this.whiteW * 0.50)));
       for (let m = this.minKey; m <= this.maxKey; m++) {
         const kr = this.keyRects[m];
         if (!kr || kr.isBlack) continue;
@@ -591,31 +610,25 @@
 
         // Key labels
         const cx = kr.x + kr.w / 2;
-        if (this.keyLabelMode === "solfege" && this.whiteW >= 12) {
+        if (this.keyLabelMode === "solfege" && this.whiteW >= 8) {
           const lbl = SOLFEGE_MAP[kr.pc] || "";
-          ctx.font = `600 ${whiteFontSize}px system-ui, -apple-system, sans-serif`;
+          ctx.font = `700 ${whiteFontSize}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
-          ctx.fillStyle = hand ? "#0f172a" : "#334155";
+          ctx.fillStyle = "#0f172a";
           ctx.fillText(lbl, cx, hitY + kbH - 6);
-          if (m === 60 && this.whiteW >= 16) {
-            ctx.font = `700 ${Math.max(8, Math.floor(whiteFontSize * 0.72))}px system-ui, sans-serif`;
+          if (m === 60 && this.whiteW >= 14) {
+            ctx.font = `700 ${Math.max(8, Math.floor(whiteFontSize * 0.68))}px system-ui, sans-serif`;
             ctx.fillStyle = hand ? "#0f172a" : "#0284c7";
             ctx.fillText("C4", cx, hitY + kbH - whiteFontSize - 8);
           }
-        } else if (this.keyLabelMode === "note" && this.whiteW >= 12) {
+        } else if (this.keyLabelMode === "note" && this.whiteW >= 8) {
           const lbl = kr.pc === 0 ? `C${kr.octave}` : NOTE_NAMES[kr.pc];
-          ctx.font = `${kr.pc === 0 ? 700 : 500} ${Math.max(8, whiteFontSize - (kr.pc === 0 ? 1 : 0))}px system-ui, sans-serif`;
+          ctx.font = `700 ${Math.max(8, whiteFontSize - (kr.pc === 0 ? 1 : 0))}px system-ui, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
-          ctx.fillStyle = hand ? "#0f172a" : kr.pc === 0 ? "#0284c7" : "#475569";
+          ctx.fillStyle = hand ? "#0f172a" : kr.pc === 0 ? "#0284c7" : "#0f172a";
           ctx.fillText(lbl, cx, hitY + kbH - 6);
-        } else if (this.keyLabelMode === "none" && kr.pc === 0 && this.whiteW >= 12) {
-          ctx.font = `700 ${Math.max(8, whiteFontSize - 2)}px system-ui, sans-serif`;
-          ctx.textAlign = "center";
-          ctx.textBaseline = "bottom";
-          ctx.fillStyle = hand ? "#0f172a" : "#64748b";
-          ctx.fillText(`C${kr.octave}`, cx, hitY + kbH - 6);
         }
       }
 

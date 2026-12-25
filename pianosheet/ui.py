@@ -868,7 +868,11 @@ def create_app(
 
         if method == "GET" and path == "/":
             index_file = STATIC_DIR / "index.html"
-            return Response(index_file.read_bytes(), mimetype="text/html; charset=utf-8")
+            return Response(
+                index_file.read_bytes(),
+                mimetype="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
 
         if method == "GET" and path.startswith("/static/"):
             name = path[len("/static/") :]
@@ -877,7 +881,8 @@ def create_app(
             target = STATIC_DIR / name
             if not target.is_file():
                 return Response("Not found", status=404)
-            return Response(target.read_bytes(), mimetype=_guess_mime(target))
+            headers = {"Cache-Control": "no-cache"} if name != "opensheetmusicdisplay.min.js" else {}
+            return Response(target.read_bytes(), mimetype=_guess_mime(target), headers=headers)
 
         if method == "GET" and path == "/api/songs":
             return _json_response({"songs": scan_songs(r_root)})

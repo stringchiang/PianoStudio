@@ -562,6 +562,7 @@ def _test_10_piano_roll_asset_and_markup() -> str:
             b"piano-roll-canvas",
             b"stage-splitter",
             b"piano-range-select",
+            b"piano-bar-label-select",
             b"piano-label-select",
         ):
             assert token in html, f"Missing piano roll UI token: {token}"

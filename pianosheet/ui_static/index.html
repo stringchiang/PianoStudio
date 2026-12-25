@@ -257,11 +257,16 @@
       <!-- Sheet Controls Bar -->
       <div class="preview-mode-bar">
         <div class="preview-switch">
-          <div class="seg-group">
+          <div id="layout-mode-group" class="seg-group">
+            <button id="layout-sheet-btn" type="button" class="seg-btn" data-layout="sheet">🎼 純曲譜</button>
+            <button id="layout-split-btn" type="button" class="seg-btn active" data-layout="split">🎼+🎹 曲譜+鋼琴</button>
+            <button id="layout-piano-btn" type="button" class="seg-btn" data-layout="piano">🎹 純鋼琴</button>
+          </div>
+          <div id="sheet-mode-group" class="seg-group">
             <button id="mode-osmd-btn" type="button" class="seg-btn active">▶ 互動跟譜</button>
             <button id="mode-pdf-btn" type="button" class="seg-btn">📄 PDF 預覽</button>
           </div>
-          <div class="seg-group">
+          <div id="sheet-theme-group" class="seg-group">
             <button id="sheet-light-btn" type="button" class="seg-btn active">☀ 白底黑音符</button>
             <button id="sheet-dark-btn" type="button" class="seg-btn">🌙 黑底白音符</button>
           </div>
@@ -281,15 +286,38 @@
           <span id="pdf-label" class="muted">PDF 樂譜預覽</span>
           <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
         </div>
+        <div id="piano-controls" class="osmd-controls">
+          <span class="hand-legend"><span class="hand-dot hand-dot-lh"></span>左手</span>
+          <span class="hand-legend"><span class="hand-dot hand-dot-rh"></span>右手</span>
+          <select id="piano-range-select" class="compact-select" title="鍵盤顯示範圍">
+            <option value="auto" selected>鍵盤：自動範圍</option>
+            <option value="88">鍵盤：88 鍵</option>
+          </select>
+          <select id="piano-label-select" class="compact-select" title="白鍵標示方式">
+            <option value="solfege" selected>標示：簡譜 1-7</option>
+            <option value="note">標示：音名 C-B</option>
+            <option value="none">標示：隱藏</option>
+          </select>
+        </div>
       </div>
 
-      <!-- Full-Width Sheet Stage -->
-      <div id="osmd-wrap" class="osmd-wrap sheet-light">
-        <div id="osmd-status" class="osmd-status hidden"></div>
-        <div id="osmd-container"></div>
-      </div>
-      <div id="pdf-wrap" class="pdf-wrap hidden">
-        <iframe id="pdf-frame" title="PDF 樂譜預覽"></iframe>
+      <!-- Full-Width Sheet & Falling-Notes Piano Stage -->
+      <div id="stage-workspace" class="stage-workspace layout-split">
+        <div id="sheet-pane" class="sheet-pane">
+          <div id="osmd-wrap" class="osmd-wrap sheet-light">
+            <div id="osmd-status" class="osmd-status hidden"></div>
+            <div id="osmd-container"></div>
+          </div>
+          <div id="pdf-wrap" class="pdf-wrap hidden">
+            <iframe id="pdf-frame" title="PDF 樂譜預覽"></iframe>
+          </div>
+        </div>
+        <div id="stage-splitter" class="stage-splitter" title="上下拖曳調整曲譜與鋼琴比例">
+          <span class="splitter-grip"></span>
+        </div>
+        <div id="piano-pane" class="piano-pane">
+          <canvas id="piano-roll-canvas"></canvas>
+        </div>
       </div>
     </div>
   </main>
@@ -310,6 +338,7 @@
   </div>
 
   <script src="/static/opensheetmusicdisplay.min.js"></script>
+  <script src="/static/piano_roll.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

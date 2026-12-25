@@ -542,6 +542,32 @@ def _test_9_delete_song_and_guards() -> str:
     return "DELETE song + guards + redesigned UI markup verified"
 
 
+def _test_10_piano_roll_asset_and_markup() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+
+        r_js = c.get("/static/piano_roll.js")
+        assert r_js.status_code == 200 and b"PianoRollEngine" in r_js.data, r_js.status_code
+
+        html = c.get("/").data
+        for token in (
+            b"layout-sheet-btn",
+            b"layout-split-btn",
+            b"layout-piano-btn",
+            b"piano-roll-canvas",
+            b"stage-splitter",
+            b"piano-range-select",
+            b"piano-label-select",
+        ):
+            assert token in html, f"Missing piano roll UI token: {token}"
+    return "piano_roll.js 200 OK + 3-mode layout markup verified"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -553,6 +579,7 @@ def run_self_test() -> int:
         ("7 YouTube URL import & queue", _test_7_youtube_url_validation_and_queue),
         ("8 Practice stems & mixer API", _test_8_practice_stems_and_api),
         ("9 Delete song & redesign markup", _test_9_delete_song_and_guards),
+        ("10 Piano roll asset & markup", _test_10_piano_roll_asset_and_markup),
     ]
     passed = 0
     for name, fn in tests:

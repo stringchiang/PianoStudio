@@ -872,7 +872,7 @@ def create_app(
 
         if method == "GET" and path.startswith("/static/"):
             name = path[len("/static/") :]
-            if name not in {"style.css", "app.js", "opensheetmusicdisplay.min.js"}:
+            if name not in {"style.css", "app.js", "piano_roll.js", "opensheetmusicdisplay.min.js"}:
                 return Response("Not found", status=404)
             target = STATIC_DIR / name
             if not target.is_file():

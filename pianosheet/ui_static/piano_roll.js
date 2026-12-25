@@ -1,0 +1,682 @@
+/* Synthesia-style falling-notes piano roll engine for PianoSheet Studio.
+ * Zero-dependency browser module (also Node-importable for parser testing).
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  }
+  if (typeof window !== "undefined") {
+    window.PianoRollEngine = api;
+  }
+})(typeof self !== "undefined" ? self : this, () => {
+  const STEP_PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  const BLACK_PCS = new Set([1, 3, 6, 8, 10]);
+  const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  const SOLFEGE_MAP = { 0: "1", 2: "2", 4: "3", 5: "4", 7: "5", 9: "6", 11: "7" };
+  // Offset ratio of black key left edge relative to the boundary between adjacent white keys.
+  const BLACK_OFFSET_RATIO = { 1: 0.60, 3: 0.40, 6: 0.62, 8: 0.50, 10: 0.38 };
+
+  const COLORS = {
+    LH: { white: "#f08cf8", black: "#c85ad8", border: "#ffd6ff", glow: "rgba(240, 140, 248, 0.72)", activeKeyBlack: "#e879f9" },
+    RH: { white: "#79b8ff", black: "#3b82f6", border: "#dbeafe", glow: "rgba(121, 184, 255, 0.72)", activeKeyBlack: "#60a5fa" },
+  };
+
+  function getDirectChildrenByTag(el, tagName) {
+    const out = [];
+    if (!el || !el.childNodes) return out;
+    const target = tagName.toLowerCase();
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const ch = el.childNodes[i];
+      if (ch.nodeType === 1 && (ch.tagName || ch.nodeName || "").toLowerCase() === target) {
+        out.push(ch);
+      }
+    }
+    return out;
+  }
+
+  function getFirstChildByTag(el, tagName) {
+    if (!el || !el.childNodes) return null;
+    const target = tagName.toLowerCase();
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const ch = el.childNodes[i];
+      if (ch.nodeType === 1 && (ch.tagName || ch.nodeName || "").toLowerCase() === target) {
+        return ch;
+      }
+    }
+    return null;
+  }
+
+  function getChildText(el, tagName) {
+    const ch = getFirstChildByTag(el, tagName);
+    return ch && typeof ch.textContent === "string" ? ch.textContent.trim() : "";
+  }
+
+  function getAttr(el, name) {
+    if (!el || typeof el.getAttribute !== "function") return "";
+    return el.getAttribute(name) || "";
+  }
+
+  function parseMusicXml(xmlText, domParserOverride) {
+    const ParserCtor = domParserOverride || (typeof DOMParser !== "undefined" ? DOMParser : null);
+    if (!ParserCtor) {
+      throw new Error("DOMParser is not available in this environment");
+    }
+    const parser = typeof ParserCtor === "function" ? new ParserCtor() : ParserCtor;
+    const doc = parser.parseFromString(xmlText, "application/xml");
+    const rootEl = doc && doc.documentElement ? doc.documentElement : doc;
+
+    // Build part-id -> lowercased part-name map
+    const partNames = new Map();
+    const partList = getFirstChildByTag(rootEl, "part-list");
+    if (partList) {
+      for (const sp of getDirectChildrenByTag(partList, "score-part")) {
+        const pid = getAttr(sp, "id");
+        const name = getChildText(sp, "part-name").toLowerCase();
+        if (pid) partNames.set(pid, name);
+      }
+    }
+
+    const parts = getDirectChildrenByTag(rootEl, "part");
+    if (!parts.length) {
+      return { notes: [], measureStartsWn: [], minMidi: 48, maxMidi: 83, totalWn: 0 };
+    }
+
+    // Prefer the Piano part on 3-staff Piano-Vocal scores
+    let targetPart = parts[0];
+    for (const p of parts) {
+      const pid = getAttr(p, "id");
+      if ((partNames.get(pid) || "").includes("piano")) {
+        targetPart = p;
+        break;
+      }
+    }
+
+    const notes = [];
+    const measureStartsWn = [];
+    const openTies = new Map(); // `${hand}:${voice}:${midi}` -> noteObj
+    let divisions = 1;
+    let beats = 4;
+    let beatType = 4;
+    let measureStartWn = 0;
+    let maxWnSeen = 0;
+
+    for (const measure of getDirectChildrenByTag(targetPart, "measure")) {
+      measureStartsWn.push(measureStartWn);
+      let curTicks = 0;
+      let maxEndTicks = 0;
+      let lastNoteStartTicks = 0;
+
+      const children = measure.childNodes || [];
+      for (let i = 0; i < children.length; i++) {
+        const el = children[i];
+        if (!el || el.nodeType !== 1) continue;
+        const tag = (el.tagName || el.nodeName || "").toLowerCase();
+
+        if (tag === "attributes") {
+          const divTxt = getChildText(el, "divisions");
+          if (divTxt) {
+            const parsed = Number(divTxt);
+            if (Number.isFinite(parsed) && parsed > 0) divisions = parsed;
+          }
+          const timeEl = getFirstChildByTag(el, "time");
+          if (timeEl) {
+            const bTxt = getChildText(timeEl, "beats");
+            const btTxt = getChildText(timeEl, "beat-type");
+            if (bTxt && Number(bTxt) > 0) beats = Number(bTxt);
+            if (btTxt && Number(btTxt) > 0) beatType = Number(btTxt);
+          }
+          continue;
+        }
+
+        if (tag === "backup") {
+          const dur = Number(getChildText(el, "duration")) || 0;
+          curTicks = Math.max(0, curTicks - dur);
+          continue;
+        }
+
+        if (tag === "forward") {
+          const dur = Number(getChildText(el, "duration")) || 0;
+          curTicks += dur;
+          if (curTicks > maxEndTicks) maxEndTicks = curTicks;
+          continue;
+        }
+
+        if (tag !== "note") continue;
+        if (getFirstChildByTag(el, "grace")) continue;
+
+        const isChord = Boolean(getFirstChildByTag(el, "chord"));
+        const isRest = Boolean(getFirstChildByTag(el, "rest"));
+        const dur = Math.max(0, Number(getChildText(el, "duration")) || 0);
+        const startTicks = isChord ? lastNoteStartTicks : curTicks;
+        const endTicks = startTicks + dur;
+
+        if (!isChord) {
+          lastNoteStartTicks = startTicks;
+          curTicks = endTicks;
+          if (endTicks > maxEndTicks) maxEndTicks = endTicks;
+        }
+
+        if (isRest || dur <= 0) continue;
+
+        const pitchEl = getFirstChildByTag(el, "pitch");
+        if (!pitchEl) continue;
+        const step = getChildText(pitchEl, "step").toUpperCase();
+        const octaveTxt = getChildText(pitchEl, "octave");
+        if (!(step in STEP_PC) || octaveTxt === "") continue;
+        const alter = Number(getChildText(pitchEl, "alter")) || 0;
+        const octave = Number(octaveTxt);
+        const midi = Math.round((octave + 1) * 12 + STEP_PC[step] + alter);
+        if (midi < 21 || midi > 108) continue;
+
+        const staffTxt = getChildText(el, "staff");
+        const hand = staffTxt === "2" ? "LH" : "RH";
+        const voice = getChildText(el, "voice") || "1";
+
+        let fingering = null;
+        const notationsEl = getFirstChildByTag(el, "notations");
+        if (notationsEl) {
+          for (const techEl of getDirectChildrenByTag(notationsEl, "technical")) {
+            const fTxt = getChildText(techEl, "fingering");
+            if (fTxt) {
+              const fNum = parseInt(fTxt, 10);
+              if (fNum >= 1 && fNum <= 5) {
+                fingering = fNum;
+                break;
+              }
+            }
+          }
+        }
+
+        let hasTieStart = false;
+        let hasTieStop = false;
+        for (const tEl of getDirectChildrenByTag(el, "tie")) {
+          const tType = getAttr(tEl, "type").toLowerCase();
+          if (tType === "start") hasTieStart = true;
+          else if (tType === "stop") hasTieStop = true;
+        }
+
+        const wnStart = measureStartWn + startTicks / (divisions * 4);
+        const wnEnd = measureStartWn + endTicks / (divisions * 4);
+        if (wnEnd > maxWnSeen) maxWnSeen = wnEnd;
+
+        const exactKey = `${hand}:${voice}:${midi}`;
+        let matchedKey = null;
+        let openNote = null;
+
+        if (hasTieStop) {
+          const cand = openTies.get(exactKey);
+          if (cand && Math.abs(cand.wnEnd - wnStart) < 1e-3) {
+            matchedKey = exactKey;
+            openNote = cand;
+          } else {
+            // Fallback when voice ID changes across barlines
+            for (const [k, n] of openTies.entries()) {
+              if (n.hand === hand && n.midi === midi && Math.abs(n.wnEnd - wnStart) < 1e-3) {
+                matchedKey = k;
+                openNote = n;
+                break;
+              }
+            }
+          }
+        }
+
+        if (openNote) {
+          openNote.wnEnd = wnEnd;
+          if (matchedKey !== exactKey) {
+            openTies.delete(matchedKey);
+            if (hasTieStart) openTies.set(exactKey, openNote);
+          } else if (!hasTieStart) {
+            openTies.delete(exactKey);
+          }
+        } else {
+          const nt = { midi, wnStart, wnEnd, hand, fingering };
+          notes.push(nt);
+          if (hasTieStart) openTies.set(exactKey, nt);
+        }
+      }
+
+      const nominalMeasureWn = beats / beatType;
+      const measuredWn = maxEndTicks > 0 ? maxEndTicks / (divisions * 4) : 0;
+      measureStartWn += Math.max(measuredWn, nominalMeasureWn);
+    }
+
+    notes.sort((a, b) => a.wnStart - b.wnStart || a.midi - b.midi);
+
+    let minMidi = Infinity;
+    let maxMidi = -Infinity;
+    for (const n of notes) {
+      if (n.midi < minMidi) minMidi = n.midi;
+      if (n.midi > maxMidi) maxMidi = n.midi;
+    }
+    if (!Number.isFinite(minMidi) || !Number.isFinite(maxMidi)) {
+      minMidi = 48;
+      maxMidi = 83;
+    }
+
+    return {
+      notes,
+      measureStartsWn,
+      minMidi,
+      maxMidi,
+      totalWn: Math.max(measureStartWn, maxWnSeen),
+    };
+  }
+
+  function computeKeyRange(minMidi, maxMidi, rangeMode) {
+    if (rangeMode === "88") return { minKey: 21, maxKey: 108 };
+    let lo = Math.max(21, minMidi - 4);
+    let hi = Math.min(108, maxMidi + 4);
+    if (hi - lo < 36) {
+      const mid = Math.round((lo + hi) / 2);
+      lo = Math.max(21, mid - 18);
+      hi = Math.min(108, lo + 36);
+      if (hi === 108) lo = Math.max(21, 108 - 36);
+    }
+    // Snap down to white key C or F (or A0=21)
+    while (lo > 21) {
+      const pc = lo % 12;
+      if (!BLACK_PCS.has(pc) && (pc === 0 || pc === 5)) break;
+      lo--;
+    }
+    // Snap up to white key B or E (or C8=108)
+    while (hi < 108) {
+      const pc = hi % 12;
+      if (!BLACK_PCS.has(pc) && (pc === 11 || pc === 4)) break;
+      hi++;
+    }
+    return { minKey: lo, maxKey: hi };
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    const rad = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  class PianoRollView {
+    constructor(canvas, options = {}) {
+      this.canvas = canvas;
+      this.ctx = canvas ? canvas.getContext("2d") : null;
+      this.notes = [];
+      this.measureStartsWn = [];
+      this.minMidi = 48;
+      this.maxMidi = 83;
+      this.bpm = options.bpm || 100;
+      this.currentWn = 0;
+      this.isPlaying = false;
+      this.rangeMode = options.rangeMode || "auto";
+      this.keyLabelMode = options.keyLabelMode || "solfege";
+      this.lookaheadSec = options.lookaheadSec || 2.8;
+
+      this.cssWidth = 0;
+      this.cssHeight = 0;
+      this.dpr = 1;
+      this.minKey = 48;
+      this.maxKey = 83;
+      this.whiteW = 24;
+      this.blackW = 15;
+      this.kbH = 110;
+      this.waterfallH = 200;
+      this.hitY = 200;
+      this.keyRects = {};
+
+      if (typeof ResizeObserver !== "undefined" && canvas && canvas.parentElement) {
+        this._ro = new ResizeObserver(() => this.resize());
+        this._ro.observe(canvas.parentElement);
+      }
+      this.resize();
+    }
+
+    _recomputeGeometry() {
+      const range = computeKeyRange(this.minMidi, this.maxMidi, this.rangeMode);
+      this.minKey = range.minKey;
+      this.maxKey = range.maxKey;
+      this.keyRects = {};
+      if (this.cssWidth <= 0 || this.cssHeight <= 0) return;
+
+      this.kbH = Math.round(Math.max(88, Math.min(156, this.cssHeight * 0.30)));
+      this.waterfallH = Math.max(40, this.cssHeight - this.kbH);
+      this.hitY = this.waterfallH;
+
+      let whiteCount = 0;
+      for (let m = this.minKey; m <= this.maxKey; m++) {
+        if (!BLACK_PCS.has(m % 12)) whiteCount++;
+      }
+      whiteCount = Math.max(1, whiteCount);
+      this.whiteW = this.cssWidth / whiteCount;
+      this.blackW = this.whiteW * 0.62;
+
+      let wIdx = 0;
+      for (let m = this.minKey; m <= this.maxKey; m++) {
+        const pc = m % 12;
+        const octave = Math.floor(m / 12) - 1;
+        if (!BLACK_PCS.has(pc)) {
+          this.keyRects[m] = { x: wIdx * this.whiteW, w: this.whiteW, isBlack: false, pc, octave };
+          wIdx++;
+        } else {
+          const boundaryX = wIdx * this.whiteW;
+          const ratio = BLACK_OFFSET_RATIO[pc] ?? 0.5;
+          this.keyRects[m] = { x: boundaryX - this.blackW * ratio, w: this.blackW, isBlack: true, pc, octave };
+        }
+      }
+    }
+
+    resize() {
+      if (!this.canvas || !this.canvas.parentElement) return;
+      const rect = this.canvas.parentElement.getBoundingClientRect();
+      const w = Math.max(0, Math.floor(rect.width));
+      const h = Math.max(0, Math.floor(rect.height));
+      if (w === 0 || h === 0) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (w === this.cssWidth && h === this.cssHeight && dpr === this.dpr) return;
+      this.cssWidth = w;
+      this.cssHeight = h;
+      this.dpr = dpr;
+      this.canvas.width = Math.round(w * dpr);
+      this.canvas.height = Math.round(h * dpr);
+      this._recomputeGeometry();
+      this.render();
+    }
+
+    setScore(xmlText, bpm) {
+      if (!xmlText) {
+        this.clear();
+        return;
+      }
+      try {
+        const parsed = parseMusicXml(xmlText);
+        this.notes = parsed.notes;
+        this.measureStartsWn = parsed.measureStartsWn;
+        this.minMidi = parsed.minMidi;
+        this.maxMidi = parsed.maxMidi;
+      } catch {
+        this.notes = [];
+        this.measureStartsWn = [];
+        this.minMidi = 48;
+        this.maxMidi = 83;
+      }
+      if (bpm && Number.isFinite(bpm) && bpm > 0) this.bpm = bpm;
+      this.currentWn = 0;
+      this._recomputeGeometry();
+      this.render();
+    }
+
+    clear() {
+      this.notes = [];
+      this.measureStartsWn = [];
+      this.minMidi = 48;
+      this.maxMidi = 83;
+      this.currentWn = 0;
+      this._recomputeGeometry();
+      this.render();
+    }
+
+    setTime(wn, playing = false) {
+      this.currentWn = Math.max(0, wn || 0);
+      this.isPlaying = Boolean(playing);
+      this.render();
+    }
+
+    setOptions(opts = {}) {
+      let needGeom = false;
+      if (opts.rangeMode && opts.rangeMode !== this.rangeMode) {
+        this.rangeMode = opts.rangeMode;
+        needGeom = true;
+      }
+      if (opts.keyLabelMode && opts.keyLabelMode !== this.keyLabelMode) {
+        this.keyLabelMode = opts.keyLabelMode;
+      }
+      if (opts.bpm && Number.isFinite(opts.bpm) && opts.bpm > 0) {
+        this.bpm = opts.bpm;
+      }
+      if (needGeom) this._recomputeGeometry();
+      this.render();
+    }
+
+    render() {
+      if (!this.ctx || this.cssWidth <= 0 || this.cssHeight <= 0) return;
+      const ctx = this.ctx;
+      const w = this.cssWidth;
+      const h = this.cssHeight;
+      const hitY = this.hitY;
+      const wfH = this.waterfallH;
+      const kbH = this.kbH;
+      const lookaheadWn = Math.max(0.05, this.lookaheadSec * (this.bpm / 240));
+      const wnNow = this.currentWn;
+      const wnMax = wnNow + lookaheadWn;
+
+      ctx.save();
+      ctx.scale(this.dpr, this.dpr);
+
+      // 1. Waterfall background
+      ctx.fillStyle = "#0a0c12";
+      ctx.fillRect(0, 0, w, wfH);
+
+      // Subtle black-key lane shading + octave gridlines
+      for (let m = this.minKey; m <= this.maxKey; m++) {
+        const kr = this.keyRects[m];
+        if (!kr) continue;
+        if (kr.isBlack) {
+          ctx.fillStyle = "rgba(0, 0, 0, 0.28)";
+          ctx.fillRect(kr.x, 0, kr.w, wfH);
+        } else if (kr.pc === 0) {
+          ctx.fillStyle = "rgba(255, 255, 255, 0.10)";
+          ctx.fillRect(kr.x, 0, 1, wfH);
+        } else if (kr.pc === 5) {
+          ctx.fillStyle = "rgba(255, 255, 255, 0.04)";
+          ctx.fillRect(kr.x, 0, 1, wfH);
+        }
+      }
+
+      // Moving horizontal measure gridlines
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+      ctx.lineWidth = 1;
+      for (let i = 0; i < this.measureStartsWn.length; i++) {
+        const mWn = this.measureStartsWn[i];
+        if (mWn < wnNow) continue;
+        if (mWn > wnMax) break;
+        const y = Math.round(hitY - ((mWn - wnNow) / lookaheadWn) * wfH) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+
+      // Collect visible falling notes & currently active keys
+      const activeHands = new Map(); // midi -> "LH" | "RH"
+      const whiteBars = [];
+      const blackBars = [];
+
+      for (let i = 0; i < this.notes.length; i++) {
+        const nt = this.notes[i];
+        if (nt.wnStart > wnMax) break; // sorted by wnStart
+        if (nt.wnEnd < wnNow) continue;
+        const kr = this.keyRects[nt.midi];
+        if (!kr) continue;
+        if (nt.wnStart <= wnNow && wnNow < nt.wnEnd) {
+          activeHands.set(nt.midi, nt.hand);
+        }
+        if (kr.isBlack) blackBars.push({ nt, kr });
+        else whiteBars.push({ nt, kr });
+      }
+
+      // 2. Falling note bars (white-key bars first, black-key bars on top)
+      const drawBars = (list) => {
+        for (const { nt, kr } of list) {
+          const rawBottom = hitY - ((nt.wnStart - wnNow) / lookaheadWn) * wfH;
+          const rawTop = hitY - ((nt.wnEnd - wnNow) / lookaheadWn) * wfH;
+          const yBottom = Math.min(hitY, rawBottom);
+          let yTop = Math.max(0, rawTop);
+          let barH = yBottom - yTop;
+          if (barH <= 1) continue;
+          if (barH > 6) {
+            yTop += 2;
+            barH -= 2;
+          }
+          const pad = kr.isBlack ? 0.5 : 1.0;
+          const bx = kr.x + pad;
+          const bw = Math.max(3, kr.w - pad * 2);
+          const pal = COLORS[nt.hand] || COLORS.RH;
+          const rad = Math.min(5, bw * 0.3, barH * 0.35);
+
+          ctx.fillStyle = kr.isBlack ? pal.black : pal.white;
+          drawRoundedRect(ctx, bx, yTop, bw, barH, rad);
+          ctx.fill();
+
+          ctx.strokeStyle = pal.border;
+          ctx.lineWidth = 0.8;
+          ctx.stroke();
+
+          // Fingering badge inside note bar
+          if (nt.fingering && barH >= 15 && bw >= 11) {
+            const fontSize = Math.max(9, Math.min(13, Math.floor(bw * 0.62)));
+            ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "bottom";
+            const ty = Math.min(hitY - 4, yBottom - 3);
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = "rgba(10, 12, 18, 0.88)";
+            ctx.strokeText(String(nt.fingering), bx + bw / 2, ty);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText(String(nt.fingering), bx + bw / 2, ty);
+          }
+        }
+      };
+
+      drawBars(whiteBars);
+      drawBars(blackBars);
+
+      // 3. Red felt strip along keyboard top edge
+      const feltGrad = ctx.createLinearGradient(0, hitY - 2, 0, hitY + 2);
+      feltGrad.addColorStop(0, "#7f1d1d");
+      feltGrad.addColorStop(0.5, "#ef4444");
+      feltGrad.addColorStop(1, "#450a0a");
+      ctx.fillStyle = feltGrad;
+      ctx.fillRect(0, hitY - 2, w, 4);
+
+      // 4. Piano keyboard (white keys first, black keys on top)
+      const whiteFontSize = Math.max(9, Math.min(13, Math.floor(this.whiteW * 0.45)));
+      for (let m = this.minKey; m <= this.maxKey; m++) {
+        const kr = this.keyRects[m];
+        if (!kr || kr.isBlack) continue;
+        const hand = activeHands.get(m);
+        if (hand) {
+          const pal = COLORS[hand];
+          const kg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + kbH);
+          kg.addColorStop(0, "#ffffff");
+          kg.addColorStop(0.18, pal.white);
+          kg.addColorStop(1, pal.black);
+          ctx.fillStyle = kg;
+        } else {
+          const kg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + kbH);
+          kg.addColorStop(0, "#f8fafc");
+          kg.addColorStop(0.85, "#ffffff");
+          kg.addColorStop(1, "#e2e8f0");
+          ctx.fillStyle = kg;
+        }
+        ctx.fillRect(kr.x, hitY + 1, kr.w, kbH - 1);
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(kr.x, hitY + 1, kr.w, kbH - 1);
+
+        // Key labels
+        const cx = kr.x + kr.w / 2;
+        if (this.keyLabelMode === "solfege" && this.whiteW >= 12) {
+          const lbl = SOLFEGE_MAP[kr.pc] || "";
+          ctx.font = `600 ${whiteFontSize}px system-ui, -apple-system, sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "bottom";
+          ctx.fillStyle = hand ? "#0f172a" : "#334155";
+          ctx.fillText(lbl, cx, hitY + kbH - 6);
+          if (m === 60 && this.whiteW >= 16) {
+            ctx.font = `700 ${Math.max(8, Math.floor(whiteFontSize * 0.72))}px system-ui, sans-serif`;
+            ctx.fillStyle = hand ? "#0f172a" : "#0284c7";
+            ctx.fillText("C4", cx, hitY + kbH - whiteFontSize - 8);
+          }
+        } else if (this.keyLabelMode === "note" && this.whiteW >= 12) {
+          const lbl = kr.pc === 0 ? `C${kr.octave}` : NOTE_NAMES[kr.pc];
+          ctx.font = `${kr.pc === 0 ? 700 : 500} ${Math.max(8, whiteFontSize - (kr.pc === 0 ? 1 : 0))}px system-ui, sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "bottom";
+          ctx.fillStyle = hand ? "#0f172a" : kr.pc === 0 ? "#0284c7" : "#475569";
+          ctx.fillText(lbl, cx, hitY + kbH - 6);
+        } else if (this.keyLabelMode === "none" && kr.pc === 0 && this.whiteW >= 12) {
+          ctx.font = `700 ${Math.max(8, whiteFontSize - 2)}px system-ui, sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "bottom";
+          ctx.fillStyle = hand ? "#0f172a" : "#64748b";
+          ctx.fillText(`C${kr.octave}`, cx, hitY + kbH - 6);
+        }
+      }
+
+      // Black keys on top
+      const blackH = Math.round(kbH * 0.62);
+      for (let m = this.minKey; m <= this.maxKey; m++) {
+        const kr = this.keyRects[m];
+        if (!kr || !kr.isBlack) continue;
+        const hand = activeHands.get(m);
+        if (hand) {
+          const pal = COLORS[hand];
+          const bg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + blackH);
+          bg.addColorStop(0, pal.white);
+          bg.addColorStop(0.35, pal.activeKeyBlack);
+          bg.addColorStop(1, pal.black);
+          ctx.fillStyle = bg;
+          drawRoundedRect(ctx, kr.x, hitY + 1, kr.w, blackH, 3);
+          ctx.fill();
+          ctx.strokeStyle = pal.border;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        } else {
+          const bg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + blackH);
+          bg.addColorStop(0, "#27272a");
+          bg.addColorStop(0.82, "#09090b");
+          bg.addColorStop(1, "#18181b");
+          ctx.fillStyle = bg;
+          drawRoundedRect(ctx, kr.x, hitY + 1, kr.w, blackH, 3);
+          ctx.fill();
+          ctx.strokeStyle = "#000000";
+          ctx.lineWidth = 0.8;
+          ctx.stroke();
+          // Glossy inner edge highlight
+          ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+          ctx.fillRect(kr.x + 2, hitY + 2, Math.max(1, kr.w - 4), Math.max(4, blackH - 12));
+        }
+      }
+
+      // 5. Active note hit glow burst at keyboard contact edge
+      if (activeHands.size > 0) {
+        ctx.save();
+        ctx.globalCompositeOperation = "screen";
+        const r = Math.max(14, this.whiteW * 1.1);
+        for (const [m, hand] of activeHands.entries()) {
+          const kr = this.keyRects[m];
+          if (!kr) continue;
+          const pal = COLORS[hand] || COLORS.RH;
+          const gx = kr.x + kr.w / 2;
+          const grad = ctx.createRadialGradient(gx, hitY, 1, gx, hitY, r);
+          grad.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+          grad.addColorStop(0.32, pal.glow);
+          grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+          ctx.fillStyle = grad;
+          ctx.fillRect(gx - r, hitY - r, r * 2, r * 2);
+        }
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  return { parseMusicXml, computeKeyRange, PianoRollView };
+});

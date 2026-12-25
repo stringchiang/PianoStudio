@@ -532,11 +532,86 @@ audio { width: 100%; height: 32px; }
 .zoom-ctl { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .zoom-ctl input[type="range"] { width: 90px; accent-color: var(--primary); }
 
+.stage-workspace {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: calc(100vh - 275px);
+  min-height: 560px;
+}
+.sheet-pane {
+  position: relative;
+  min-height: 0;
+  width: 100%;
+}
+.stage-splitter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 10px;
+  flex: 0 0 auto;
+  cursor: row-resize;
+  user-select: none;
+  touch-action: none;
+}
+.splitter-grip {
+  width: 52px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  transition: background 0.15s ease, width 0.15s ease;
+}
+.stage-splitter:hover .splitter-grip {
+  background: var(--primary);
+  width: 72px;
+}
+.piano-pane {
+  position: relative;
+  width: 100%;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #0a0c12;
+}
+.piano-pane canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.stage-workspace.layout-split .sheet-pane { flex: 0 0 var(--split-top, 50%); min-height: 160px; }
+.stage-workspace.layout-split .piano-pane { flex: 1 1 0; min-height: 180px; }
+
+.stage-workspace.layout-sheet .sheet-pane { flex: 1 1 100%; min-height: 0; }
+.stage-workspace.layout-sheet .stage-splitter,
+.stage-workspace.layout-sheet .piano-pane { display: none; }
+
+.stage-workspace.layout-piano .sheet-pane,
+.stage-workspace.layout-piano .stage-splitter { display: none; }
+.stage-workspace.layout-piano .piano-pane { flex: 1 1 100%; min-height: 0; }
+
+.hand-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.hand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.hand-dot-lh { background: #f08cf8; }
+.hand-dot-rh { background: #79b8ff; }
+
 .osmd-wrap {
   position: relative;
   width: 100%;
-  height: calc(100vh - 280px);
-  min-height: 540px;
+  height: 100%;
+  min-height: 0;
   border: 1px solid var(--border);
   border-radius: 12px;
   overflow-y: auto;
@@ -573,8 +648,8 @@ audio { width: 100%; height: 32px; }
 
 .pdf-wrap {
   width: 100%;
-  height: calc(100vh - 280px);
-  min-height: 540px;
+  height: 100%;
+  min-height: 0;
   border: 1px solid var(--border);
   border-radius: 12px;
   overflow: hidden;

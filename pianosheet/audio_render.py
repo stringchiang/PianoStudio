@@ -106,6 +106,31 @@ def compute_sync_shift_s(first_measure: MeasureInfo) -> float:
     return round(first_measure.start_s - wav_active_start_s, 6)
 
 
+def build_sync_map(
+    measures: list[MeasureInfo],
+    bpm: float,
+    compare_shift_s: float = 0.0,
+) -> dict:
+    """Build per-measure whole-note <-> real-audio-second map for OSMD live cursor sync."""
+    return {
+        "bpm": round(bpm),
+        "bpm_raw": bpm,
+        "compare_shift_s": round(compare_shift_s, 4),
+        "measures": [
+            {
+                "index": m.index,
+                "score_start_wn": round(m.slot_start / 16.0, 6),
+                "score_end_wn": round(m.slot_end / 16.0, 6),
+                "active_start_wn": round(m.active_slot_start / 16.0, 6),
+                "active_end_wn": round(m.active_slot_end / 16.0, 6),
+                "audio_start_s": round(m.start_s, 4),
+                "audio_end_s": round(m.end_s, 4),
+            }
+            for m in measures
+        ],
+    }
+
+
 def render_compare_wav(
     synced_xml_path: Path,
     original_audio_path: Path,

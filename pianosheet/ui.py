@@ -408,6 +408,106 @@ class JobManager:
                 self._queue.task_done()
 
 
+def load_or_synthesize_sync_map(track_key: str, song_id: str, results_root: Path) -> dict | None:
+    """Return sync_map.json if present, or synthesize one from playback.json / report.json."""
+    sub = TRACK_DIR_MAP.get(track_key)
+    if not sub or not song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
+        return None
+    song_dir = (results_root / sub / song_id).resolve()
+    base = (results_root / sub).resolve()
+    try:
+        if not song_dir.is_relative_to(base) or not song_dir.is_dir():
+            return None
+    except AttributeError:
+        if str(base) not in str(song_dir) or not song_dir.is_dir():
+            return None
+
+    sm_path = song_dir / "sync_map.json"
+    if sm_path.is_file():
+        try:
+            return json.loads(sm_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    rep_path = song_dir / "report.json"
+    if not rep_path.is_file():
+        return None
+    try:
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    bpm = float(rep.get("bpm_raw") or rep.get("bpm") or 120.0)
+    shift_s = float(rep.get("outputs", {}).get("compare_wav", {}).get("shift_s") or 0.0)
+
+    # Check cached SheetSage2 playback.json for exact per-measure real-audio mapping
+    pb_candidates = [
+        results_root / "v2-track-b" / song_id / "ss2" / "playback.json",
+        results_root / "stage3-v1-ab" / song_id / "ss2" / "playback.json",
+    ]
+    for pb_path in pb_candidates:
+        if pb_path.is_file():
+            try:
+                pb = json.loads(pb_path.read_text(encoding="utf-8"))
+                raw_ms = pb.get("measures") or []
+                if raw_ms:
+                    measures = []
+                    for rm in raw_ms:
+                        ss = float(rm["score_start"])
+                        se = float(rm["score_end"])
+                        lr = float(rm.get("leading_rest", 0.0))
+                        tr = float(rm.get("trailing_rest", 0.0))
+                        measures.append(
+                            {
+                                "index": int(rm["index"]),
+                                "score_start_wn": round(ss, 6),
+                                "score_end_wn": round(se, 6),
+                                "active_start_wn": round(ss + lr, 6),
+                                "active_end_wn": round(max(ss + lr + 0.0625, se - tr), 6),
+                                "audio_start_s": round(float(rm["start"]), 4),
+                                "audio_end_s": round(float(rm["end"]), 4),
+                            }
+                        )
+                    return {
+                        "bpm": round(bpm),
+                        "bpm_raw": bpm,
+                        "compare_shift_s": round(shift_s, 4),
+                        "measures": measures,
+                    }
+            except (OSError, json.JSONDecodeError, KeyError, ValueError):
+                continue
+
+    # Uniform measure fallback from report.json
+    n_meas = max(1, int(rep.get("n_measures") or 1))
+    meter_txt = str(rep.get("meter") or "4/4")
+    try:
+        m_num, m_den = (int(x) for x in meter_txt.split("/", 1))
+        bar_wn = m_num / max(1, m_den)
+    except (ValueError, ZeroDivisionError):
+        bar_wn = 1.0
+    if bar_wn < 0.25:
+        bar_wn = 1.0
+    bar_s = bar_wn * 4.0 * (60.0 / max(30.0, bpm))
+    t0 = max(0.0, shift_s)
+    return {
+        "bpm": round(bpm),
+        "bpm_raw": bpm,
+        "compare_shift_s": round(shift_s, 4),
+        "measures": [
+            {
+                "index": i,
+                "score_start_wn": round(i * bar_wn, 6),
+                "score_end_wn": round((i + 1) * bar_wn, 6),
+                "active_start_wn": round(i * bar_wn, 6),
+                "active_end_wn": round((i + 1) * bar_wn, 6),
+                "audio_start_s": round(t0 + i * bar_s, 4),
+                "audio_end_s": round(t0 + (i + 1) * bar_s, 4),
+            }
+            for i in range(n_meas)
+        ],
+    }
+
+
 def create_app(
     results_root: Path | None = None,
     uploads_root: Path | None = None,
@@ -430,7 +530,7 @@ def create_app(
 
         if method == "GET" and path.startswith("/static/"):
             name = path[len("/static/") :]
-            if name not in {"style.css", "app.js"}:
+            if name not in {"style.css", "app.js", "opensheetmusicdisplay.min.js"}:
                 return Response("Not found", status=404)
             target = STATIC_DIR / name
             if not target.is_file():
@@ -439,6 +539,17 @@ def create_app(
 
         if method == "GET" and path == "/api/songs":
             return _json_response({"songs": scan_songs(r_root)})
+
+        if method == "GET" and path.startswith("/api/sync-map/"):
+            rest = path[len("/api/sync-map/") :].split("/")
+            if len(rest) != 2:
+                return _json_response({"error": "Invalid sync-map path"}, status=400)
+            track_key = urllib.parse.unquote(rest[0])
+            song_id = urllib.parse.unquote(rest[1])
+            smap = load_or_synthesize_sync_map(track_key, song_id, r_root)
+            if smap is None:
+                return _json_response({"error": "Sync map not found"}, status=404)
+            return _json_response(smap)
 
         if method == "GET" and path == "/api/jobs":
             return _json_response(jobs.snapshot())

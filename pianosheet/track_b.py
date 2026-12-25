@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from pianosheet.arrange import arrange_accompaniment, check_playability
-from pianosheet.audio_render import render_compare_wav, render_pdf, render_wav
+from pianosheet.audio_render import build_sync_map, render_compare_wav, render_pdf, render_wav
 from pianosheet.common import REPO_ROOT, PianoSheetError, SongBlueprint
 from pianosheet.engrave import (
     build_leadsheet_score,
@@ -189,6 +189,11 @@ def build_track_b_from_blueprint(
     }
     (song_out / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    shift_s = float(outputs.get("compare_wav", {}).get("shift_s", 0.0) or 0.0)
+    (song_out / "sync_map.json").write_text(
+        json.dumps(build_sync_map(bp.measures, bp.bpm, shift_s), ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
     (song_out / "proofread.md").write_text(_render_proofread(report), encoding="utf-8")
     return report

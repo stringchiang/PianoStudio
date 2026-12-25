@@ -134,11 +134,34 @@
 
           <div id="download-bar" class="download-bar"></div>
 
-          <div class="pdf-toolbar">
-            <span id="pdf-label" class="muted">PDF 樂譜預覽</span>
-            <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
+          <div class="preview-mode-bar">
+            <div class="preview-switch">
+              <button id="mode-osmd-btn" type="button" class="tab-btn active">▶ 互動跟譜（即時亮燈）</button>
+              <button id="mode-pdf-btn" type="button" class="tab-btn">📄 PDF 預覽</button>
+            </div>
+            <div id="osmd-controls" class="osmd-controls">
+              <span id="sync-status" class="pill">跟隨：尚未播放</span>
+              <label class="inline-check">
+                <input id="auto-scroll-check" type="checkbox" checked />
+                <span>自動捲動</span>
+              </label>
+              <label class="zoom-ctl">
+                <span>縮放 <strong id="zoom-val">95%</strong></span>
+                <input id="zoom-slider" type="range" min="65" max="130" step="5" value="95" />
+              </label>
+              <button id="cursor-reset-btn" type="button" class="btn btn-ghost small">⏮ 回到開頭</button>
+            </div>
+            <div id="pdf-controls" class="osmd-controls hidden">
+              <span id="pdf-label" class="muted">PDF 樂譜預覽</span>
+              <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
+            </div>
           </div>
-          <div class="pdf-wrap">
+
+          <div id="osmd-wrap" class="osmd-wrap">
+            <div id="osmd-status" class="osmd-status hidden"></div>
+            <div id="osmd-container"></div>
+          </div>
+          <div id="pdf-wrap" class="pdf-wrap hidden">
             <iframe id="pdf-frame" title="PDF 樂譜預覽"></iframe>
           </div>
         </div>
@@ -146,6 +169,7 @@
     </section>
   </main>
 
+  <script src="/static/opensheetmusicdisplay.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -26,16 +26,43 @@
   const audioPianoMissing = document.getElementById("audio-piano-missing");
   const audioCompare = document.getElementById("audio-compare");
   const audioCompareMissing = document.getElementById("audio-compare-missing");
+
+  const modeOsmdBtn = document.getElementById("mode-osmd-btn");
+  const modePdfBtn = document.getElementById("mode-pdf-btn");
+  const osmdControls = document.getElementById("osmd-controls");
+  const pdfControls = document.getElementById("pdf-controls");
+  const osmdWrap = document.getElementById("osmd-wrap");
+  const osmdStatus = document.getElementById("osmd-status");
+  const osmdContainer = document.getElementById("osmd-container");
+  const pdfWrap = document.getElementById("pdf-wrap");
   const pdfFrame = document.getElementById("pdf-frame");
   const pdfLabel = document.getElementById("pdf-label");
   const pdfOpenLink = document.getElementById("pdf-open-link");
+
+  const syncStatus = document.getElementById("sync-status");
+  const autoScrollCheck = document.getElementById("auto-scroll-check");
+  const zoomSlider = document.getElementById("zoom-slider");
+  const zoomVal = document.getElementById("zoom-val");
+  const cursorResetBtn = document.getElementById("cursor-reset-btn");
 
   let pickedFiles = [];
   let songs = [];
   let activeSongId = null;
   let activeViewKey = null; // "a_piano" | "b_piano" | "b_leadsheet"
+  let previewMode = "osmd"; // "osmd" | "pdf"
   let prevDoneCount = 0;
   let pollTimer = null;
+
+  // ---- OSMD live follow-along state ----
+  let osmd = null;
+  let currentXmlKey = "";
+  let renderToken = 0;
+  let cursorTimeline = []; // whole-note RealValue at each cursor step
+  let currentStep = -1;
+  let activeHighlightEls = [];
+  let currentSyncMap = null;
+  let activeAudioMode = "piano"; // "piano" | "compare"
+  let rafId = null;
 
   function fmtSize(bytes) {
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -242,6 +269,272 @@
     }
   }
 
+  // ---- OSMD Interactive Score & Cursor Highlighting ----
+  function clearHighlights() {
+    for (const el of activeHighlightEls) {
+      el.classList.remove("osmd-note-active");
+    }
+    activeHighlightEls = [];
+  }
+
+  function highlightCurrentNotes() {
+    clearHighlights();
+    if (!osmd || !osmd.cursor || osmd.cursor.hidden) return;
+    let gnotes = [];
+    try {
+      gnotes = osmd.cursor.GNotesUnderCursor() || [];
+    } catch {
+      return;
+    }
+    for (const gn of gnotes) {
+      let svgEl = null;
+      try {
+        if (typeof gn.getSVGGElement === "function") {
+          svgEl = gn.getSVGGElement();
+        }
+      } catch {
+        svgEl = null;
+      }
+      if (!svgEl && gn.vfnote && gn.vfnote[0] && gn.vfnote[0].attrs && gn.vfnote[0].attrs.el) {
+        svgEl = gn.vfnote[0].attrs.el;
+      }
+      if (svgEl) {
+        svgEl.classList.add("osmd-note-active");
+        activeHighlightEls.push(svgEl);
+      }
+    }
+  }
+
+  function buildCursorTimeline() {
+    cursorTimeline = [];
+    if (!osmd || !osmd.cursor) return;
+    osmd.cursor.reset();
+    const maxSteps = 20000;
+    for (let i = 0; i < maxSteps && !osmd.cursor.iterator.EndReached; i++) {
+      cursorTimeline.push(osmd.cursor.iterator.currentTimeStamp.RealValue);
+      osmd.cursor.next();
+    }
+    osmd.cursor.reset();
+    osmd.cursor.show();
+    currentStep = 0;
+    highlightCurrentNotes();
+  }
+
+  function findStepIndex(wn) {
+    const n = cursorTimeline.length;
+    if (!n) return -1;
+    if (wn <= cursorTimeline[0]) return 0;
+    if (wn >= cursorTimeline[n - 1]) return n - 1;
+    let lo = 0;
+    let hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (cursorTimeline[mid] <= wn + 1e-5) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  function timeToWholeNotes(t, mode) {
+    if (!currentSyncMap) return 0;
+    if (mode === "piano") {
+      const bpm = currentSyncMap.bpm || 120;
+      return Math.max(0, t * (bpm / 240.0));
+    }
+    const ms = currentSyncMap.measures || [];
+    if (!ms.length) {
+      const bpm = currentSyncMap.bpm || 120;
+      return Math.max(0, t * (bpm / 240.0));
+    }
+    if (t <= ms[0].audio_start_s) return ms[0].active_start_wn;
+    for (let i = 0; i < ms.length; i++) {
+      const m = ms[i];
+      if (t <= m.audio_end_s || i === ms.length - 1) {
+        const dur = Math.max(1e-4, m.audio_end_s - m.audio_start_s);
+        const frac = Math.max(0, Math.min(1, (t - m.audio_start_s) / dur));
+        return m.active_start_wn + frac * (m.active_end_wn - m.active_start_wn);
+      }
+    }
+    return ms[ms.length - 1].active_end_wn;
+  }
+
+  function scrollCursorIntoView() {
+    if (!autoScrollCheck.checked || !osmd || !osmd.cursor || !osmd.cursor.cursorElement) return;
+    const cRect = osmd.cursor.cursorElement.getBoundingClientRect();
+    const wRect = osmdWrap.getBoundingClientRect();
+    if (cRect.height === 0 && cRect.width === 0) return;
+    const relTop = cRect.top - wRect.top;
+    const bandTop = wRect.height * 0.22;
+    const bandBot = wRect.height * 0.72;
+    if (relTop < bandTop || relTop > bandBot) {
+      osmdWrap.scrollTop += relTop - wRect.height * 0.35;
+    }
+  }
+
+  function syncCursorToTime(t, mode) {
+    if (!osmd || !osmd.cursor || !cursorTimeline.length) return;
+    const wn = timeToWholeNotes(t, mode);
+    const target = findStepIndex(wn);
+    if (target < 0 || target === currentStep) return;
+
+    if (target === currentStep + 1) {
+      osmd.cursor.next();
+    } else if (target > currentStep && target - currentStep <= 48) {
+      for (let i = currentStep; i < target; i++) osmd.cursor.next();
+    } else {
+      osmd.cursor.reset();
+      for (let i = 0; i < target; i++) osmd.cursor.next();
+    }
+    currentStep = target;
+    osmd.cursor.show();
+    highlightCurrentNotes();
+    scrollCursorIntoView();
+  }
+
+  function tick() {
+    const audioEl = activeAudioMode === "compare" ? audioCompare : audioPiano;
+    if (!audioEl || audioEl.paused || audioEl.ended) {
+      rafId = null;
+      return;
+    }
+    syncCursorToTime(audioEl.currentTime || 0, activeAudioMode);
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function startSyncLoop(mode) {
+    activeAudioMode = mode;
+    syncStatus.textContent = mode === "compare" ? "▶ 跟隨 compare.wav" : "▶ 跟隨 piano.wav";
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function stopSyncLoop() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (audioPiano.paused && audioCompare.paused) {
+      syncStatus.textContent = "跟隨：已暫停";
+    }
+  }
+
+  audioPiano.addEventListener("play", () => {
+    if (!audioCompare.paused) audioCompare.pause();
+    startSyncLoop("piano");
+  });
+  audioPiano.addEventListener("pause", stopSyncLoop);
+  audioPiano.addEventListener("ended", stopSyncLoop);
+  audioPiano.addEventListener("seeked", () => syncCursorToTime(audioPiano.currentTime || 0, "piano"));
+
+  audioCompare.addEventListener("play", () => {
+    if (!audioPiano.paused) audioPiano.pause();
+    startSyncLoop("compare");
+  });
+  audioCompare.addEventListener("pause", stopSyncLoop);
+  audioCompare.addEventListener("ended", stopSyncLoop);
+  audioCompare.addEventListener("seeked", () => syncCursorToTime(audioCompare.currentTime || 0, "compare"));
+
+  cursorResetBtn.addEventListener("click", () => {
+    if (osmd && osmd.cursor && cursorTimeline.length) {
+      osmd.cursor.reset();
+      osmd.cursor.show();
+      currentStep = 0;
+      highlightCurrentNotes();
+      osmdWrap.scrollTop = 0;
+    }
+  });
+
+  zoomSlider.addEventListener("input", () => {
+    zoomVal.textContent = `${zoomSlider.value}%`;
+  });
+  zoomSlider.addEventListener("change", () => {
+    if (!osmd || !currentXmlKey) return;
+    osmd.zoom = Number(zoomSlider.value) / 100.0;
+    try {
+      osmd.render();
+      buildCursorTimeline();
+      const audioEl = activeAudioMode === "compare" ? audioCompare : audioPiano;
+      if (audioEl && audioEl.currentTime > 0) {
+        syncCursorToTime(audioEl.currentTime, activeAudioMode);
+      }
+    } catch {
+      /* ignore re-render errors */
+    }
+  });
+
+  function applyPreviewMode() {
+    const isOsmd = previewMode === "osmd";
+    modeOsmdBtn.classList.toggle("active", isOsmd);
+    modePdfBtn.classList.toggle("active", !isOsmd);
+    osmdWrap.classList.toggle("hidden", !isOsmd);
+    osmdControls.classList.toggle("hidden", !isOsmd);
+    pdfWrap.classList.toggle("hidden", isOsmd);
+    pdfControls.classList.toggle("hidden", isOsmd);
+  }
+
+  modeOsmdBtn.addEventListener("click", () => {
+    previewMode = "osmd";
+    applyPreviewMode();
+  });
+  modePdfBtn.addEventListener("click", () => {
+    previewMode = "pdf";
+    applyPreviewMode();
+  });
+
+  async function loadOsmdScore(xmlUrl, trackKey, songId) {
+    const key = `${trackKey}:${songId}:${xmlUrl}`;
+    if (key === currentXmlKey) return;
+    currentXmlKey = key;
+    const token = ++renderToken;
+    clearHighlights();
+    cursorTimeline = [];
+    currentStep = -1;
+    syncStatus.textContent = "跟隨：載入中...";
+
+    if (!xmlUrl || typeof opensheetmusicdisplay === "undefined") {
+      osmdStatus.textContent = xmlUrl ? "OSMD 引擎未載入" : "此版本無 MusicXML 檔案";
+      osmdStatus.classList.remove("hidden");
+      osmdContainer.innerHTML = "";
+      return;
+    }
+    osmdStatus.textContent = "正在渲染互動樂譜...";
+    osmdStatus.classList.remove("hidden");
+
+    try {
+      const [xmlResp, smResp] = await Promise.all([
+        fetch(xmlUrl),
+        fetch(`/api/sync-map/${encodeURIComponent(trackKey)}/${encodeURIComponent(songId)}`),
+      ]);
+      if (token !== renderToken) return;
+      if (!xmlResp.ok) throw new Error(`MusicXML HTTP ${xmlResp.status}`);
+      const xmlText = await xmlResp.text();
+      currentSyncMap = smResp.ok ? await smResp.json() : null;
+      if (token !== renderToken) return;
+
+      osmdContainer.innerHTML = "";
+      osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay(osmdContainer, {
+        autoResize: true,
+        backend: "svg",
+        drawTitle: true,
+        drawCredits: false,
+        followCursor: false,
+        drawingParameters: "compacttight",
+      });
+      await osmd.load(xmlText);
+      if (token !== renderToken) return;
+      osmd.zoom = Number(zoomSlider.value) / 100.0;
+      osmd.render();
+      buildCursorTimeline();
+      osmdStatus.classList.add("hidden");
+      syncStatus.textContent = "跟隨：就緒（按下播放）";
+    } catch (err) {
+      if (token !== renderToken) return;
+      osmdStatus.textContent = `互動樂譜載入失敗：${err.message}`;
+      osmdStatus.classList.remove("hidden");
+      syncStatus.textContent = "跟隨：載入失敗";
+    }
+  }
+
   function renderViewer() {
     const song = songs.find((s) => s.song_id === activeSongId);
     if (!song) {
@@ -277,6 +570,7 @@
     });
 
     const isA = activeViewKey === "a_piano";
+    const trackKey = isA ? "track-a" : "track-b";
     const info = isA ? song.track_a : song.track_b;
     const urls = info?.urls || {};
 
@@ -298,8 +592,12 @@
     setAudio(audioPiano, audioPianoMissing, urls.piano_wav);
     setAudio(audioCompare, audioCompareMissing, urls.compare_wav);
 
-    const pdfUrl =
-      activeViewKey === "b_leadsheet" ? urls.leadsheet_pdf : urls.piano_pdf;
+    // Load interactive OSMD MusicXML score
+    const xmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
+    loadOsmdScore(xmlUrl, trackKey, song.song_id);
+
+    // Also update PDF iframe URL
+    const pdfUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_pdf : urls.piano_pdf;
     if (pdfUrl) {
       if (pdfFrame.dataset.src !== pdfUrl) {
         pdfFrame.src = pdfUrl;
@@ -343,6 +641,8 @@
           `<a class="btn small" href="${u}?download=1">${escapeHtml(label)}</a>`
       )
       .join("");
+
+    applyPreviewMode();
   }
 
   refreshBtn.addEventListener("click", loadSongs);

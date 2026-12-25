@@ -160,12 +160,34 @@ def _test_4_convert_upload_and_queue() -> str:
     return "bad ext rejected (400) + upload saved + mock queue done"
 
 
+def _test_5_osmd_bundle_and_sync_map() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        r_root = Path(td) / "results"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=Path(td) / "uploads")
+        c = Client(app, Response)
+
+        r_js = c.get("/static/opensheetmusicdisplay.min.js")
+        assert r_js.status_code == 200 and len(r_js.data) > 300_000, (r_js.status_code, len(r_js.data))
+
+        r_sm = c.get("/api/sync-map/track-a/demo-song")
+        assert r_sm.status_code == 200, r_sm.status_code
+        sm = r_sm.get_json()
+        assert sm["bpm"] == 67 and len(sm["measures"]) >= 1, sm
+        assert "active_start_wn" in sm["measures"][0] and "audio_start_s" in sm["measures"][0]
+
+        r_404 = c.get("/api/sync-map/track-a/..%2Fsecret")
+        assert r_404.status_code in {400, 404}, r_404.status_code
+    return f"OSMD JS ({len(r_js.data)//1024} KB) + sync-map OK + traversal blocked"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
         ("2 Library merge", _test_2_songs_library_merge),
         ("3 Range & traversal guard", _test_3_range_and_traversal_guard),
         ("4 Upload & queue", _test_4_convert_upload_and_queue),
+        ("5 OSMD bundle & sync-map", _test_5_osmd_bundle_and_sync_map),
     ]
     passed = 0
     for name, fn in tests:

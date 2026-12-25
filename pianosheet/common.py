@@ -87,6 +87,8 @@ class ScoreNote:
     source: str = "detected"
     reason: str | None = None
     spelling: tuple[str, int, int] | None = None  # (step, alter, octave)
+    voice: int = 1  # 1 (upper/primary) or 2 (lower/secondary) within staff
+    pedal_slot_off: int | None = None  # CC64 pedal-extended slot_off (Track A)
 
     @property
     def dur_slots(self) -> int:

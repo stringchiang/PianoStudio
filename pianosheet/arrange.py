@@ -362,19 +362,20 @@ def check_playability(
         if max(midis) - min(midis) > span_lim:
             violations.append({"kind": f"{staff.lower()}_span", "slot": slot, "detail": f"span {max(midis) - min(midis)} > {span_lim}"})
 
-    # Hand-crossing check on overlapping intervals
+    # Hand-crossing check on overlapping intervals (grouped per RH voice+onset)
     rh_notes = [n for n in notes if n.staff == "RH"]
     lh_notes = [n for n in notes if n.staff == "LH"]
-    rh_by_slot: dict[int, tuple[int, int]] = {}
+    rh_by_key: dict[tuple[int, int], tuple[int, int]] = {}
     for n in rh_notes:
-        if n.slot_on in rh_by_slot:
-            lo, end = rh_by_slot[n.slot_on]
-            rh_by_slot[n.slot_on] = (min(lo, n.midi), max(end, n.slot_off))
+        k = (n.slot_on, n.voice)
+        if k in rh_by_key:
+            lo, end = rh_by_key[k]
+            rh_by_key[k] = (min(lo, n.midi), max(end, n.slot_off))
         else:
-            rh_by_slot[n.slot_on] = (n.midi, n.slot_off)
-    rh_spans = sorted(rh_by_slot.items())
+            rh_by_key[k] = (n.midi, n.slot_off)
+    rh_spans = sorted((r_on, r_min, r_off) for (r_on, _v), (r_min, r_off) in rh_by_key.items())
     for ln in lh_notes:
-        for r_on, (r_min, r_off) in rh_spans:
+        for r_on, r_min, r_off in rh_spans:
             if r_on < ln.slot_off and ln.slot_on < r_off and r_min <= ln.midi:
                 violations.append(
                     {

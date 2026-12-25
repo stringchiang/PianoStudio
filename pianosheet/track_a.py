@@ -92,7 +92,9 @@ def _render_proofread(report: dict) -> str:
         f"- quantize: in=`{qt.get('input_notes')}`, out=`{qt.get('output_notes')}`, "
         f"deduped=`{qt.get('deduped')}`, dropped_poly=`{qt.get('dropped_polyphony')}`, truncated=`{qt.get('truncated_same_pitch')}`",
         f"- hand_split: LH=`{sp.get('lh_notes')}`, RH=`{sp.get('rh_notes')}`, "
-        f"dropped_guard=`{sp.get('dropped_guard')}`, trimmed_cross=`{sp.get('trimmed_cross')}`",
+        f"dropped_guard=`{sp.get('dropped_guard')}`, trimmed_cross=`{sp.get('trimmed_cross')}`, "
+        f"pedal_ext=`{sp.get('pedal_extended', 0)}`, v2_notes=`{sp.get('voice2_notes', 0)}`, "
+        f"barline_cap=`{sp.get('barline_capped', 0)}`",
         "",
         "## 2. Quality Gates",
         f"- playability_violations: **{len(report['violations'])}**",
@@ -146,7 +148,7 @@ def build_track_a_from_notes(
     song_out.mkdir(parents=True, exist_ok=True)
 
     q_notes, quant_stats = quantize_piano_notes(raw_notes, bp.measures)
-    hand_notes, split_stats = split_hands_dp(q_notes, bp.key_tonic, bp.key_mode)
+    hand_notes, split_stats = split_hands_dp(q_notes, bp.key_tonic, bp.key_mode, measures=bp.measures)
     violations = check_playability(hand_notes, max_lh_notes=5)
 
     score, logical = build_piano_solo_score(bp, hand_notes)

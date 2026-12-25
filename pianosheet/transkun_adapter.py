@@ -63,8 +63,9 @@ def load_transkun_notes(
     mid_path: Path,
     min_velocity: int = 20,
     min_dur_s: float = 0.045,
+    max_pedal_extend_s: float = 2.5,
 ) -> tuple[list[dict], dict]:
-    """Read Transkun MIDI, filter bleed/ghost notes, and collect sustain pedal stats."""
+    """Read Transkun MIDI, filter bleed/ghost notes, and compute CC64 pedal_end_s."""
     import pretty_midi
 
     if not mid_path.is_file():
@@ -94,7 +95,7 @@ def load_transkun_notes(
 
     kept.sort(key=lambda x: (x["start_s"], x["pitch_midi"], x["end_s"]))
 
-    # Sustain pedal (CC 64) stats for proofread/report
+    # Sustain pedal (CC 64) intervals and stats
     cc64 = sorted(
         (float(cc.time), int(cc.value))
         for inst in pm.instruments
@@ -103,16 +104,52 @@ def load_transkun_notes(
     )
     total_dur = max([n["end_s"] for n in kept] or [pm.get_end_time() or 0.0])
     down_time = 0.0
+    pedal_intervals: list[tuple[float, float]] = []
     if cc64 and total_dur > 0:
         is_down = False
-        last_t = 0.0
+        down_start = 0.0
         for t, val in cc64:
-            if is_down:
-                down_time += max(0.0, t - last_t)
-            is_down = val >= 64
-            last_t = t
+            if not is_down and val >= 64:
+                is_down = True
+                down_start = t
+            elif is_down and val < 64:
+                is_down = False
+                if t > down_start:
+                    pedal_intervals.append((down_start, t))
+                    down_time += t - down_start
         if is_down:
-            down_time += max(0.0, total_dur - last_t)
+            t_end = min(down_start + max_pedal_extend_s, total_dur)
+            if t_end > down_start:
+                pedal_intervals.append((down_start, t_end))
+                down_time += t_end - down_start
+
+    # Precompute next same-pitch onset time for every kept note
+    by_pitch: dict[int, list[dict]] = {}
+    for n in kept:
+        by_pitch.setdefault(n["pitch_midi"], []).append(n)
+    next_same_pitch: dict[int, float | None] = {}
+    for grp in by_pitch.values():
+        grp.sort(key=lambda x: x["start_s"])
+        for i, n in enumerate(grp):
+            next_same_pitch[id(n)] = grp[i + 1]["start_s"] if i + 1 < len(grp) else None
+
+    # Compute pedal_end_s without mutating true finger-held end_s
+    pedal_extended_raw = 0
+    for n in kept:
+        start_s = n["start_s"]
+        end_s = n["end_s"]
+        pedal_end_s = end_s
+        for t_down, t_up in pedal_intervals:
+            if t_down - 0.04 <= end_s <= t_up:
+                cand = min(t_up, start_s + max_pedal_extend_s)
+                nxt = next_same_pitch.get(id(n))
+                if nxt is not None:
+                    cand = min(cand, nxt)
+                pedal_end_s = max(end_s, cand)
+                break
+        n["pedal_end_s"] = pedal_end_s
+        if pedal_end_s > end_s + 0.05:
+            pedal_extended_raw += 1
 
     stats = {
         "raw_notes": len(raw_all),
@@ -124,5 +161,6 @@ def load_transkun_notes(
         "min_dur_s": min_dur_s,
         "n_pedal_events": len(cc64),
         "pedal_down_ratio": round(down_time / total_dur, 3) if total_dur > 0 else 0.0,
+        "pedal_extended_raw": pedal_extended_raw,
     }
     return kept, stats

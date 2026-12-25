@@ -218,16 +218,34 @@ def quantize_piano_notes(
         off = time_to_slot(float(n["end_s"]), measures)
         on = max(0, min(max_slot - 1, on))
         off = max(on + 1, min(max_slot, min(on + dur_cap, off)))
+        pedal_slot_off: int | None = None
+        if n.get("pedal_end_s") is not None and float(n["pedal_end_s"]) > float(n["end_s"]):
+            p_off = time_to_slot(float(n["pedal_end_s"]), measures)
+            p_off = max(off, min(max_slot, min(on + dur_cap, p_off)))
+            if p_off > off:
+                pedal_slot_off = p_off
         midi = int(n["pitch_midi"])
         vel = max(1, min(127, int(n.get("velocity", 80))))
         key = (on, midi)
         if key in dedup:
             deduped_cnt += 1
             prev = dedup[key]
+            best_p_off = max(
+                [x for x in (prev.pedal_slot_off, pedal_slot_off) if x is not None],
+                default=None,
+            )
             if vel > prev.velocity or (vel == prev.velocity and off > prev.slot_off):
-                dedup[key] = ScoreNote(on, off, midi, staff="RH", velocity=vel, source="detected")
+                dedup[key] = ScoreNote(
+                    on, off, midi, staff="RH", velocity=vel, source="detected",
+                    pedal_slot_off=(best_p_off if best_p_off is not None and best_p_off > off else None),
+                )
+            elif best_p_off is not None and best_p_off > prev.slot_off:
+                prev.pedal_slot_off = best_p_off
         else:
-            dedup[key] = ScoreNote(on, off, midi, staff="RH", velocity=vel, source="detected")
+            dedup[key] = ScoreNote(
+                on, off, midi, staff="RH", velocity=vel, source="detected",
+                pedal_slot_off=pedal_slot_off,
+            )
 
     # Limit simultaneous polyphony per onset (keep lowest + highest + strongest remaining)
     by_onset: dict[int, list[ScoreNote]] = {}
@@ -256,9 +274,15 @@ def quantize_piano_notes(
     for _midi, grp in by_pitch.items():
         grp.sort(key=lambda x: (x.slot_on, x.slot_off))
         for i, nt in enumerate(grp):
-            if i + 1 < len(grp) and nt.slot_off > grp[i + 1].slot_on:
-                nt.slot_off = grp[i + 1].slot_on
-                truncated_cnt += 1
+            if i + 1 < len(grp):
+                nxt_on = grp[i + 1].slot_on
+                if nt.slot_off > nxt_on:
+                    nt.slot_off = nxt_on
+                    truncated_cnt += 1
+                if nt.pedal_slot_off is not None:
+                    nt.pedal_slot_off = min(nt.pedal_slot_off, nxt_on)
+                    if nt.pedal_slot_off <= nt.slot_off:
+                        nt.pedal_slot_off = None
             if nt.slot_off > nt.slot_on:
                 cleaned.append(nt)
 

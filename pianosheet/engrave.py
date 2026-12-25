@@ -26,6 +26,7 @@ class NoteFragment:
     velocity: int
     spelling: tuple[str, int, int] | None
     tie_type: str | None  # None | "start" | "continue" | "stop"
+    voice: int = 1
 
 
 def _split_notes_across_measures(
@@ -62,7 +63,7 @@ def _split_notes_across_measures(
             else:
                 t_type = "continue"
             by_measure.setdefault(m_idx, []).append(
-                NoteFragment(m_idx, a, b, nt.midi, nt.velocity, sp, t_type)
+                NoteFragment(m_idx, a, b, nt.midi, nt.velocity, sp, t_type, voice=nt.voice)
             )
     return by_measure
 
@@ -89,62 +90,68 @@ def _make_m21_element(frags: list[NoteFragment], ql: float):
 
     ch = Chord([make_pitch(f.midi, f.spelling) for f in ordered], quarterLength=ql)
     ch.volume.velocity = max(1, min(127, int(round(sum(f.velocity for f in ordered) / len(ordered)))))
-    # Attach per-note ties when any chord note is tied across a barline
-    if any(f.tie_type is not None for f in ordered):
+    # Attach uniform chord tie when all notes share tie_type; else per-note fallback
+    tie_types = {f.tie_type for f in ordered}
+    if len(tie_types) == 1:
+        only_tie = next(iter(tie_types))
+        if only_tie is not None:
+            ch.tie = tie.Tie(only_tie)
+    elif any(t is not None for t in tie_types):
         for n_el, f in zip(ch.notes, ordered):
             if f.tie_type is not None:
                 n_el.tie = tie.Tie(f.tie_type)
     return ch
 
 
+def _emit_single_voice(target, v_frags: list[NoteFragment], m: MeasureInfo) -> None:
+    """Emit one non-overlapping voice's notes/chords and explicit rests into target."""
+    from music21 import note  # type: ignore
+
+    by_span: dict[tuple[int, int], list[NoteFragment]] = {}
+    for f in v_frags:
+        by_span.setdefault((f.slot_on, f.slot_off), []).append(f)
+    groups = sorted(by_span.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+
+    cur = m.slot_start
+    for i, ((s_on, s_off), f_list) in enumerate(groups):
+        if s_on < cur:
+            s_on = cur
+        if i + 1 < len(groups):
+            next_on = groups[i + 1][0][0]
+            if s_off > next_on:
+                s_off = next_on
+        if s_off <= s_on:
+            continue
+        if s_on > cur:
+            target.insert(
+                (cur - m.slot_start) / SLOTS_PER_BEAT,
+                note.Rest(quarterLength=(s_on - cur) / SLOTS_PER_BEAT),
+            )
+        ql = (s_off - s_on) / SLOTS_PER_BEAT
+        target.insert((s_on - m.slot_start) / SLOTS_PER_BEAT, _make_m21_element(f_list, ql))
+        cur = s_off
+    if cur < m.slot_end:
+        target.insert(
+            (cur - m.slot_start) / SLOTS_PER_BEAT,
+            note.Rest(quarterLength=(m.slot_end - cur) / SLOTS_PER_BEAT),
+        )
+
+
 def _fill_measure_notes(measure, frags: list[NoteFragment], m: MeasureInfo) -> None:
-    """Populate a music21 Measure with grouped Note/Chord elements and explicit Rests."""
+    """Populate a music21 Measure honoring explicit voice IDs (single or 2-voice)."""
     from music21 import note, stream  # type: ignore
 
     if not frags:
         measure.insert(0.0, note.Rest(quarterLength=m.total_slots / SLOTS_PER_BEAT))
         return
 
-    # Group simultaneous identical spans into chords
-    by_span: dict[tuple[int, int], list[NoteFragment]] = {}
-    for f in frags:
-        by_span.setdefault((f.slot_on, f.slot_off), []).append(f)
-    groups = sorted(by_span.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-
-    # Assign groups greedily into non-overlapping lanes (single lane for clean textures)
-    lanes: list[list[tuple[int, int, list[NoteFragment]]]] = []
-    for (s_on, s_off), f_list in groups:
-        placed = False
-        for lane in lanes:
-            if lane[-1][1] <= s_on:
-                lane.append((s_on, s_off, f_list))
-                placed = True
-                break
-        if not placed:
-            lanes.append([(s_on, s_off, f_list)])
-
-    if len(lanes) == 1:
-        cur = m.slot_start
-        for s_on, s_off, f_list in lanes[0]:
-            if s_on > cur:
-                measure.insert((cur - m.slot_start) / SLOTS_PER_BEAT, note.Rest(quarterLength=(s_on - cur) / SLOTS_PER_BEAT))
-            ql = (s_off - s_on) / SLOTS_PER_BEAT
-            measure.insert((s_on - m.slot_start) / SLOTS_PER_BEAT, _make_m21_element(f_list, ql))
-            cur = s_off
-        if cur < m.slot_end:
-            measure.insert((cur - m.slot_start) / SLOTS_PER_BEAT, note.Rest(quarterLength=(m.slot_end - cur) / SLOTS_PER_BEAT))
+    vids = sorted({f.voice for f in frags})
+    if vids == [1]:
+        _emit_single_voice(measure, frags, m)
     else:
-        for lane in lanes:
-            v = stream.Voice()
-            cur = m.slot_start
-            for s_on, s_off, f_list in lane:
-                if s_on > cur:
-                    v.insert((cur - m.slot_start) / SLOTS_PER_BEAT, note.Rest(quarterLength=(s_on - cur) / SLOTS_PER_BEAT))
-                ql = (s_off - s_on) / SLOTS_PER_BEAT
-                v.insert((s_on - m.slot_start) / SLOTS_PER_BEAT, _make_m21_element(f_list, ql))
-                cur = s_off
-            if cur < m.slot_end:
-                v.insert((cur - m.slot_start) / SLOTS_PER_BEAT, note.Rest(quarterLength=(m.slot_end - cur) / SLOTS_PER_BEAT))
+        for vid in vids:
+            v = stream.Voice(id=str(vid))
+            _emit_single_voice(v, [f for f in frags if f.voice == vid], m)
             measure.insert(0.0, v)
 
 
@@ -403,14 +410,145 @@ def build_synced_playback_score(
     return pb
 
 
+def _extract_merged_part_notes(
+    score,
+) -> tuple[list[tuple[int, str, list[tuple[float, float, int, int]]]], int]:
+    """Chronologically merge tied notes per part (el.tie.type before sub.tie.type).
+
+    Avoids music21 10.5.2 stripTies() bugs where intra-measure 1.25-ql chord
+    splits or multi-voice barline ties leave inconsistent per-note tie flags or
+    re-articulated MIDI notes.
+    """
+    from music21 import harmony, stream  # type: ignore
+
+    tie_ord = {"stop": 0, "continue": 1, None: 2, "start": 3}
+    part_tracks: list[tuple[int, str, list[tuple[float, float, int, int]]]] = []
+    unclosed_ties = 0
+
+    for part_idx, part in enumerate(score.parts):
+        open_ties: dict[int, tuple[float, float, int]] = {}
+        merged: list[tuple[float, float, int, int]] = []
+        bar_start_ql = 0.0
+
+        for m in part.getElementsByClass(stream.Measure):
+            voices = list(m.getElementsByClass(stream.Voice))
+            containers = voices if voices else [m]
+            events: list[tuple[float, int, int, float, str | None, int]] = []
+            for cont in containers:
+                for el in cont.notes:
+                    if isinstance(el, harmony.Harmony):
+                        continue
+                    ql = float(el.quarterLength)
+                    off = float(el.offset)
+                    vel_raw = el.volume.velocity if el.volume is not None else None
+                    vel = max(1, min(127, int(vel_raw) if vel_raw is not None else 80))
+                    el_tt = el.tie.type if getattr(el, "tie", None) is not None else None
+                    items = list(el.notes) if getattr(el, "isChord", False) else [el]
+                    for sub in items:
+                        midi = int(sub.pitch.midi)
+                        # CRITICAL: check element-level tie before sub-note tie
+                        tt = (
+                            el_tt
+                            if el_tt is not None
+                            else (sub.tie.type if sub.tie is not None else None)
+                        )
+                        events.append((off, tie_ord.get(tt, 2), midi, ql, tt, vel))
+            events.sort(key=lambda x: (x[0], x[1], x[2]))
+            for off, _ord, midi, ql, tt, vel in events:
+                abs_start = bar_start_ql + off
+                if tt == "start":
+                    if midi in open_ties:
+                        unclosed_ties += 1
+                        s0, q0, v0 = open_ties.pop(midi)
+                        merged.append((s0, q0, midi, v0))
+                    open_ties[midi] = (abs_start, ql, vel)
+                elif tt == "continue":
+                    if midi not in open_ties:
+                        unclosed_ties += 1
+                        open_ties[midi] = (abs_start, ql, vel)
+                    else:
+                        s0, q0, v0 = open_ties[midi]
+                        open_ties[midi] = (s0, q0 + ql, v0)
+                elif tt == "stop":
+                    if midi not in open_ties:
+                        unclosed_ties += 1
+                        merged.append((abs_start, ql, midi, vel))
+                    else:
+                        s0, q0, v0 = open_ties.pop(midi)
+                        merged.append((s0, q0 + ql, midi, v0))
+                else:
+                    merged.append((abs_start, ql, midi, vel))
+
+            bar_ql = float(m.highestTime)
+            if bar_ql <= 0.0 and getattr(m, "barDuration", None) is not None:
+                bar_ql = float(m.barDuration.quarterLength)
+            bar_start_ql += bar_ql
+
+        if open_ties:
+            unclosed_ties += len(open_ties)
+            for midi, (s0, q0, v0) in open_ties.items():
+                merged.append((s0, q0, midi, v0))
+
+        part_tracks.append((part_idx, part.partName or f"Part {part_idx + 1}", merged))
+
+    return part_tracks, unclosed_ties
+
+
 def export_musicxml_and_midi(score, xml_path: Path, mid_path: Path) -> None:
-    """Export MusicXML (with harmony) and clean MIDI (harmony stripped)."""
+    """Export MusicXML (with harmony) and clean tie-merged MIDI (harmony stripped)."""
+    import pretty_midi
+    from music21 import meter, stream, tempo  # type: ignore
+
     xml_path.parent.mkdir(parents=True, exist_ok=True)
     mid_path.parent.mkdir(parents=True, exist_ok=True)
     score.write("musicxml", fp=str(xml_path))
-    midi_score = copy.deepcopy(score)
-    strip_harmony_elements(midi_score)
-    midi_score.write("midi", fp=str(mid_path))
+
+    # Extract initial tempo
+    bpm = 120.0
+    for mm in score.recurse().getElementsByClass(tempo.MetronomeMark):
+        if mm.number is not None:
+            bpm = max(30.0, float(mm.number))
+            break
+    sec_per_ql = 60.0 / bpm
+
+    pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
+
+    # Copy time signature changes from first part
+    if score.parts:
+        bar_start_ql = 0.0
+        for m in score.parts[0].getElementsByClass(stream.Measure):
+            for ts in m.getElementsByClass(meter.TimeSignature):
+                pm.time_signature_changes.append(
+                    pretty_midi.TimeSignature(
+                        int(ts.numerator), int(ts.denominator), bar_start_ql * sec_per_ql
+                    )
+                )
+            bar_ql = float(m.highestTime)
+            if bar_ql <= 0.0 and getattr(m, "barDuration", None) is not None:
+                bar_ql = float(m.barDuration.quarterLength)
+            bar_start_ql += bar_ql
+
+    part_tracks, _unclosed = _extract_merged_part_notes(score)
+    for _part_idx, name, notes_list in part_tracks:
+        if not notes_list:
+            continue
+        lname = name.lower()
+        prog = 52 if ("vocal" in lname or "melody" in lname) else 0
+        inst = pretty_midi.Instrument(program=prog, name=name)
+        for start_ql, dur_ql, midi, vel in notes_list:
+            if dur_ql <= 0.0:
+                continue
+            inst.notes.append(
+                pretty_midi.Note(
+                    velocity=vel,
+                    pitch=midi,
+                    start=start_ql * sec_per_ql,
+                    end=(start_ql + dur_ql) * sec_per_ql,
+                )
+            )
+        pm.instruments.append(inst)
+
+    pm.write(str(mid_path))
 
 
 def verify_roundtrip(
@@ -419,9 +557,9 @@ def verify_roundtrip(
     logical_notes: list[ScoreNote],
     bpm: float,
 ) -> dict:
-    """Verify MusicXML (after stripTies) and MIDI round-trip match logical_notes."""
+    """Verify MusicXML (chronological per-part tie merge) and MIDI round-trip."""
     import pretty_midi
-    from music21 import converter, harmony  # type: ignore
+    from music21 import converter  # type: ignore
 
     want_xml: Counter[tuple[int, float]] = Counter(
         (n.midi, round(n.quarter_length, 4)) for n in logical_notes
@@ -430,22 +568,16 @@ def verify_roundtrip(
     sec_per_slot = 60.0 / max(30.0, round(bpm)) / SLOTS_PER_BEAT
     want_dur_s = sum(n.dur_slots * sec_per_slot for n in logical_notes)
 
-    # MusicXML round-trip (stripTies merges cross-barline ties back to logical notes)
     parsed = converter.parse(str(xml_path))
-    parsed.stripTies(inPlace=True)
-    got_xml: Counter[tuple[int, float]] = Counter()
-    for el in parsed.recurse().notes:
-        if isinstance(el, harmony.Harmony):
-            continue
-        ql = round(float(el.quarterLength), 4)
-        if getattr(el, "isChord", False):
-            for p in el.pitches:
-                got_xml[(int(p.midi), ql)] += 1
-        else:
-            got_xml[(int(el.pitch.midi), ql)] += 1
+    part_tracks, unclosed_ties = _extract_merged_part_notes(parsed)
+    got_xml: Counter[tuple[int, float]] = Counter(
+        (midi, round(dur_ql, 4))
+        for _pi, _name, nlist in part_tracks
+        for _s, dur_ql, midi, _v in nlist
+    )
     xml_pcs = {m % 12 for m, _q in got_xml}
-    xml_ok = (got_xml == want_xml) and (xml_pcs == want_pcs)
-    xml_diff = "" if xml_ok else str(list((want_xml - got_xml).items())[:5])
+    xml_ok = (got_xml == want_xml) and (xml_pcs == want_pcs) and (unclosed_ties == 0)
+    xml_diff = "" if xml_ok else f"unclosed={unclosed_ties} diff={list((want_xml - got_xml).items())[:5]}"
 
     # MIDI round-trip (count, pitch classes, total duration)
     pm = pretty_midi.PrettyMIDI(str(mid_path))

@@ -865,8 +865,9 @@
       } else {
         rawSylls = syllByLine.get(ln.id) || [];
       }
+      const hasNum = (v) => v != null && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v));
       const timed = rawSylls
-        .filter((s) => Number.isFinite(Number(s.start_s)) && Number.isFinite(Number(s.end_s)))
+        .filter((s) => hasNum(s.start_s) && hasNum(s.end_s))
         .map((s) => ({
           id: s.id,
           text: String(s.text ?? ""),
@@ -922,8 +923,10 @@
   }
 
   function updateKaraokeTime(audioSec) {
-    const t = Number(audioSec);
-    if (!showLyrics || !currentLyrics || !Number.isFinite(t)) {
+    const validTime =
+      audioSec != null && audioSec !== "" && typeof audioSec !== "boolean" && Number.isFinite(Number(audioSec));
+    const t = validTime ? Number(audioSec) : NaN;
+    if (!showLyrics || !currentLyrics || !validTime) {
       if (activeKaraokeId) {
         popoverSvgEls.get(activeKaraokeId)?.classList.remove("lyric-active");
         activeKaraokeId = null;

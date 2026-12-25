@@ -141,11 +141,144 @@ def _test_3_fingering_2voice_no_collision() -> str:
     return "2-voice RH m36 texture has zero finger collisions & proper order"
 
 
+def _test_4_white_key_transpose_and_slash_chords() -> str:
+    from pianosheet.chords import parse_harte_chord
+    from pianosheet.common import ChordEvent, SectionMarker
+    from pianosheet.simplify import (
+        PROFILE_LIMITS,
+        compute_white_key_shift,
+        simplify_solo,
+        transpose_notes_and_chords,
+    )
+
+    assert compute_white_key_shift("E", "major") == ("C", "major", -4)
+    assert compute_white_key_shift("F#", "minor") == ("A", "minor", 3)
+    assert compute_white_key_shift("F#", "major") == ("C", "major", 6)
+
+    # Slash chord E/G# transposed from E major -> C major (-4) becomes C/E
+    ch_e_gs = parse_harte_chord("E/3", "E", "major")
+    ce = ChordEvent(slot=0, measure_index=0, chord=ch_e_gs, respec_root="E", respec_bass="G#")
+    ns = [ScoreNote(0, 8, 64, "RH", 80), ScoreNote(0, 8, 68, "RH", 80)]
+    t_ns, t_ch = transpose_notes_and_chords(ns, [ce], "E", "major", "C", "major", -4)
+    assert [n.midi for n in t_ns] == [60, 64], [n.midi for n in t_ns]
+    assert t_ch[0].respec_root == "C" and t_ch[0].respec_bass == "E", t_ch[0]
+    assert "##" not in t_ch[0].respec_root and "bb" not in t_ch[0].respec_root
+
+    # Review Focus #2: F# major (+6) solo_novice keeps RH in [60..79] and LH in [36..52]
+    measures = [MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "verse")]
+    ch_fs = parse_harte_chord("F#", "F#", "major")
+    bp = SongBlueprint(
+        song_id="fs-test",
+        title="F# Test",
+        audio_path=None,
+        bpm=120.0,
+        meter_num=4,
+        meter_den=4,
+        key_tonic="F#",
+        key_mode="major",
+        measures=measures,
+        vocal_notes=[
+            ScoreNote(0, 4, 75, "Vocal", 85),  # +6 -> 81 (>79!) must wrap to octave down
+            ScoreNote(4, 8, 78, "Vocal", 85),  # +6 -> 84 (>79!)
+            ScoreNote(8, 16, 73, "Vocal", 85),
+        ],
+        ins_notes=[],
+        chords=[ChordEvent(0, 0, ch_fs, "F#", None)],
+        sections=[SectionMarker(0, "Verse")],
+    )
+    out_n, out_ch, t_ton, t_mod, shift, src = simplify_solo(bp, None, level="novice", key_mode="c_am")
+    assert (t_ton, t_mod, shift, src) == ("C", "major", 6, "track_b_vocal"), (t_ton, t_mod, shift, src)
+    assert out_ch[0].respec_root == "C"
+    rh = [n for n in out_n if n.staff == "RH"]
+    lh = [n for n in out_n if n.staff == "LH"]
+    assert rh and all(60 <= n.midi <= 79 for n in rh), [n.midi for n in rh]
+    assert lh and all(36 <= n.midi <= 52 for n in lh), [n.midi for n in lh]
+    assert check_playability(out_n, **PROFILE_LIMITS["solo_novice"]) == []
+    return "E->C(-4), F#m->Am(+3), F#->C(+6), E/G#->C/E, solo registers clamped"
+
+
+def _test_5_four_profiles_limits_and_mutations() -> str:
+    from pianosheet.chords import parse_harte_chord
+    from pianosheet.common import ChordEvent, SectionMarker
+    from pianosheet.simplify import PROFILE_LIMITS, simplify_accomp, simplify_solo
+
+    measures = [
+        MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "verse"),
+        MeasureInfo(1, 2.0, 4.0, 16, 32, 0, 0, 4, 4, "chorus"),
+    ]
+    # Rich 2-voice Track A style input with 16th runs & wide octaves
+    rich_notes = [
+        ScoreNote(0, 8, 36, "LH", 80), ScoreNote(0, 8, 48, "LH", 80),  # C2+C3 octave
+        ScoreNote(0, 4, 60, "RH", 85), ScoreNote(0, 4, 64, "RH", 85),
+        ScoreNote(0, 4, 67, "RH", 85), ScoreNote(0, 4, 72, "RH", 90),  # span 12
+        ScoreNote(1, 2, 62, "RH", 70),  # 16th fill
+        ScoreNote(3, 4, 65, "RH", 70),  # 16th fill
+        ScoreNote(4, 8, 67, "RH", 85, voice=1),
+        ScoreNote(4, 5, 64, "RH", 75, voice=2),
+        ScoreNote(5, 6, 62, "RH", 75, voice=2),
+        ScoreNote(16, 24, 43, "LH", 80), ScoreNote(16, 24, 50, "LH", 80),
+        ScoreNote(16, 24, 59, "RH", 85), ScoreNote(16, 24, 62, "RH", 85), ScoreNote(16, 24, 67, "RH", 90),
+    ]
+    # accomp_novice
+    an = simplify_accomp(rich_notes, measures, "C", "major", level="novice")
+    assert an and all(n.voice == 1 for n in an)
+    assert all(n.slot_on % 4 == 0 for n in an), [n.slot_on for n in an]
+    assert check_playability(an, **PROFILE_LIMITS["accomp_novice"]) == [], check_playability(an, **PROFILE_LIMITS["accomp_novice"])
+
+    # accomp_beginner
+    ab = simplify_accomp(rich_notes, measures, "C", "major", level="beginner")
+    assert ab and all(n.voice == 1 for n in ab)
+    assert all(n.slot_on % 2 == 0 for n in ab), [n.slot_on for n in ab]
+    assert check_playability(ab, **PROFILE_LIMITS["accomp_beginner"]) == [], check_playability(ab, **PROFILE_LIMITS["accomp_beginner"])
+
+    # solo_novice & solo_beginner with Verse + Chorus
+    ch_c = parse_harte_chord("C", "C", "major")
+    ch_g = parse_harte_chord("G", "C", "major")
+    bp = SongBlueprint(
+        song_id="solo-prof",
+        title="Solo Profile Test",
+        audio_path=None,
+        bpm=120.0,
+        meter_num=4,
+        meter_den=4,
+        key_tonic="C",
+        key_mode="major",
+        measures=measures,
+        vocal_notes=[
+            ScoreNote(0, 4, 64, "Vocal", 85),
+            ScoreNote(4, 5, 65, "Vocal", 75),  # 16th micro-note
+            ScoreNote(5, 8, 67, "Vocal", 85),
+            ScoreNote(16, 20, 67, "Vocal", 88),
+            ScoreNote(20, 24, 69, "Vocal", 88),
+            ScoreNote(24, 32, 72, "Vocal", 90),
+        ],
+        ins_notes=[],
+        chords=[
+            ChordEvent(0, 0, ch_c, "C", None),
+            ChordEvent(16, 1, ch_g, "G", None),
+        ],
+        sections=[SectionMarker(0, "Verse"), SectionMarker(1, "Chorus")],
+    )
+    sn, *_ = simplify_solo(bp, None, level="novice")
+    assert sn and all(n.voice == 1 for n in sn)
+    assert check_playability(sn, **PROFILE_LIMITS["solo_novice"]) == []
+
+    sb, *_ = simplify_solo(bp, None, level="beginner")
+    assert sb and all(n.voice == 1 for n in sb)
+    assert check_playability(sb, **PROFILE_LIMITS["solo_beginner"]) == []
+    lh_verse = sum(1 for n in sb if n.staff == "LH" and 0 <= n.slot_on < 16)
+    lh_chorus = sum(1 for n in sb if n.staff == "LH" and 16 <= n.slot_on < 32)
+    assert lh_chorus >= lh_verse, (lh_verse, lh_chorus)
+    return f"4 profiles PASS (voice=1, viol=0, verse_lh={lh_verse}, chorus_lh={lh_chorus})"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Playability limits & fingering XML", _test_1_playability_and_fingering_xml),
         ("2 DP fingering scale & chords", _test_2_dp_fingering_scale_and_chords),
         ("3 DP fingering 2-voice no collision", _test_3_fingering_2voice_no_collision),
+        ("4 White-key transpose & slash chords", _test_4_white_key_transpose_and_slash_chords),
+        ("5 Four profiles limits & mutations", _test_5_four_profiles_limits_and_mutations),
     ]
     passed = 0
     for name, fn in tests:

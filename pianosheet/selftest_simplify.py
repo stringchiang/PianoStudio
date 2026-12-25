@@ -272,6 +272,101 @@ def _test_5_four_profiles_limits_and_mutations() -> str:
     return f"4 profiles PASS (voice=1, viol=0, verse_lh={lh_verse}, chorus_lh={lh_chorus})"
 
 
+def _test_6_solo_pure_piano_fallback() -> str:
+    import json
+    import pretty_midi
+    from pianosheet.simplify import generate_variant
+
+    with tempfile.TemporaryDirectory() as td:
+        r_root = Path(td) / "results"
+        sid = "pure-piano-demo"
+        ta_dir = r_root / "v2-track-a" / sid
+        ta_dir.mkdir(parents=True)
+        # Create minimal stage0 JSON beats
+        stage0 = r_root / f"{sid}.json"
+        stage0.write_text(
+            json.dumps(
+                {
+                    "beats": [i * 0.5 for i in range(17)],
+                    "downbeats": [0.0, 2.0, 4.0, 6.0],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Create minimal raw_transkun.mid (no ss2 dir!)
+        pm = pretty_midi.PrettyMIDI(initial_tempo=120.0)
+        inst = pretty_midi.Instrument(program=0)
+        for t, p in [(0.0, 45), (0.0, 64), (0.5, 69), (1.0, 72), (2.0, 41), (2.0, 65), (3.0, 69)]:
+            inst.notes.append(pretty_midi.Note(velocity=85, pitch=p, start=t, end=t + 0.45))
+        pm.instruments.append(inst)
+        pm.write(str(ta_dir / "raw_transkun.mid"))
+
+        rep = generate_variant(
+            song_id=sid,
+            profile="solo_novice",
+            key_mode="original",
+            fingering=True,
+            results_root=r_root,
+            stage0_json=stage0,
+            no_pdf=True,
+            no_wav=True,
+        )
+        assert rep["solo_source"] == "track_a_topline", rep
+        assert rep["violations"] == [], rep["violations"]
+        assert rep["roundtrip"]["piano"]["ok"] is True, rep["roundtrip"]
+        assert (r_root / "v2-variants" / sid / "solo_novice__original__f1" / f"{sid}.piano.musicxml").is_file()
+    return "pure-piano fallback -> track_a_topline, viol=0, rt=True"
+
+
+def _test_7_variant_key_aliasing_and_cache() -> str:
+    import json
+    from pianosheet.simplify import (
+        default_fingering_for_profile,
+        generate_variant,
+        make_variant_key,
+    )
+
+    assert make_variant_key("solo_novice", "c_am", True) == "solo_novice__c_am__f1"
+    assert make_variant_key("original", "original", False) == "original__original__f0"
+    assert default_fingering_for_profile("original") is False
+    assert all(
+        default_fingering_for_profile(p) is True
+        for p in ("accomp_novice", "accomp_beginner", "solo_novice", "solo_beginner")
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        r_root = Path(td) / "results"
+        sid = "alias-demo"
+        ta_dir = r_root / "v2-track-a" / sid
+        ta_dir.mkdir(parents=True)
+        (ta_dir / "report.json").write_text(
+            json.dumps(
+                {
+                    "song_id": sid,
+                    "title": "Alias Demo",
+                    "key": "E major",
+                    "meter": "4/4",
+                    "bpm": 80,
+                    "violations": [],
+                    "roundtrip": {"piano": {"ok": True}},
+                    "outputs": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rep = generate_variant(
+            song_id=sid,
+            profile="original",
+            key_mode="original",
+            fingering=False,
+            results_root=r_root,
+        )
+        assert rep.get("aliased_track_a") is True, rep
+        assert rep["variant_key"] == "original__original__f0"
+        assert not (r_root / "v2-variants").exists(), "Alias should not duplicate files"
+    return "key format + defaults + original__original__f0 alias verified"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Playability limits & fingering XML", _test_1_playability_and_fingering_xml),
@@ -279,6 +374,8 @@ def run_self_test() -> int:
         ("3 DP fingering 2-voice no collision", _test_3_fingering_2voice_no_collision),
         ("4 White-key transpose & slash chords", _test_4_white_key_transpose_and_slash_chords),
         ("5 Four profiles limits & mutations", _test_5_four_profiles_limits_and_mutations),
+        ("6 Pure-piano solo topline fallback", _test_6_solo_pure_piano_fallback),
+        ("7 Variant keys, defaults & aliasing", _test_7_variant_key_aliasing_and_cache),
     ]
     passed = 0
     for name, fn in tests:

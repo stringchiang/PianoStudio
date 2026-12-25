@@ -524,3 +524,470 @@ def simplify_solo(
         n.voice = 1
     out.sort(key=lambda n: (n.slot_on, n.staff, n.midi))
     return out, t_chords, target_tonic, target_mode, shift, solo_source
+
+
+_AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma")
+
+PROFILE_LABELS: dict[str, str] = {
+    "original": "Original",
+    "accomp_novice": "Easy Accomp (Novice)",
+    "accomp_beginner": "Easy Accomp (Beginner)",
+    "solo_novice": "Easy Solo (Novice)",
+    "solo_beginner": "Easy Solo (Beginner)",
+}
+
+
+def resolve_song_sources(
+    song_id: str,
+    results_root: Path,
+    audio_path: Path | None = None,
+    ss2_dir: Path | None = None,
+    stage0_json: Path | None = None,
+) -> dict:
+    """Resolve raw_transkun.mid, ss2_dir, stage0_json, and original audio_path deterministically."""
+    import json
+    from pianosheet.common import REPO_ROOT
+
+    ta_dir = results_root / "v2-track-a" / song_id
+    tb_dir = results_root / "v2-track-b" / song_id
+    raw_mid = ta_dir / "raw_transkun.mid"
+    ta_report = ta_dir / "report.json"
+    tb_report = tb_dir / "report.json"
+
+    # Load existing titles / persisted audio_path from Track A/B report.json
+    title: str | None = None
+    persisted_audio: Path | None = None
+    for rp in (ta_report, tb_report):
+        if rp.is_file():
+            try:
+                data = json.loads(rp.read_text(encoding="utf-8"))
+                if not title and data.get("title"):
+                    title = str(data["title"])
+                if persisted_audio is None and data.get("audio_path"):
+                    cand = Path(str(data["audio_path"]))
+                    if cand.is_file():
+                        persisted_audio = cand
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    resolved_audio: Path | None = None
+    if audio_path is not None and audio_path.is_file():
+        resolved_audio = audio_path
+    elif persisted_audio is not None:
+        resolved_audio = persisted_audio
+    else:
+        for base_dir in (REPO_ROOT / "audio", results_root / "ui-uploads", results_root / "uploads"):
+            if not base_dir.is_dir():
+                continue
+            for ext in _AUDIO_EXTS:
+                cand = base_dir / f"{song_id}{ext}"
+                if cand.is_file():
+                    resolved_audio = cand
+                    break
+            if resolved_audio is not None:
+                break
+
+    resolved_ss2: Path | None = None
+    if ss2_dir is not None and (ss2_dir / "events.json").is_file() and (ss2_dir / "playback.json").is_file():
+        resolved_ss2 = ss2_dir
+    else:
+        for cand in (tb_dir / "ss2", results_root / "stage3-v1-ab" / song_id / "ss2"):
+            if (cand / "events.json").is_file() and (cand / "playback.json").is_file():
+                resolved_ss2 = cand
+                break
+
+    resolved_stage0: Path | None = None
+    if stage0_json is not None and stage0_json.is_file():
+        resolved_stage0 = stage0_json
+    else:
+        cand = results_root / f"{song_id}.json"
+        if cand.is_file():
+            resolved_stage0 = cand
+
+    return {
+        "song_id": song_id,
+        "title": title,
+        "ta_dir": ta_dir,
+        "tb_dir": tb_dir,
+        "ta_report": ta_report if ta_report.is_file() else None,
+        "tb_report": tb_report if tb_report.is_file() else None,
+        "raw_transkun_mid": raw_mid if raw_mid.is_file() else None,
+        "ss2_dir": resolved_ss2,
+        "stage0_json": resolved_stage0,
+        "audio_path": resolved_audio,
+    }
+
+
+def _render_variant_proofread(report: dict) -> str:
+    lines = [
+        f"# proofread.md — {report['title']} ({report['variant_key']})",
+        "",
+        "## 1. Summary",
+        f"- song_id: `{report['song_id']}` | profile: `{report['profile']}`",
+        f"- key: `{report['key']}` (original: `{report['original_key']}`, shift: `{report['transpose_semitones']:+d}` st)",
+        f"- meter: `{report['meter']}` | BPM: `{report['bpm']}` | measures: `{report['n_measures']}`",
+        f"- fingering: `{report['fingering']}` | solo_source: `{report.get('solo_source')}`",
+        f"- notes: LH=`{report['notes_lh']}`, RH=`{report['notes_rh']}`",
+        "",
+        "## 2. Quality Gates",
+        f"- playability_violations: **{len(report['violations'])}**",
+    ]
+    for v in report["violations"][:10]:
+        lines.append(f"  - {v['kind']} @slot {v['slot']}: {v['detail']}")
+    rt = report["roundtrip"]["piano"]
+    lines.append(
+        f"- piano round-trip: `{'PASS' if rt['ok'] else 'FAIL'}` "
+        f"(xml {rt['musicxml']['n_got']}/{rt['musicxml']['n_want']}, "
+        f"midi {rt['midi']['n_got']}/{rt['midi']['n_want']})"
+    )
+    lines.append("")
+    lines.append("## 3. Outputs")
+    for k in ("piano_pdf", "piano_wav", "compare_wav"):
+        info = report["outputs"].get(k, {})
+        if info.get("ok"):
+            lines.append(f"- {k}: `PASS` ({info.get('size_bytes')} B)")
+        else:
+            lines.append(f"- {k}: `{info.get('skipped') or info.get('error') or 'FAIL'}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def generate_variant(
+    song_id: str,
+    profile: str,
+    key_mode: str = "original",
+    fingering: bool | None = None,
+    results_root: Path | None = None,
+    out_dir: Path | None = None,
+    audio_path: Path | None = None,
+    ss2_dir: Path | None = None,
+    stage0_json: Path | None = None,
+    no_pdf: bool = False,
+    no_wav: bool = False,
+    force: bool = False,
+) -> dict:
+    """Generate (or return cached) simplified/transposed/fingered piano variant."""
+    import json
+    import tempfile
+    from pianosheet.audio_render import build_sync_map, render_compare_wav, render_pdf, render_wav
+    from pianosheet.common import REPO_ROOT, PianoSheetError
+    from pianosheet.engrave import (
+        build_piano_solo_score,
+        build_synced_playback_score,
+        export_musicxml_and_midi,
+        verify_roundtrip,
+    )
+    from pianosheet.fingering import assign_fingerings
+    from pianosheet.hand_split import split_hands_dp
+    from pianosheet.piano_quantize import build_measures_for_track_a, quantize_piano_notes
+    from pianosheet.ss2_adapter import load_blueprint_from_ss2
+    from pianosheet.transkun_adapter import load_transkun_notes
+
+    if profile not in PROFILES:
+        raise PianoSheetError(f"Unsupported profile: {profile!r} (expected {PROFILES})")
+    if key_mode not in {"original", "c_am"}:
+        raise PianoSheetError(f"Unsupported key_mode: {key_mode!r} (expected 'original' or 'c_am')")
+
+    use_fingering = default_fingering_for_profile(profile) if fingering is None else bool(fingering)
+    r_root = (results_root or (REPO_ROOT / "results")).resolve()
+    v_base = (out_dir or (r_root / "v2-variants")).resolve()
+    variant_key = make_variant_key(profile, key_mode, use_fingering)
+
+    srcs = resolve_song_sources(song_id, r_root, audio_path=audio_path, ss2_dir=ss2_dir, stage0_json=stage0_json)
+
+    # Alias default original__original__f0 directly to results/v2-track-a/<song_id>/
+    if variant_key == "original__original__f0":
+        ta_rep_path = srcs["ta_report"]
+        if ta_rep_path is None:
+            raise PianoSheetError(f"Track A output missing for song_id={song_id!r}")
+        rep = json.loads(ta_rep_path.read_text(encoding="utf-8"))
+        rep["variant_key"] = variant_key
+        rep["profile"] = profile
+        rep["key_mode"] = key_mode
+        rep["fingering"] = False
+        rep["aliased_track_a"] = True
+        rep["out_dir"] = str(srcs["ta_dir"])
+        return rep
+
+    var_dir = v_base / song_id / variant_key
+    rep_file = var_dir / "report.json"
+    pdf_file = var_dir / f"{song_id}.piano.pdf"
+    if rep_file.is_file() and not force and (no_pdf or pdf_file.is_file()):
+        cached_rep = json.loads(rep_file.read_text(encoding="utf-8"))
+        cached_rep["cached"] = True
+        cached_rep["out_dir"] = str(var_dir)
+        return cached_rep
+
+    raw_mid = srcs["raw_transkun_mid"]
+    res_ss2 = srcs["ss2_dir"]
+    res_audio = srcs["audio_path"]
+    res_stage0 = srcs["stage0_json"]
+
+    base_title = (srcs["title"] or song_id.replace("_", " ").replace("-", " ").title())
+    # Strip trailing " — Piano" so variant label stays clean
+    if base_title.endswith(" — Piano"):
+        base_title = base_title[: -len(" — Piano")]
+    disp_title = f"{base_title} — {PROFILE_LABELS[profile]}"
+
+    solo_source: str | None = None
+    transpose_shift = 0
+    original_key_str = ""
+    final_notes: list[ScoreNote] = []
+
+    if profile in {"original", "accomp_novice", "accomp_beginner"}:
+        if raw_mid is None:
+            raise PianoSheetError(
+                f"Profile {profile!r} requires Track A raw_transkun.mid for song_id={song_id!r}"
+            )
+        raw_notes, _tk_stats = load_transkun_notes(raw_mid, min_velocity=20)
+        measures, bpm, m_num, m_den, tonic, mode, _km, sections, chords, _gs = (
+            build_measures_for_track_a(
+                song_id=song_id,
+                audio_path=res_audio if res_audio is not None else raw_mid,
+                raw_notes=raw_notes,
+                ss2_dir=res_ss2,
+                stage0_json=res_stage0,
+            )
+        )
+        original_key_str = f"{tonic} {normalize_mode(mode)}"
+        q_notes, _q_stats = quantize_piano_notes(raw_notes, measures)
+        hand_notes, _sp_stats = split_hands_dp(q_notes, tonic, mode, measures=measures)
+
+        if profile == "original":
+            work_notes = hand_notes
+        else:
+            lvl = "novice" if profile == "accomp_novice" else "beginner"
+            work_notes = simplify_accomp(hand_notes, measures, tonic, mode, level=lvl)
+
+        work_chords = chords
+        out_tonic, out_mode = tonic, normalize_mode(mode)
+        if key_mode == "c_am":
+            out_tonic, out_mode, transpose_shift = compute_white_key_shift(tonic, mode)
+            if transpose_shift != 0:
+                work_notes, work_chords = transpose_notes_and_chords(
+                    work_notes, work_chords, tonic, mode, out_tonic, out_mode, transpose_shift
+                )
+        final_notes = assign_fingerings(work_notes) if use_fingering else work_notes
+        bp = SongBlueprint(
+            song_id=song_id,
+            title=disp_title,
+            audio_path=res_audio,
+            bpm=bpm,
+            meter_num=m_num,
+            meter_den=m_den,
+            key_tonic=out_tonic,
+            key_mode=out_mode,
+            measures=measures,
+            vocal_notes=[],
+            ins_notes=[],
+            chords=work_chords,
+            sections=sections,
+            metadata={"profile": profile, "key_mode": key_mode},
+        )
+    else:
+        # solo_novice / solo_beginner: prefer Track B ss2/, fallback to Track A topline
+        track_a_hand: list[ScoreNote] | None = None
+        if res_ss2 is not None:
+            src_bp = load_blueprint_from_ss2(
+                song_id=song_id,
+                ss2_dir=res_ss2,
+                audio_path=res_audio,
+                title=disp_title,
+            )
+            if not src_bp.vocal_notes and raw_mid is not None:
+                raw_notes, _tk = load_transkun_notes(raw_mid, min_velocity=20)
+                q_notes, _qs = quantize_piano_notes(raw_notes, src_bp.measures)
+                track_a_hand, _ss = split_hands_dp(q_notes, src_bp.key_tonic, src_bp.key_mode, measures=src_bp.measures)
+        elif raw_mid is not None:
+            raw_notes, _tk = load_transkun_notes(raw_mid, min_velocity=20)
+            measures, bpm, m_num, m_den, tonic, mode, _km, sections, chords, _gs = (
+                build_measures_for_track_a(
+                    song_id=song_id,
+                    audio_path=res_audio if res_audio is not None else raw_mid,
+                    raw_notes=raw_notes,
+                    ss2_dir=None,
+                    stage0_json=res_stage0,
+                )
+            )
+            q_notes, _qs = quantize_piano_notes(raw_notes, measures)
+            track_a_hand, _ss = split_hands_dp(q_notes, tonic, mode, measures=measures)
+            src_bp = SongBlueprint(
+                song_id=song_id,
+                title=disp_title,
+                audio_path=res_audio,
+                bpm=bpm,
+                meter_num=m_num,
+                meter_den=m_den,
+                key_tonic=tonic,
+                key_mode=mode,
+                measures=measures,
+                vocal_notes=[],
+                ins_notes=[],
+                chords=chords,
+                sections=sections,
+            )
+        else:
+            raise PianoSheetError(
+                f"Profile {profile!r} requires Track B ss2/ or Track A raw_transkun.mid for song_id={song_id!r}"
+            )
+
+        original_key_str = f"{src_bp.key_tonic} {normalize_mode(src_bp.key_mode)}"
+        lvl = "novice" if profile == "solo_novice" else "beginner"
+        work_notes, work_chords, out_tonic, out_mode, transpose_shift, solo_source = simplify_solo(
+            src_bp, track_a_hand, level=lvl, key_mode=key_mode
+        )
+        final_notes = assign_fingerings(work_notes) if use_fingering else work_notes
+        bp = SongBlueprint(
+            song_id=song_id,
+            title=disp_title,
+            audio_path=res_audio,
+            bpm=src_bp.bpm,
+            meter_num=src_bp.meter_num,
+            meter_den=src_bp.meter_den,
+            key_tonic=out_tonic,
+            key_mode=out_mode,
+            measures=src_bp.measures,
+            vocal_notes=[],
+            ins_notes=[],
+            chords=work_chords,
+            sections=src_bp.sections,
+            metadata={"profile": profile, "key_mode": key_mode, "solo_source": solo_source},
+        )
+
+    violations = check_playability(final_notes, **PROFILE_LIMITS[profile])
+    var_dir.mkdir(parents=True, exist_ok=True)
+    score, logical = build_piano_solo_score(bp, final_notes)
+    xml_path = var_dir / f"{song_id}.piano.musicxml"
+    mid_path = var_dir / f"{song_id}.piano.mid"
+    pdf_path = var_dir / f"{song_id}.piano.pdf"
+    export_musicxml_and_midi(score, xml_path, mid_path)
+    rt = verify_roundtrip(xml_path, mid_path, logical, bp.bpm)
+
+    outputs: dict[str, dict] = {}
+    outputs["piano_pdf"] = {"skipped": "--no-pdf"} if no_pdf else render_pdf(xml_path, pdf_path)
+
+    if no_wav:
+        outputs["piano_wav"] = {"skipped": "--no-wav"}
+        outputs["compare_wav"] = {"skipped": "--no-wav"}
+    else:
+        piano_wav = var_dir / f"{song_id}.piano.wav"
+        outputs["piano_wav"] = render_wav(xml_path, piano_wav)
+        if transpose_shift != 0:
+            outputs["compare_wav"] = {"skipped": "transposed key (c_am)"}
+        elif bp.audio_path is not None and bp.audio_path.is_file() and bp.measures:
+            synced_score = build_synced_playback_score(score, bp.measures, strip_vocal=False)
+            compare_wav = var_dir / f"{song_id}.compare.wav"
+            with tempfile.TemporaryDirectory() as td:
+                synced_xml = Path(td) / "synced.musicxml"
+                synced_score.write("musicxml", fp=str(synced_xml))
+                outputs["compare_wav"] = render_compare_wav(
+                    synced_xml, bp.audio_path, compare_wav, bp.measures[0]
+                )
+        else:
+            outputs["compare_wav"] = {"skipped": "no original audio file"}
+
+    report = {
+        "song_id": song_id,
+        "variant_key": variant_key,
+        "profile": profile,
+        "key_mode": key_mode,
+        "fingering": use_fingering,
+        "title": bp.title,
+        "audio_path": str(bp.audio_path) if bp.audio_path else None,
+        "original_key": original_key_str,
+        "key": f"{bp.key_tonic} {bp.key_mode}",
+        "transpose_semitones": transpose_shift,
+        "meter": f"{bp.meter_num}/{bp.meter_den}",
+        "bpm": round(bp.bpm),
+        "bpm_raw": bp.bpm,
+        "n_measures": len(bp.measures),
+        "solo_source": solo_source,
+        "notes_lh": sum(1 for n in final_notes if n.staff == "LH"),
+        "notes_rh": sum(1 for n in final_notes if n.staff == "RH"),
+        "violations": violations,
+        "roundtrip": {"piano": rt},
+        "outputs": outputs,
+        "cached": False,
+        "aliased_track_a": False,
+    }
+    rep_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    shift_s = float(outputs.get("compare_wav", {}).get("shift_s", 0.0) or 0.0)
+    (var_dir / "sync_map.json").write_text(
+        json.dumps(build_sync_map(bp.measures, bp.bpm, shift_s), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (var_dir / "proofread.md").write_text(_render_variant_proofread(report), encoding="utf-8")
+    report["out_dir"] = str(var_dir)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import sys
+    from pianosheet.common import REPO_ROOT, PianoSheetError
+
+    parser = argparse.ArgumentParser(
+        description="PianoSheet Beginner Simplification, White-Key Transposition & Fingering CLI"
+    )
+    parser.add_argument("--song-id", default=None)
+    parser.add_argument("--profile", choices=list(PROFILES), default="solo_novice")
+    parser.add_argument("--key-mode", choices=["original", "c_am"], default="original")
+    fg = parser.add_mutually_exclusive_group()
+    fg.add_argument("--fingering", dest="fingering", action="store_true", default=None)
+    fg.add_argument("--no-fingering", dest="fingering", action="store_false")
+    parser.add_argument("--audio", type=Path, default=None)
+    parser.add_argument("--ss2-dir", type=Path, default=None)
+    parser.add_argument("--stage0-json", type=Path, default=None)
+    parser.add_argument("--results-root", type=Path, default=REPO_ROOT / "results")
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--no-pdf", action="store_true")
+    parser.add_argument("--no-wav", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        from pianosheet.selftest_simplify import run_self_test
+
+        return run_self_test()
+
+    if not args.song_id:
+        print("Error: specify --song-id or --self-test", file=sys.stderr)
+        return 2
+
+    try:
+        rep = generate_variant(
+            song_id=args.song_id,
+            profile=args.profile,
+            key_mode=args.key_mode,
+            fingering=args.fingering,
+            results_root=args.results_root,
+            out_dir=args.out_dir,
+            audio_path=args.audio,
+            ss2_dir=args.ss2_dir,
+            stage0_json=args.stage0_json,
+            no_pdf=args.no_pdf,
+            no_wav=args.no_wav,
+            force=args.force,
+        )
+        ok = len(rep["violations"]) == 0 and rep["roundtrip"]["piano"]["ok"]
+        print(
+            f"[{rep['variant_key']}] key={rep['key']} (shift={rep['transpose_semitones']:+d}) "
+            f"notes={rep['notes_lh']}LH/{rep['notes_rh']}RH src={rep.get('solo_source')} "
+            f"fing={rep['fingering']} viol={len(rep['violations'])} rt={rep['roundtrip']['piano']['ok']} "
+            f"pdf={rep['outputs'].get('piano_pdf', {}).get('pages', rep['outputs'].get('piano_pdf', {}).get('skipped'))}p "
+            f"cmp={rep['outputs'].get('compare_wav', {}).get('duration_s', rep['outputs'].get('compare_wav', {}).get('skipped'))}"
+        )
+        return 0 if ok else 1
+    except PianoSheetError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())
+

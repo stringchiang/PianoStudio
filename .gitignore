@@ -1,0 +1,23 @@
+# Virtual environments and Python caches
+.venv/
+.venv-sheetsage2/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Large, copyrighted, or non-commercial datasets and raw audio
+Datasets/
+audio/*.mp3
+audio/*.wav
+audio/*.ogg
+audio/*.flac
+audio/*.m4a
+audio/*.aac
+
+# Generated outputs
+results/
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.tmp

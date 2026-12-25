@@ -1,6 +1,7 @@
 # Virtual environments and Python caches
 .venv/
 .venv-sheetsage2/
+.venv-track-a/
 __pycache__/
 *.py[cod]
 .pytest_cache/

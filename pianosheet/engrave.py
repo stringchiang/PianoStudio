@@ -299,6 +299,63 @@ def build_piano_vocal_score(bp: SongBlueprint, accomp_notes: list[ScoreNote]):
     return score, list(bp.vocal_notes) + list(rh_notes) + list(lh_notes)
 
 
+def build_piano_solo_score(bp: SongBlueprint, piano_notes: list[ScoreNote]):
+    """Build a clean 2-staff Grand Staff piano score (RH Treble + LH Bass) for Track A."""
+    from music21 import clef, expressions, instrument, layout, meter, stream, tempo  # type: ignore
+
+    rh_notes = [n for n in piano_notes if n.staff == "RH"]
+    lh_notes = [n for n in piano_notes if n.staff == "LH"]
+    rh_frags = _split_notes_across_measures(rh_notes, bp.measures, bp.key_tonic, bp.key_mode)
+    lh_frags = _split_notes_across_measures(lh_notes, bp.measures, bp.key_tonic, bp.key_mode)
+    chords_by_m = _index_chords(bp.chords)
+    sections_by_m = _index_sections(bp.sections)
+
+    score = stream.Score()
+    _add_metadata(score, bp.title)
+
+    s_rh = stream.PartStaff(partName="Piano")
+    s_rh.partAbbreviation = "Pno."
+    s_rh.insert(0, instrument.Piano())
+
+    s_lh = stream.PartStaff(partName="Piano")
+    s_lh.partAbbreviation = "Pno."
+    s_lh.insert(0, instrument.Piano())
+
+    for k, m in enumerate(bp.measures):
+        mr = stream.Measure(number=k + 1)
+        ml = stream.Measure(number=k + 1)
+        if k == 0:
+            ts_str = f"{bp.meter_num}/{bp.meter_den}"
+            for target, cl in ((mr, clef.TrebleClef()), (ml, clef.BassClef())):
+                target.insert(0.0, cl)
+                target.insert(0.0, meter.TimeSignature(ts_str))
+                target.insert(0.0, _build_key_obj(bp.key_tonic, bp.key_mode))
+            mr.insert(0.0, tempo.MetronomeMark(number=max(30, round(bp.bpm))))
+        if m.index in sections_by_m:
+            mr.insert(0.0, expressions.RehearsalMark(sections_by_m[m.index]))
+
+        _fill_measure_notes(mr, rh_frags.get(m.index, []), m)
+        _fill_measure_notes(ml, lh_frags.get(m.index, []), m)
+
+        for ce in sorted(chords_by_m.get(m.index, []), key=lambda c: c.slot):
+            if ce.chord.is_rest:
+                continue
+            off = max(0.0, min((m.total_slots - 1) / SLOTS_PER_BEAT, (ce.slot - m.slot_start) / SLOTS_PER_BEAT))
+            mr.insert(off, make_chord_symbol(ce.respec_root, ce.chord.music21_kind, ce.respec_bass))
+
+        s_rh.append(mr)
+        s_lh.append(ml)
+
+    for p in (s_rh, s_lh):
+        p.makeAccidentals(inPlace=True)
+
+    sg = layout.StaffGroup([s_rh, s_lh], name="Piano", abbreviation="Pno.", symbol="brace")
+    score.append(s_rh)
+    score.append(s_lh)
+    score.insert(0, sg)
+    return score, list(rh_notes) + list(lh_notes)
+
+
 def strip_harmony_elements(score) -> None:
     """Remove all Harmony/ChordSymbol elements in-place (prevents music21 MIDI leakage)."""
     from music21 import harmony  # type: ignore

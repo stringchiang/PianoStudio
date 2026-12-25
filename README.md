@@ -1,8 +1,19 @@
 # PianoSheet — 從任一首歌到可彈奏鋼琴伴奏譜
 
-> **狀態:階段 2 v1 完成(2026-12-25)**——伴奏實現 v1:規則式 voicing engine(可彈性約束 + voice-leading DP;stab/arp 兩音型)→ MIDI + MusicXML + PDF + 人工校訂清单;10 首里程碑(熟悉 7 首 A2 平滑 + RWC P041/P062/P079)self-test 9/9、**violations=0、round-trip 全過、獨立驗收 12/12 PASS**(含突變 teeth 复验、确定性 3-run 实证、音樂内容全量抽验)。階段 1(收口):評估回路＋和弦平滑(RWC-Pop majmin 81.46→**82.78%**、獨立驗收 7/7)＋B2012 89 首四批(主口徑去重 84:corpus 78.15/均值 78.11 分數級達標;逐曲比例未達、排除 8 例外後皆達標;獨立驗收 10/10;power chord audit 不成立)。產品路径:**HMM+beat snapping(A2)**。下一站:**階段 3 旋律抽取 + lead sheet**。
+> **狀態:v2 雙軌架構(Track A + Track B)完成(2026-12-25)**——以「能彈、譜面乾淨、可聽 WAV 驗證」為核心重組為 `pianosheet/` 套件(Git 已初始化、舊 `stage0..3` 凍結保留):
+> - **Track A(原曲鋼琴還原)**:隔離 `.venv-track-a`(`BS-Roformer-SW.ckpt` 6-stem 分離 → `Transkun V2` → 逐拍對齊量化 → DP 兩手分譜 → `homophonize_per_hand`)→ 4/4 首(Heartbreaking / Beethoven Op.101 Mvt.1 / Adele / Rihanna)self-test **5/5**、`violations=0`、round-trip 全過、PDF 視覺複驗通過 + `piano.wav` / 同步 `compare.wav`。
+> - **Track B(Lead Sheet + 段落感知 Piano-Vocal)**:SheetSage2 骨幹 → 自動八度校正 + 段落/轉位低音感知伴奏 → 5/5 首(Adele / Rihanna / RWC P041, P062, P079)self-test **6/6**、`violations=0`、round-trip 全過、PDF 視覺複驗通過 + `piano.wav` / 同步 `compare.wav`。
+>
+> ```powershell
+> # Track A: 原曲鋼琴還原 (獨奏 / 混音)
+> .\.venv\Scripts\python.exe -m pianosheet.track_a --batch-default --out-dir results\v2-track-a
+> .\.venv\Scripts\python.exe -m pianosheet.track_a --audio audio\你的歌.mp3 --sep-mode piano
+> # Track B: Lead Sheet + Piano-Vocal 總譜
+> .\.venv\Scripts\python.exe -m pianosheet.track_b --batch-default --out-dir results\v2-track-b
+> ```
+>
+> *(歷史基線:階段 2 v1 完成 2026-12-25、階段 1 收口 2026-12-24、階段 0 驗收 2026-12-21。詳細交接見 [`Docs/project-state.md`](Docs/project-state.md) 與 [`Docs/design-v2-dual-track.md`](Docs/design-v2-dual-track.md)。)*
 > 最後更新:2026-12-25
-> Session 交接用的專案狀態記錄:[`Docs/project-state.md`](Docs/project-state.md)(環境陷阱、關鍵發現速查、下一步)。
 
 ## 專案目標
 

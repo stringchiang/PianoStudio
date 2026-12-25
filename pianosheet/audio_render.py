@@ -14,14 +14,23 @@ def pdf_page_count(pdf_path: Path) -> int:
     return len(re.findall(rb"/Type\s*/Page(?![s])", data))
 
 
-def render_pdf(xml_path: Path, pdf_path: Path, timeout_s: int = 300) -> dict:
+def render_pdf(
+    xml_path: Path,
+    pdf_path: Path,
+    timeout_s: int = 300,
+    style_path: Path | None = None,
+) -> dict:
     """Render MusicXML to PDF via MuseScore 4 CLI and verify file integrity."""
     if not MUSESCORE_EXE.is_file():
         return {"skipped": f"MuseScore not installed ({MUSESCORE_EXE})"}
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(MUSESCORE_EXE)]
+    if style_path is not None:
+        cmd.extend(["-S", str(style_path.resolve())])
+    cmd.extend(["-o", str(pdf_path.resolve()), str(xml_path.resolve())])
     try:
         proc = subprocess.run(
-            [str(MUSESCORE_EXE), "-o", str(pdf_path.resolve()), str(xml_path.resolve())],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout_s,

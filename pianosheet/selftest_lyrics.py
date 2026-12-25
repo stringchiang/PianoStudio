@@ -589,6 +589,399 @@ def _test_6_orchestrator_mock_worker_and_lock_merge() -> str:
     return "Track-B & Track-A VAD mock worker, schema, stanza/syllable lock merge, missing venv error PASS"
 
 
+def _test_7_xml_slot_extraction_and_injection() -> str:
+    import xml.etree.ElementTree as ET
+
+    from pianosheet.chords import parse_harte_chord
+    from pianosheet.common import ChordEvent, SectionMarker, SongBlueprint
+    from pianosheet.engrave import (
+        build_leadsheet_score,
+        build_piano_solo_score,
+        build_piano_vocal_score,
+        export_musicxml_and_midi,
+        verify_roundtrip,
+    )
+    from pianosheet.lyrics_xml import extract_xml_note_slots, inject_lyrics_into_musicxml
+
+    # --- Part A: Unit test extract_xml_note_slots with divisions/backup/forward/chord/grace ---
+    synthetic_xml = """<?xml version="1.0" encoding="utf-8"?>
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+      </attributes>
+      <note>
+        <grace/>
+        <pitch><step>B</step><octave>4</octave></pitch>
+        <type>eighth</type>
+        <staff>1</staff>
+      </note>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>4</duration>
+        <voice>1</voice>
+        <staff>1</staff>
+      </note>
+      <note>
+        <chord/>
+        <pitch><step>E</step><octave>5</octave></pitch>
+        <duration>4</duration>
+        <voice>1</voice>
+        <staff>1</staff>
+      </note>
+      <forward><duration>2</duration></forward>
+      <note>
+        <pitch><step>G</step><octave>5</octave></pitch>
+        <duration>2</duration>
+        <voice>1</voice>
+        <staff>1</staff>
+      </note>
+      <backup><duration>8</duration></backup>
+      <note>
+        <pitch><step>C</step><octave>3</octave></pitch>
+        <duration>8</duration>
+        <voice>2</voice>
+        <staff>2</staff>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>4</duration>
+        <tie type="stop"/>
+        <voice>1</voice>
+        <staff>1</staff>
+      </note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    root = ET.fromstring(synthetic_xml)
+    rh_slots = extract_xml_note_slots(root, target_part_idx=0, staff_filter="1")
+    # grace skipped, chord does not duplicate or advance, forward +2 advances C5(0..4)->G5(6..8)
+    # backup -8 rewinds to 0, C3 is on staff 2 (filtered out) and advances to 8, D5(stop) is at 8..12
+    assert len(rh_slots) == 3, rh_slots
+    assert [s["slot_on"] for s in rh_slots] == [0, 6, 8], rh_slots
+    assert [s["slot_off"] for s in rh_slots] == [4, 8, 12], rh_slots
+    assert rh_slots[0]["is_tie_continuation"] is False
+    assert rh_slots[2]["is_tie_continuation"] is True
+    lh_slots = extract_xml_note_slots(root, target_part_idx=0, staff_filter="2")
+    assert len(lh_slots) == 1 and lh_slots[0]["slot_on"] == 0 and lh_slots[0]["slot_off"] == 8
+
+    # --- Part B: Build real engraved scores via engrave.py and test all view_kinds ---
+    measures = [
+        MeasureInfo(
+            index=i,
+            start_s=i * 2.0,
+            end_s=(i + 1) * 2.0,
+            slot_start=i * 16,
+            slot_end=(i + 1) * 16,
+            leading_rest_slots=0,
+            trailing_rest_slots=0,
+            meter_num=4,
+            meter_den=4,
+            structure="intro" if i == 0 else "verse",
+        )
+        for i in range(3)
+    ]
+    # Bar 0: intro ins_notes ONLY (must stay lyric-free on b_leadsheet!)
+    ins_notes = [
+        ScoreNote(slot_on=0, slot_off=8, midi=67, staff="Vocal"),
+        ScoreNote(slot_on=8, slot_off=16, midi=69, staff="Vocal"),
+    ]
+    # Bar 1..2: vocal notes including a barline-tied C5 (slot 28..36 -> split into 28..32 start + 32..36 stop)
+    vocal_notes = [
+        ScoreNote(slot_on=16, slot_off=20, midi=60, staff="Vocal"),  # 等
+        ScoreNote(slot_on=20, slot_off=24, midi=62, staff="Vocal"),  # Hey
+        ScoreNote(slot_on=24, slot_off=28, midi=64, staff="Vocal"),  # 사
+        ScoreNote(slot_on=28, slot_off=36, midi=72, staff="Vocal"),  # せ (tied across barline 1->2!)
+        ScoreNote(slot_on=36, slot_off=44, midi=71, staff="Vocal"),  # か
+    ]
+    accomp_notes = [
+        ScoreNote(slot_on=0, slot_off=16, midi=60, staff="RH"),
+        ScoreNote(slot_on=0, slot_off=16, midi=48, staff="LH"),
+        ScoreNote(slot_on=16, slot_off=32, midi=64, staff="RH"),
+        ScoreNote(slot_on=16, slot_off=32, midi=48, staff="LH"),
+        ScoreNote(slot_on=32, slot_off=48, midi=67, staff="RH"),
+        ScoreNote(slot_on=32, slot_off=48, midi=55, staff="LH"),
+    ]
+    # Novice solo: 8th-note re-quantized RH melody in bar 1..2
+    solo_rh_notes = [
+        ScoreNote(slot_on=0, slot_off=8, midi=60, staff="RH"),
+        ScoreNote(slot_on=0, slot_off=16, midi=48, staff="LH"),
+        ScoreNote(slot_on=16, slot_off=20, midi=60, staff="RH"),
+        ScoreNote(slot_on=20, slot_off=24, midi=62, staff="RH"),
+        ScoreNote(slot_on=24, slot_off=28, midi=64, staff="RH"),
+        ScoreNote(slot_on=28, slot_off=36, midi=72, staff="RH"),
+        ScoreNote(slot_on=36, slot_off=44, midi=71, staff="RH"),
+        ScoreNote(slot_on=16, slot_off=32, midi=48, staff="LH"),
+        ScoreNote(slot_on=32, slot_off=48, midi=55, staff="LH"),
+    ]
+
+    chords = [
+        ChordEvent(slot=0, measure_index=0, chord=parse_harte_chord("C:maj"), respec_root="C", respec_bass=None),
+    ]
+    bp = SongBlueprint(
+        song_id="test_xml",
+        title="XML Lyric Test",
+        audio_path=None,
+        bpm=120.0,
+        meter_num=4,
+        meter_den=4,
+        key_tonic="C",
+        key_mode="major",
+        measures=measures,
+        vocal_notes=vocal_notes,
+        ins_notes=ins_notes,
+        chords=chords,
+        sections=[SectionMarker(0, "Intro"), SectionMarker(1, "Verse")],
+    )
+
+    lyrics_data = {
+        "version": 1,
+        "revision": 1,
+        "grid_source": "track_b",
+        "mode": "track_b",
+        "stanzas": [{"id": "st_0", "label": "Verse"}],
+        "lines": [{"id": "ln_0", "stanza_id": "st_0", "text": "等 Hey 사 せか"}],
+        "syllables": [
+            {
+                "id": "sy_0",
+                "line_id": "ln_0",
+                "text": "等",
+                "syllabic": "single",
+                "start_s": 2.0,
+                "end_s": 2.5,
+                "measure_index": 1,
+                "slot_on": 16,
+                "wn_start": 1.0,
+                "wn_end": 1.25,
+                "extend": False,
+            },
+            {
+                "id": "sy_1",
+                "line_id": "ln_0",
+                "text": "Hey",
+                "syllabic": "single",
+                "start_s": 2.5,
+                "end_s": 3.0,
+                "measure_index": 1,
+                "slot_on": 20,
+                "wn_start": 1.25,
+                "wn_end": 1.5,
+                "extend": False,
+            },
+            {
+                "id": "sy_2",
+                "line_id": "ln_0",
+                "text": "사",
+                "syllabic": "single",
+                "start_s": 3.0,
+                "end_s": 3.5,
+                "measure_index": 1,
+                "slot_on": 24,
+                "wn_start": 1.5,
+                "wn_end": 1.75,
+                "extend": False,
+            },
+            {
+                "id": "sy_3",
+                "line_id": "ln_0",
+                "text": "せ",
+                "syllabic": "begin",
+                "start_s": 3.5,
+                "end_s": 4.5,
+                "measure_index": 1,
+                "slot_on": 28,
+                "wn_start": 1.75,
+                "wn_end": 2.25,
+                "extend": True,
+            },
+            {
+                "id": "sy_4",
+                "line_id": "ln_0",
+                "text": "か",
+                "syllabic": "end",
+                "start_s": 4.5,
+                "end_s": 5.5,
+                "measure_index": 2,
+                "slot_on": 36,
+                "wn_start": 2.25,
+                "wn_end": 2.75,
+                "extend": False,
+            },
+        ],
+        "cue_phrases": [
+            {
+                "line_id": "ln_0",
+                "measure_index": 1,
+                "slot_on": 16,
+                "start_s": 2.0,
+                "end_s": 5.5,
+                "text": "等 Hey 사 せか",
+            }
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="ps_xml_test_") as td:
+        tdir = Path(td)
+
+        # 1. b_leadsheet: ins_notes bar 0 lyric-free, bar 2 tied stop note lyric-free, roundtrip PASS
+        ls_score, ls_logical = build_leadsheet_score(bp, include_intro_ins=True)
+        ls_xml = tdir / "ls_base.musicxml"
+        ls_mid = tdir / "ls_base.mid"
+        export_musicxml_and_midi(ls_score, ls_xml, ls_mid)
+        base_rt = verify_roundtrip(ls_xml, ls_mid, ls_logical, bp.bpm)
+        assert base_rt["ok"], f"Base leadsheet roundtrip failed: {base_rt}"
+
+        ls_inj_bytes = inject_lyrics_into_musicxml(ls_xml.read_bytes(), lyrics_data, view_kind="b_leadsheet")
+        ls_inj_xml = tdir / "ls_inj.musicxml"
+        ls_inj_xml.write_bytes(ls_inj_bytes)
+        inj_rt = verify_roundtrip(ls_inj_xml, ls_mid, ls_logical, bp.bpm)
+        assert inj_rt["ok"], f"Injected leadsheet roundtrip failed: {inj_rt}"
+
+        ls_root = ET.fromstring(ls_inj_bytes)
+        ls_measures = ls_root.findall("./part/measure")
+        assert len(ls_measures[0].findall(".//lyric")) == 0, "Intro ins_notes bar 0 must have NO lyrics"
+        m1_lyrics = [el.text for el in ls_measures[1].findall(".//lyric/text")]
+        assert m1_lyrics == ["等", "Hey", "사", "せ"], f"Unexpected bar 1 lyrics: {m1_lyrics}"
+        m2_lyrics = [el.text for el in ls_measures[2].findall(".//lyric/text")]
+        assert m2_lyrics == ["か"], f"Tied continuation in bar 2 must omit <lyric>, got {m2_lyrics}"
+        assert len(ls_measures[1].findall(".//lyric/extend")) == 1, "Melisma <extend/> missing"
+
+        # 2. b_piano: <lyric> on Vocal part (part 0) ONLY, piano parts have 0 <lyric>
+        pv_score, pv_logical = build_piano_vocal_score(bp, accomp_notes)
+        pv_xml = tdir / "pv_base.musicxml"
+        pv_mid = tdir / "pv_base.mid"
+        export_musicxml_and_midi(pv_score, pv_xml, pv_mid)
+        pv_inj_bytes = inject_lyrics_into_musicxml(pv_xml.read_bytes(), lyrics_data, view_kind="b_piano")
+        pv_root = ET.fromstring(pv_inj_bytes)
+        pv_parts = pv_root.findall("./part")
+        assert len(pv_parts[0].findall(".//lyric")) == 5, "Expected 5 lyrics on Vocal part"
+        assert sum(len(p.findall(".//lyric")) for p in pv_parts[1:]) == 0, "Piano parts must have 0 <lyric>"
+
+        # 3. variant_solo (solo_source="track_b_vocal"): RH staff 1 DP remap
+        solo_score, solo_logical = build_piano_solo_score(bp, solo_rh_notes)
+        solo_xml = tdir / "solo_base.musicxml"
+        solo_mid = tdir / "solo_base.mid"
+        export_musicxml_and_midi(solo_score, solo_xml, solo_mid)
+        solo_inj_bytes = inject_lyrics_into_musicxml(
+            solo_xml.read_bytes(),
+            lyrics_data,
+            view_kind="variant_solo",
+            solo_source="track_b_vocal",
+        )
+        solo_inj_xml = tdir / "solo_inj.musicxml"
+        solo_inj_xml.write_bytes(solo_inj_bytes)
+        assert verify_roundtrip(solo_inj_xml, solo_mid, solo_logical, bp.bpm)["ok"]
+        solo_root = ET.fromstring(solo_inj_bytes)
+        solo_lyr_texts = [el.text for el in solo_root.findall(".//lyric/text")]
+        assert solo_lyr_texts == ["等", "Hey", "사", "せ", "か"], solo_lyr_texts
+
+        # 4. track_a_topline / track_a_vad: ZERO <lyric> tags, only ps-lyric-cue-* <words> above staff 1
+        ta_solo_bytes = inject_lyrics_into_musicxml(
+            solo_xml.read_bytes(),
+            lyrics_data,
+            view_kind="variant_solo",
+            solo_source="track_a_topline",
+        )
+        ta_solo_root = ET.fromstring(ta_solo_bytes)
+        assert len(ta_solo_root.findall(".//lyric")) == 0, "track_a_topline must NOT emit <lyric>"
+        cue_dirs = [
+            d for d in ta_solo_root.findall(".//direction")
+            if d.attrib.get("id", "").startswith("ps-lyric-cue-")
+        ]
+        assert len(cue_dirs) == 1 and cue_dirs[0].attrib.get("placement") == "above", cue_dirs
+        assert cue_dirs[0].find(".//words") is not None
+
+        vad_data = dict(lyrics_data, grid_source="track_a_vad", mode="track_a_vad")
+        vad_bytes = inject_lyrics_into_musicxml(ls_xml.read_bytes(), vad_data, view_kind="b_leadsheet")
+        vad_root = ET.fromstring(vad_bytes)
+        assert len(vad_root.findall(".//lyric")) == 0, "track_a_vad must NOT emit <lyric>"
+        assert len([d for d in vad_root.findall(".//direction") if d.attrib.get("id", "").startswith("ps-lyric-cue-")]) == 1
+
+        # 5. a_piano: remapped via sync_map start_s -> ZERO <lyric>, cue in correct measure
+        sync_map = {
+            "measures": [
+                {"index": 0, "score_start_wn": 0.0, "score_end_wn": 1.0, "audio_start_s": 0.0, "audio_end_s": 1.0},
+                {"index": 1, "score_start_wn": 1.0, "score_end_wn": 2.0, "audio_start_s": 1.0, "audio_end_s": 1.9},
+                {"index": 2, "score_start_wn": 2.0, "score_end_wn": 3.0, "audio_start_s": 1.9, "audio_end_s": 4.0},
+            ]
+        }
+        ap_bytes = inject_lyrics_into_musicxml(
+            solo_xml.read_bytes(),
+            lyrics_data,
+            view_kind="a_piano",
+            sync_map=sync_map,
+        )
+        ap_root = ET.fromstring(ap_bytes)
+        assert len(ap_root.findall(".//lyric")) == 0, "a_piano must NOT emit <lyric>"
+        ap_measures = ap_root.findall("./part")[0].findall("./measure")
+        # cue start_s=2.0 falls in sync_map measure 2 ([1.9, 4.0])
+        assert len([d for d in ap_measures[2].findall("./direction") if d.attrib.get("id", "").startswith("ps-lyric-cue-")]) == 1
+
+    return "slots(div/backup/forward/chord/grace), CJK+EN+KO+JA inject, ins_notes/tie guards, cue fallback, roundtrip PASS"
+
+
+def _test_8_cjk_pdf_render_if_musescore() -> str:
+    from pianosheet.audio_render import render_pdf
+    from pianosheet.common import MUSESCORE_EXE
+    from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
+
+    if not MUSESCORE_EXE.is_file():
+        return f"SKIPPED (MuseScore not installed at {MUSESCORE_EXE})"
+
+    style_path = Path(__file__).resolve().parent / "lyrics_cjk.mss"
+    assert style_path.is_file(), f"Missing style file: {style_path}"
+
+    sample_xml = """<?xml version="1.0" encoding="utf-8"?>
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Melody</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>4</duration><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>
+""".encode("utf-8")
+
+    lyrics_data = {
+        "grid_source": "track_b",
+        "syllables": [
+            {"id": "s0", "line_id": "l0", "text": "愛", "syllabic": "single", "measure_index": 0, "slot_on": 0, "extend": False},
+            {"id": "s1", "line_id": "l0", "text": "せ", "syllabic": "single", "measure_index": 0, "slot_on": 4, "extend": False},
+            {"id": "s2", "line_id": "l0", "text": "사", "syllabic": "single", "measure_index": 0, "slot_on": 8, "extend": False},
+            {"id": "s3", "line_id": "l0", "text": "Love", "syllabic": "single", "measure_index": 0, "slot_on": 12, "extend": False},
+        ],
+        "cue_phrases": [],
+    }
+    injected = inject_lyrics_into_musicxml(sample_xml, lyrics_data, view_kind="b_leadsheet")
+    with tempfile.TemporaryDirectory(prefix="ps_cjk_pdf_") as td:
+        xml_path = Path(td) / "cjk_test.musicxml"
+        pdf_path = Path(td) / "cjk_test.pdf"
+        xml_path.write_bytes(injected)
+        res = render_pdf(xml_path, pdf_path, timeout_s=120, style_path=style_path)
+        assert res.get("ok") is True, f"render_pdf failed: {res}"
+        raw = pdf_path.read_bytes()
+        assert raw[:5] == b"%PDF-"
+        assert len(raw) > 10 * 1024
+        assert int(res.get("pages", 0)) >= 1
+    return f"MuseScore CJK+JP+KR+EN PDF ok size={res['size_bytes']}B pages={res['pages']}"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Parser LRC & explicit repeats", _test_1_parser_lrc_and_repeats),
@@ -597,6 +990,8 @@ def run_self_test() -> int:
         ("4 Semi-Markov repeat & glued segments", _test_4_semi_markov_repeat_and_glued_segments),
         ("5 Monotonic note DP melisma & overflow", _test_5_monotonic_note_dp_melisma_and_overflow),
         ("6 Orchestrator mock worker & lock merge", _test_6_orchestrator_mock_worker_and_lock_merge),
+        ("7 XML slot extraction & injection", _test_7_xml_slot_extraction_and_injection),
+        ("8 CJK PDF render (if MuseScore)", _test_8_cjk_pdf_render_if_musescore),
     ]
     passed = 0
     for name, fn in tests:

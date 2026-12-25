@@ -321,6 +321,95 @@ def _test_6_variants_api_and_guards() -> str:
     return "songs flags + Track-B-only gating + alias + HTTP 206 + traversal/NUL guards PASS"
 
 
+def _test_7_youtube_url_validation_and_queue() -> str:
+    from pianosheet.common import PianoSheetError
+    from pianosheet.youtube_dl import validate_youtube_url
+
+    # Accepted URLs
+    assert validate_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert validate_youtube_url("https://youtu.be/dQw4w9WgXcQ")
+    assert validate_youtube_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123")
+    assert validate_youtube_url("https://youtube.com/shorts/abcd1234")
+
+    # Rejected URLs
+    for bad in (
+        "",
+        "file:///C:/secret.mp3",
+        "http://127.0.0.1:7860/api/songs",
+        "https://evil.example.com/watch?v=abc123",
+        "https://www.youtube.com/playlist?list=PL123",
+        "https://www.youtube.com/watch?v=abc\n123",
+    ):
+        try:
+            validate_youtube_url(bad)
+            raise AssertionError(f"Expected rejection for {bad!r}")
+        except PianoSheetError:
+            pass
+
+    ran: list[tuple[str, str, str]] = []
+
+    def mock_dl(url, uploads_root, custom_title="", log_cb=None):
+        if "blocked" in url:
+            raise PianoSheetError("影片需要驗證或受限制")
+        if log_cb:
+            log_cb("mock yt downloaded")
+        out = uploads_root / "Mock_YT_Song.mp3"
+        out.write_bytes(b"ID3mock")
+        return "Mock_YT_Song", (custom_title or "Mock YT Song"), out
+
+    def mock_runner(job, _results_root, log_cb):
+        log_cb("mock pipeline done")
+        ran.append((job["song_id"], job["title"], job["audio_path"]))
+
+    with tempfile.TemporaryDirectory() as td:
+        u_root = Path(td) / "uploads"
+        app = create_app(
+            results_root=Path(td) / "results",
+            uploads_root=u_root,
+            runner=mock_runner,
+            youtube_downloader=mock_dl,
+        )
+        c = Client(app, Response)
+
+        # Invalid URL -> HTTP 400
+        r_bad = c.post("/api/convert-youtube", json={"url": "https://evil.example.com/watch?v=1"})
+        assert r_bad.status_code == 400, r_bad.status_code
+
+        # Valid URL -> HTTP 202 and completes with resolved song_id/title/audio_path
+        r_ok = c.post(
+            "/api/convert-youtube",
+            json={"url": "https://www.youtube.com/watch?v=okvideo123", "mode": "both", "sep_mode": "piano"},
+        )
+        assert r_ok.status_code == 202, r_ok.data
+        ok_id = r_ok.get_json()["jobs"][0]["id"]
+
+        # Blocked video -> job status error
+        r_err = c.post(
+            "/api/convert-youtube",
+            json={"url": "https://www.youtube.com/watch?v=blocked123", "mode": "both"},
+        )
+        assert r_err.status_code == 202
+        err_id = r_err.get_json()["jobs"][0]["id"]
+
+        deadline = time.time() + 5.0
+        by_id = {}
+        while time.time() < deadline:
+            jobs = c.get("/api/jobs").get_json()["jobs"]
+            by_id = {j["id"]: j for j in jobs}
+            if (
+                by_id.get(ok_id, {}).get("status") in {"done", "error"}
+                and by_id.get(err_id, {}).get("status") in {"done", "error"}
+            ):
+                break
+            time.sleep(0.05)
+
+        assert by_id[ok_id]["status"] == "done", by_id[ok_id]
+        assert by_id[ok_id]["song_id"] == "Mock_YT_Song"
+        assert ran == [("Mock_YT_Song", "Mock YT Song", str(u_root / "Mock_YT_Song.mp3"))], ran
+        assert by_id[err_id]["status"] == "error" and "受限制" in (by_id[err_id]["error"] or ""), by_id[err_id]
+    return "URL validation + 400 reject + mock dl->queue done + error handling PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -329,6 +418,7 @@ def run_self_test() -> int:
         ("4 Upload & queue", _test_4_convert_upload_and_queue),
         ("5 OSMD bundle & sync-map", _test_5_osmd_bundle_and_sync_map),
         ("6 Variants API & guards", _test_6_variants_api_and_guards),
+        ("7 YouTube URL import & queue", _test_7_youtube_url_validation_and_queue),
     ]
     passed = 0
     for name, fn in tests:

@@ -116,6 +116,21 @@ body {
 .drop-text { font-size: 13px; }
 .drop-hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
 
+.or-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.or-divider::before, .or-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
 .file-list {
   list-style: none;
   margin: 8px 0 10px;

@@ -398,15 +398,60 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
 class JobManager:
     """Thread-safe single-worker FIFO queue protecting RTX 5070 Ti VRAM from parallel jobs."""
 
-    def __init__(self, results_root: Path, runner: Callable | None = None) -> None:
+    def __init__(
+        self,
+        results_root: Path,
+        runner: Callable | None = None,
+        uploads_root: Path | None = None,
+        youtube_downloader: Callable | None = None,
+    ) -> None:
         self.results_root = results_root
+        self.uploads_root = uploads_root or (results_root / "ui-uploads")
         self.runner = runner or _default_pipeline_runner
+        self.youtube_downloader = youtube_downloader
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._order: list[str] = []
         self._queue: queue.Queue[str] = queue.Queue()
         self._worker = threading.Thread(target=self._loop, daemon=True, name="pianosheet-gpu-worker")
         self._worker.start()
+
+    def enqueue_youtube(
+        self,
+        url: str,
+        title: str,
+        mode: str,
+        sep_mode: str,
+        vocal_octave: str,
+        force: bool,
+    ) -> dict:
+        job_id = uuid.uuid4().hex[:8]
+        job = {
+            "id": job_id,
+            "source_type": "youtube",
+            "youtube_url": url,
+            "song_id": "youtube",
+            "title": title or url,
+            "audio_path": "",
+            "filename": url,
+            "mode": mode,
+            "sep_mode": sep_mode,
+            "vocal_octave": vocal_octave,
+            "force": force,
+            "status": "queued",
+            "stage": "排隊等待下載 YouTube 音訊",
+            "logs": [],
+            "error": None,
+            "created_ts": time.time(),
+            "started_ts": None,
+            "finished_ts": None,
+            "elapsed_s": 0.0,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.insert(0, job_id)
+        self._queue.put(job_id)
+        return dict(job)
 
     def enqueue(
         self,
@@ -477,6 +522,30 @@ class JobManager:
                 self._jobs[job_id]["stage"] = "啟動轉換..."
             t0 = time.perf_counter()
             try:
+                if job.get("source_type") == "youtube":
+                    self._log(job_id, "正在解析與下載 YouTube 音訊...")
+                    yt_dl = self.youtube_downloader
+                    if yt_dl is None:
+                        from pianosheet.youtube_dl import download_youtube_audio
+
+                        yt_dl = download_youtube_audio
+                    custom_t = job["title"] if job["title"] != job["youtube_url"] else ""
+                    dl_sid, dl_title, dl_path = yt_dl(
+                        job["youtube_url"],
+                        self.uploads_root,
+                        custom_title=custom_t,
+                        log_cb=lambda m: self._log(job_id, m),
+                    )
+                    job["song_id"] = dl_sid
+                    job["title"] = dl_title
+                    job["audio_path"] = str(dl_path)
+                    job["filename"] = dl_path.name
+                    with self._lock:
+                        j = self._jobs[job_id]
+                        j["song_id"] = dl_sid
+                        j["title"] = dl_title
+                        j["audio_path"] = str(dl_path)
+                        j["filename"] = dl_path.name
                 self.runner(job, self.results_root, lambda m: self._log(job_id, m))
             except Exception as exc:
                 err_txt = f"{type(exc).__name__}: {exc}"
@@ -604,12 +673,18 @@ def create_app(
     uploads_root: Path | None = None,
     runner: Callable | None = None,
     variant_runner: Callable | None = None,
+    youtube_downloader: Callable | None = None,
 ) -> Callable:
     """Create the PianoSheet Studio WSGI application."""
     r_root = (results_root or (REPO_ROOT / "results")).resolve()
     u_root = (uploads_root or (r_root / "ui-uploads")).resolve()
     u_root.mkdir(parents=True, exist_ok=True)
-    jobs = JobManager(results_root=r_root, runner=runner)
+    jobs = JobManager(
+        results_root=r_root,
+        runner=runner,
+        uploads_root=u_root,
+        youtube_downloader=youtube_downloader,
+    )
     variant_lock = threading.Lock()
     v_runner = variant_runner
 
@@ -737,6 +812,42 @@ def create_app(
 
         if method == "GET" and path == "/api/jobs":
             return _json_response(jobs.snapshot())
+
+        if method == "POST" and path == "/api/convert-youtube":
+            from pianosheet.common import PianoSheetError
+            from pianosheet.youtube_dl import validate_youtube_url
+
+            try:
+                payload = req.get_json(force=True, silent=False) or {}
+            except Exception:
+                return _json_response({"error": "Invalid JSON body"}, status=400)
+            raw_url = str(payload.get("url") or "").strip()
+            try:
+                valid_url = validate_youtube_url(raw_url)
+            except PianoSheetError as exc:
+                return _json_response({"error": str(exc)}, status=400)
+
+            mode = str(payload.get("mode") or "both").strip()
+            if mode not in {"both", "track_b", "track_a"}:
+                return _json_response({"error": f"不支援的模式：{mode}"}, status=400)
+            sep_mode = str(payload.get("sep_mode") or "piano").strip()
+            if sep_mode not in {"piano", "instrumental", "none"}:
+                return _json_response({"error": f"不支援的分離方式：{sep_mode}"}, status=400)
+            vocal_octave = str(payload.get("vocal_octave") or "auto").strip()
+            if vocal_octave not in {"auto", "0", "-12"}:
+                return _json_response({"error": f"不支援的八度選項：{vocal_octave}"}, status=400)
+            force = bool(payload.get("force", False))
+            custom_title = str(payload.get("title") or "").strip()
+
+            job = jobs.enqueue_youtube(
+                url=valid_url,
+                title=custom_title,
+                mode=mode,
+                sep_mode=sep_mode,
+                vocal_octave=vocal_octave,
+                force=force,
+            )
+            return _json_response({"jobs": [job]}, status=202)
 
         if method == "POST" and path == "/api/convert":
             uploaded = [f for f in req.files.getlist("files") if f and f.filename]

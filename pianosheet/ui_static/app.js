@@ -5,6 +5,7 @@
   const form = document.getElementById("convert-form");
   const formError = document.getElementById("form-error");
   const submitBtn = document.getElementById("submit-btn");
+  const youtubeUrlInput = document.getElementById("youtube-url-input");
   const titleInput = document.getElementById("title-input");
   const sepMode = document.getElementById("sep-mode");
   const vocalOctave = document.getElementById("vocal-octave");
@@ -126,31 +127,62 @@
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!pickedFiles.length) {
-      showError("請先選擇或拖曳至少一個音檔。");
+    const ytUrl = (youtubeUrlInput?.value || "").trim();
+    if (!pickedFiles.length && !ytUrl) {
+      showError("請先選擇音檔，或貼上 YouTube 網址。");
       return;
     }
     showError("");
     submitBtn.disabled = true;
     const mode = form.querySelector('input[name="mode"]:checked')?.value || "both";
-    const fd = new FormData();
-    pickedFiles.forEach((f) => fd.append("files", f));
-    fd.append("title", titleInput.value.trim());
-    fd.append("mode", mode);
-    fd.append("sep_mode", sepMode.value);
-    fd.append("vocal_octave", vocalOctave.value);
-    fd.append("force", forceCheck.checked ? "true" : "false");
+    const customTitle = titleInput.value.trim();
 
     try {
-      const resp = await fetch("/api/convert", { method: "POST", body: fd });
-      const data = await resp.json();
-      if (!resp.ok) {
-        showError(data.error || `上傳失敗 (HTTP ${resp.status})`);
-      } else {
-        pickedFiles = [];
-        fileInput.value = "";
+      let hadError = false;
+      if (pickedFiles.length) {
+        const fd = new FormData();
+        pickedFiles.forEach((f) => fd.append("files", f));
+        fd.append("title", customTitle);
+        fd.append("mode", mode);
+        fd.append("sep_mode", sepMode.value);
+        fd.append("vocal_octave", vocalOctave.value);
+        fd.append("force", forceCheck.checked ? "true" : "false");
+        const resp = await fetch("/api/convert", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showError(data.error || `上傳失敗 (HTTP ${resp.status})`);
+          hadError = true;
+        } else {
+          pickedFiles = [];
+          fileInput.value = "";
+          renderPickedFiles();
+        }
+      }
+
+      if (!hadError && ytUrl) {
+        const resp = await fetch("/api/convert-youtube", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: ytUrl,
+            title: customTitle,
+            mode,
+            sep_mode: sepMode.value,
+            vocal_octave: vocalOctave.value,
+            force: forceCheck.checked,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showError(data.error || `YouTube 匯入失敗 (HTTP ${resp.status})`);
+          hadError = true;
+        } else if (youtubeUrlInput) {
+          youtubeUrlInput.value = "";
+        }
+      }
+
+      if (!hadError) {
         titleInput.value = "";
-        renderPickedFiles();
         await pollJobs();
       }
     } catch (err) {

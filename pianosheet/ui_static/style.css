@@ -928,3 +928,54 @@ audio { width: 100%; height: 32px; }
 .lyrics-toast.toast-warn { border-color: rgba(251, 191, 36, 0.55); color: #fde68a; }
 .lyrics-toast.toast-err { border-color: rgba(248, 113, 113, 0.55); color: #fecaca; }
 .lyrics-toast.toast-info { border-color: rgba(56, 189, 248, 0.55); color: #bae6fd; }
+
+/* ---- Piano Roll KTV Karaoke Subtitle Bar ---- */
+.piano-karaoke-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  pointer-events: none;
+  max-width: min(92%, 820px);
+  padding: 6px 16px;
+  border-radius: 10px;
+  background: rgba(10, 12, 18, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ktv-line-current {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  color: rgba(226, 232, 240, 0.85);
+  min-height: 1.35em;
+}
+.ktv-syll {
+  display: inline-block;
+  transition: color 0.08s linear, text-shadow 0.08s linear;
+}
+.ktv-syll-gap {
+  margin-right: 0.3em;
+}
+.ktv-syll-sung {
+  color: #7dd3fc;
+}
+.ktv-syll-active {
+  color: #38bdf8;
+  text-shadow: 0 0 10px rgba(56, 189, 248, 0.75);
+}
+.ktv-line-next {
+  font-size: 12px;
+  line-height: 1.25;
+  color: rgba(148, 163, 184, 0.65);
+  margin-top: 2px;
+  min-height: 1.2em;
+}

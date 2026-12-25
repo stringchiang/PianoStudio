@@ -851,7 +851,34 @@ def _test_12_lyrics_ui_wiring() -> str:
         assert b"LyricsUI" in app_js, "app.js missing LyricsUI integration"
         assert b"requestPdfWithLyrics" in app_js, "app.js missing async lyrics PDF call"
         assert b"lyrics=" in app_js, "app.js missing ?lyrics= query param wiring"
-    return "lyrics_ui.js 200 OK + DOM IDs + script order + app.js wiring verified"
+        assert b"wnToAudioSeconds" in app_js, "app.js missing wnToAudioSeconds helper"
+
+        # Assert #piano-karaoke-bar exists inside #piano-pane
+        html_str = html.decode("utf-8")
+        pane_start = html_str.find('id="piano-pane"')
+        assert pane_start >= 0, "Missing #piano-pane"
+        open_tag_start = html_str.rfind("<div", 0, pane_start)
+        depth = 0
+        pos = open_tag_start
+        pane_end = -1
+        while pos < len(html_str):
+            next_open = html_str.find("<div", pos)
+            next_close = html_str.find("</div>", pos)
+            if next_close == -1:
+                break
+            if next_open != -1 and next_open < next_close:
+                depth += 1
+                pos = next_open + 4
+            else:
+                depth -= 1
+                pos = next_close + 6
+                if depth == 0:
+                    pane_end = pos
+                    break
+        assert pane_end > pane_start, "Unclosed #piano-pane"
+        pane_html = html_str[open_tag_start:pane_end]
+        assert 'id="piano-karaoke-bar"' in pane_html, "#piano-karaoke-bar must be inside #piano-pane"
+    return "lyrics_ui.js 200 OK + DOM IDs + script order + app.js wiring + #piano-karaoke-bar verified"
 
 
 def run_self_test() -> int:

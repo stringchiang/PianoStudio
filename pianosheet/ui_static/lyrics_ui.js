@@ -24,6 +24,12 @@
   let popoverSvgEls = new Map(); // syllableId -> Element
   let activeKaraokeId = null;
 
+  // Piano Roll KTV Karaoke Bar state
+  let ktvLines = []; // [{ start_s, end_s, text, syllables: [{ start_s, end_s, text, lang, syllabic }] }]
+  let ktvCurIdx = -1;
+  let ktvNextIdx = -1;
+  let ktvSyllSpans = []; // [{ el, start_s, end_s }]
+
   // Standalone vocals buffer cache (fallback when stems object is absent or single-file fetch needed)
   const localVocalsCache = new Map(); // songId -> AudioBuffer
   let localAudioCtx = null;
@@ -70,6 +76,9 @@
   let popCloseBtn = null;
   let popError = null;
   let toastEl = null;
+  let ktvBar = null;
+  let ktvLineCur = null;
+  let ktvLineNext = null;
 
   // ---- Helpers ----
   function escapeHtml(str) {
@@ -485,6 +494,7 @@
     if (currentSong?.song_id !== songId) return;
 
     currentLyrics = nextLyrics;
+    buildKtvIndex();
     conflictMsg = "";
     setDirty(false);
     if (rawTextarea) {
@@ -542,6 +552,7 @@
         return false;
       }
       currentLyrics = data;
+      buildKtvIndex();
       conflictMsg = "";
       currentSong.has_lyrics = true;
       currentSong.lyrics_revision = data.revision;
@@ -613,6 +624,7 @@
         return;
       }
       currentLyrics = null;
+      invalidateKtvIndex();
       currentSong.has_lyrics = false;
       currentSong.lyrics_revision = null;
       currentSong.lyrics_grid_source = null;
@@ -821,27 +833,178 @@
     }
   }
 
+  function invalidateKtvIndex() {
+    ktvLines = [];
+    ktvCurIdx = -1;
+    ktvNextIdx = -1;
+    ktvSyllSpans = [];
+    if (ktvBar) ktvBar.classList.add("hidden");
+    if (ktvLineCur) ktvLineCur.textContent = "";
+    if (ktvLineNext) ktvLineNext.textContent = "";
+  }
+
+  function buildKtvIndex() {
+    ktvLines = [];
+    ktvCurIdx = -1;
+    ktvNextIdx = -1;
+    ktvSyllSpans = [];
+    if (!currentLyrics) return;
+    const syllById = new Map();
+    const syllByLine = new Map();
+    for (const sy of getSyllables()) {
+      syllById.set(sy.id, sy);
+      const lid = sy.line_id || "";
+      if (!syllByLine.has(lid)) syllByLine.set(lid, []);
+      syllByLine.get(lid).push(sy);
+    }
+    const built = [];
+    for (const ln of getLines()) {
+      let rawSylls = [];
+      if (Array.isArray(ln.syllable_ids) && ln.syllable_ids.length) {
+        rawSylls = ln.syllable_ids.map((id) => syllById.get(id)).filter(Boolean);
+      } else {
+        rawSylls = syllByLine.get(ln.id) || [];
+      }
+      const timed = rawSylls
+        .filter((s) => Number.isFinite(Number(s.start_s)) && Number.isFinite(Number(s.end_s)))
+        .map((s) => ({
+          id: s.id,
+          text: String(s.text ?? ""),
+          lang: s.lang || "",
+          syllabic: s.syllabic || "",
+          start_s: Number(s.start_s),
+          end_s: Number(s.end_s),
+        }))
+        .sort((a, b) => a.start_s - b.start_s);
+      if (!timed.length) continue;
+      const startS = timed[0].start_s;
+      const endS = timed.reduce((mx, s) => Math.max(mx, s.end_s), timed[0].end_s);
+      built.push({
+        start_s: startS,
+        end_s: endS,
+        text: String(ln.text || timed.map((s) => s.text).join("")).trim(),
+        syllables: timed,
+      });
+    }
+    built.sort((a, b) => a.start_s - b.start_s);
+    ktvLines = built;
+  }
+
+  function renderKtvLineElements(curIdx, nextIdx) {
+    if (!ktvLineCur || !ktvLineNext) return;
+    ktvCurIdx = curIdx;
+    ktvNextIdx = nextIdx;
+    ktvSyllSpans = [];
+    ktvLineCur.innerHTML = "";
+    if (curIdx >= 0 && curIdx < ktvLines.length) {
+      const ln = ktvLines[curIdx];
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < ln.syllables.length; i++) {
+        const sy = ln.syllables[i];
+        const span = document.createElement("span");
+        span.className = "ktv-syll";
+        span.textContent = sy.text;
+        const nextSy = ln.syllables[i + 1];
+        const isMidWord = sy.syllabic === "begin" || sy.syllabic === "middle" || sy.text.endsWith("-");
+        if (nextSy && !isMidWord && (sy.lang === "en" || /^[A-Za-z0-9'’.,!?]+$/.test(sy.text))) {
+          span.classList.add("ktv-syll-gap");
+        }
+        frag.appendChild(span);
+        ktvSyllSpans.push({ el: span, start_s: sy.start_s, end_s: sy.end_s });
+      }
+      ktvLineCur.appendChild(frag);
+    }
+    if (nextIdx >= 0 && nextIdx < ktvLines.length) {
+      ktvLineNext.textContent = ktvLines[nextIdx].text;
+    } else {
+      ktvLineNext.textContent = "";
+    }
+  }
+
   function updateKaraokeTime(audioSec) {
-    if (!showLyrics || !currentLyrics || !popoverSvgEls.size) return;
     const t = Number(audioSec);
-    if (!Number.isFinite(t)) return;
-    const sylls = getSyllables();
-    let hitId = null;
-    for (let i = 0; i < sylls.length; i++) {
-      const sy = sylls[i];
-      if (sy.start_s != null && sy.end_s != null && t >= sy.start_s && t < sy.end_s) {
-        hitId = sy.id;
+    if (!showLyrics || !currentLyrics || !Number.isFinite(t)) {
+      if (activeKaraokeId) {
+        popoverSvgEls.get(activeKaraokeId)?.classList.remove("lyric-active");
+        activeKaraokeId = null;
+      }
+      if (ktvBar) ktvBar.classList.add("hidden");
+      return;
+    }
+
+    // 1. Update OSMD inline SVG karaoke highlight
+    if (popoverSvgEls.size) {
+      const sylls = getSyllables();
+      let hitId = null;
+      for (let i = 0; i < sylls.length; i++) {
+        const sy = sylls[i];
+        if (sy.start_s != null && sy.end_s != null && t >= sy.start_s && t < sy.end_s) {
+          hitId = sy.id;
+          break;
+        }
+      }
+      if (hitId !== activeKaraokeId) {
+        if (activeKaraokeId) {
+          popoverSvgEls.get(activeKaraokeId)?.classList.remove("lyric-active");
+        }
+        if (hitId) {
+          popoverSvgEls.get(hitId)?.classList.add("lyric-active");
+        }
+        activeKaraokeId = hitId;
+      }
+    }
+
+    // 2. Update Piano Roll KTV Karaoke Subtitle Bar
+    if (!ktvBar) return;
+    if (!ktvLines.length) {
+      ktvBar.classList.add("hidden");
+      return;
+    }
+    const firstStart = ktvLines[0].start_s;
+    const lastEnd = ktvLines[ktvLines.length - 1].end_s;
+    if (t < firstStart - 4.0 || t > lastEnd + 1.5) {
+      ktvBar.classList.add("hidden");
+      return;
+    }
+
+    let curIdx = -1;
+    let nextIdx = -1;
+    for (let i = 0; i < ktvLines.length; i++) {
+      const ln = ktvLines[i];
+      if (t >= ln.start_s && t < ln.end_s) {
+        curIdx = i;
+        nextIdx = i + 1 < ktvLines.length ? i + 1 : -1;
+        break;
+      }
+      if (t < ln.start_s) {
+        nextIdx = i;
+        // Brief hold of the previous line right after it ends to prevent flicker
+        if (i > 0 && t <= ktvLines[i - 1].end_s + 0.6) {
+          curIdx = i - 1;
+        }
         break;
       }
     }
-    if (hitId === activeKaraokeId) return;
-    if (activeKaraokeId) {
-      popoverSvgEls.get(activeKaraokeId)?.classList.remove("lyric-active");
+    if (curIdx === -1 && nextIdx === -1 && t >= lastEnd && t <= lastEnd + 1.5) {
+      curIdx = ktvLines.length - 1;
     }
-    if (hitId) {
-      popoverSvgEls.get(hitId)?.classList.add("lyric-active");
+
+    if (curIdx === -1 && nextIdx === -1) {
+      ktvBar.classList.add("hidden");
+      return;
     }
-    activeKaraokeId = hitId;
+
+    ktvBar.classList.remove("hidden");
+    if (curIdx !== ktvCurIdx || nextIdx !== ktvNextIdx) {
+      renderKtvLineElements(curIdx, nextIdx);
+    }
+    for (let i = 0; i < ktvSyllSpans.length; i++) {
+      const item = ktvSyllSpans[i];
+      const isActive = t >= item.start_s && t < item.end_s;
+      const isSung = t >= item.end_s;
+      item.el.classList.toggle("ktv-syll-active", isActive);
+      item.el.classList.toggle("ktv-syll-sung", isSung);
+    }
   }
 
   // ---- Async PDF Render Helper ----
@@ -909,6 +1072,7 @@
     if (changed) {
       // Synchronously clear previous song's lyrics so appendLyricsQuery()/onOsmdRendered() never leak stale data.
       currentLyrics = null;
+      invalidateKtvIndex();
       alignBusy = false;
       conflictMsg = "";
       setDirty(false);
@@ -995,13 +1159,19 @@
     popCloseBtn = document.getElementById("lyric-pop-close");
     popError = document.getElementById("lyric-pop-error");
     toastEl = document.getElementById("lyrics-toast");
+    ktvBar = document.getElementById("piano-karaoke-bar");
+    ktvLineCur = document.getElementById("ktv-line-current");
+    ktvLineNext = document.getElementById("ktv-line-next");
 
     if (toggleCheck) {
       toggleCheck.checked = showLyrics;
       toggleCheck.addEventListener("change", () => {
         showLyrics = Boolean(toggleCheck.checked);
         try { localStorage.setItem(LS_KEY, showLyrics ? "1" : "0"); } catch { /* ignore */ }
-        if (!showLyrics) closePopover();
+        if (!showLyrics) {
+          closePopover();
+          if (ktvBar) ktvBar.classList.add("hidden");
+        }
         ctx?.onLyricsPreferenceChanged?.(showLyrics);
       });
     }

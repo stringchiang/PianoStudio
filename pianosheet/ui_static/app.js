@@ -585,6 +585,22 @@
     }
     return ms[ms.length - 1].active_end_wn;
   }
+  function wnToAudioSeconds(wn) {
+    if (!currentSyncMap) return 0;
+    const bpm = currentSyncMap.bpm || 120;
+    const ms = currentSyncMap.measures || [];
+    if (!ms.length) return Math.max(0, wn * (240.0 / bpm));
+    if (wn <= ms[0].active_start_wn) return ms[0].audio_start_s;
+    for (let i = 0; i < ms.length; i++) {
+      const m = ms[i];
+      if (wn <= m.active_end_wn || i === ms.length - 1) {
+        const span = Math.max(1e-6, m.active_end_wn - m.active_start_wn);
+        const frac = Math.max(0, Math.min(1, (wn - m.active_start_wn) / span));
+        return m.audio_start_s + frac * (m.audio_end_s - m.audio_start_s);
+      }
+    }
+    return ms[ms.length - 1].audio_end_s;
+  }
   function scrollCursorIntoView() {
     if (!autoScrollCheck.checked || !osmd?.cursor?.cursorElement) return;
     const cRect = osmd.cursor.cursorElement.getBoundingClientRect();
@@ -669,9 +685,11 @@
     }
   }
   function syncVisualsToTime(t, mode, playing) {
+    const wn = timeToWholeNotes(t, mode);
     if (stageLayout !== "piano") syncCursorToTime(t, mode);
-    if (stageLayout !== "sheet") pianoRoll?.setTime(timeToWholeNotes(t, mode), playing);
-    window.LyricsUI?.updateKaraokeTime?.(t);
+    if (stageLayout !== "sheet") pianoRoll?.setTime(wn, playing);
+    const audioSec = mode === "piano" ? wnToAudioSeconds(wn) : t;
+    window.LyricsUI?.updateKaraokeTime?.(audioSec);
   }
   function getActiveTimeAndMode() {
     if (activeAudioMode === "compare" && !audioCompare.paused) {
@@ -694,6 +712,7 @@
       updateTransportReadout(0, dur);
       resetCursorToStart();
       pianoRoll?.setTime(0, false);
+      window.LyricsUI?.updateKaraokeTime?.(0);
       syncStatus.textContent = "跟隨：已停止";
     } else {
       const { t, mode } = getActiveTimeAndMode();

@@ -178,6 +178,9 @@
     if (realignUnlockedBtn) {
       realignUnlockedBtn.disabled = alignBusy || !currentLyrics;
     }
+    if (rawTextarea) {
+      rawTextarea.disabled = alignBusy;
+    }
     if (drawerBusyBanner) {
       drawerBusyBanner.classList.toggle("hidden", !alignBusy);
     }
@@ -459,7 +462,7 @@
   }
 
   // ---- API Operations ----
-  async function fetchLyrics(songId) {
+  async function fetchLyrics(songId, { notifyLoaded = false } = {}) {
     if (!songId) {
       currentLyrics = null;
       conflictMsg = "";
@@ -468,17 +471,20 @@
       updateDrawerHeader();
       return;
     }
+    let nextLyrics = null;
     try {
       const resp = await fetch(`/api/lyrics/${encodeURIComponent(songId)}`);
-      if (!resp.ok) {
-        currentLyrics = null;
-      } else {
+      if (resp.ok) {
         const data = await resp.json();
-        currentLyrics = data && data.exists === false ? null : data;
+        nextLyrics = data && data.exists === false ? null : data;
       }
     } catch {
-      currentLyrics = null;
+      nextLyrics = null;
     }
+    // Guard against out-of-order responses when the user switches songs rapidly.
+    if (currentSong?.song_id !== songId) return;
+
+    currentLyrics = nextLyrics;
     conflictMsg = "";
     setDirty(false);
     if (rawTextarea) {
@@ -495,6 +501,9 @@
     updateToggleUI();
     updateDrawerHeader();
     if (activeDrawerTab === "structure") renderStructureTab();
+    if (notifyLoaded) {
+      ctx?.onLyricsLoaded?.(songId, currentLyrics);
+    }
   }
 
   async function saveLyricsChanges({ reloadAfter = true } = {}) {
@@ -898,23 +907,42 @@
     const changed = currentSong?.song_id !== song?.song_id;
     currentSong = song || null;
     if (changed) {
+      // Synchronously clear previous song's lyrics so appendLyricsQuery()/onOsmdRendered() never leak stale data.
+      currentLyrics = null;
       alignBusy = false;
       conflictMsg = "";
+      setDirty(false);
+      if (rawTextarea) rawTextarea.value = "";
+      updateToggleUI();
+      updateDrawerHeader();
+      if (activeDrawerTab === "structure") renderStructureTab();
     }
-    await fetchLyrics(currentSong?.song_id || null);
+    await fetchLyrics(currentSong?.song_id || null, { notifyLoaded: true });
   }
 
   function syncJobsSnapshot(jobs) {
     if (!currentSong || !Array.isArray(jobs)) return;
-    const isBusyNow = jobs.some(
-      (j) =>
-        j.source_type === "lyrics_align" &&
-        j.song_id === currentSong.song_id &&
-        (j.status === "queued" || j.status === "running")
+    const matching = jobs.filter(
+      (j) => j.source_type === "lyrics_align" && j.song_id === currentSong.song_id
     );
+    const isBusyNow = matching.some((j) => j.status === "queued" || j.status === "running");
     if (alignBusy && !isBusyNow) {
       alignBusy = false;
-      fetchLyrics(currentSong.song_id).then(() => {
+      const latest = matching.reduce((best, j) => {
+        if (!best) return j;
+        const tsJ = Number(j.finished_ts || j.created_ts || 0);
+        const tsB = Number(best.finished_ts || best.created_ts || 0);
+        return tsJ >= tsB ? j : best;
+      }, null);
+      updateDrawerHeader();
+      if (activeDrawerTab === "structure") renderStructureTab();
+      if (latest && latest.status === "error") {
+        showToast(latest.error || "歌詞對齊失敗", "err", 5000);
+        return;
+      }
+      const targetSongId = currentSong.song_id;
+      fetchLyrics(targetSongId, { notifyLoaded: false }).then(() => {
+        if (currentSong?.song_id !== targetSongId) return;
         showToast("歌詞對齊完成", "ok", 3000);
         if (showLyrics) ctx?.reloadScore?.({ forceLyricsReload: true });
       });

@@ -1641,6 +1641,24 @@
       currentXmlKey = "";
       renderViewer();
     },
+    onLyricsLoaded: (songId, lyricsData) => {
+      const song = getActiveSong();
+      if (!song || song.song_id !== songId) return;
+      if (!lyricsData || !window.LyricsUI?.isShowLyrics?.()) return;
+      const { useVariant, vkey } = getActiveVariantContext(song);
+      const isA = activeViewKey === "a_piano";
+      const info = useVariant ? song.variants[vkey] : isA ? song.track_a : song.track_b;
+      const urls = info?.urls || {};
+      const baseXmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
+      if (!baseXmlUrl) return;
+      const expectedUrl = appendLyricsQuery(baseXmlUrl, true);
+      if (currentXmlKey && !currentXmlKey.endsWith(`:${expectedUrl}`)) {
+        currentXmlKey = "";
+        renderViewer();
+      } else if (osmdRenderedKey === currentXmlKey) {
+        notifyLyricsOsmdRendered();
+      }
+    },
     reloadScore: ({ forceLyricsReload = false } = {}) => {
       if (forceLyricsReload) currentXmlKey = "";
       renderViewer();

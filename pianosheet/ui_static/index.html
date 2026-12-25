@@ -119,6 +119,84 @@
         <div class="empty-hint">目前沒有轉換任務</div>
       </div>
     </div>
+
+    <!-- Collapsible Drawer: Lyrics Editor -->
+    <div id="lyrics-drawer" class="drawer hidden">
+      <div class="drawer-head">
+        <div class="lyr-drawer-title">
+          <strong>✏️ 歌詞編輯器</strong>
+          <span id="lyrics-drawer-status" class="pill">未選取歌曲</span>
+        </div>
+        <div class="lyr-drawer-head-actions">
+          <button id="lyrics-save-btn" type="button" class="btn btn-primary small" disabled>💾 儲存</button>
+          <button id="lyrics-delete-btn" type="button" class="btn btn-ghost small" disabled>🗑 清除歌詞</button>
+          <button id="lyrics-drawer-close-btn" type="button" class="btn btn-ghost small">✕ 收起</button>
+        </div>
+      </div>
+
+      <div id="lyrics-busy-banner" class="lyr-banner lyr-banner-warn hidden">
+        ⚙ 歌詞對齊工作進行中，暫停編輯與儲存，完成後會自動更新樂譜。
+      </div>
+      <div id="lyrics-conflict-banner" class="lyr-banner lyr-banner-err hidden">
+        <span id="lyrics-conflict-text">歌詞版本已更新，請重新載入後再儲存。</span>
+        <button id="lyrics-reload-btn" type="button" class="btn btn-ghost small">↻ 重新載入最新版本</button>
+      </div>
+      <div id="lyrics-upgrade-banner" class="lyr-banner lyr-banner-info hidden">
+        <span>此歌曲已具備 Track B 人聲主旋律！建議升級重新對齊以取得逐字音符鎖定與移位功能。</span>
+        <button id="lyrics-upgrade-btn" type="button" class="btn btn-primary small">升級至 Track B 對齊</button>
+      </div>
+
+      <div class="lyr-tabs">
+        <button id="lyrics-tab-input" type="button" class="seg-btn active">輸入歌詞</button>
+        <button id="lyrics-tab-structure" type="button" class="seg-btn">段落結構</button>
+      </div>
+
+      <div id="lyrics-panel-input" class="lyr-panel">
+        <div class="lyr-input-grid">
+          <div class="lyr-input-side">
+            <div id="lyrics-drop-zone" class="drop-zone compact">
+              <input id="lyrics-file-input" type="file" accept=".txt,.lrc" hidden />
+              <div class="drop-text">📄 拖曳或<strong>點選 .txt / .lrc</strong></div>
+              <div class="drop-hint">UTF-8 純文字或 LRC 歌詞檔</div>
+            </div>
+            <label class="field">
+              <span>語言提示</span>
+              <select id="lyrics-lang-select">
+                <option value="auto" selected>自動偵測</option>
+                <option value="zh">中文 (zh)</option>
+                <option value="en">英文 (en)</option>
+                <option value="ja">日文 (ja)</option>
+                <option value="ko">韓文 (ko)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>運算裝置</span>
+              <select id="lyrics-device-select">
+                <option value="auto" selected>自動 (優先 GPU)</option>
+                <option value="cuda">CUDA (GPU)</option>
+                <option value="cpu">CPU</option>
+              </select>
+            </label>
+            <button id="lyrics-align-btn" type="button" class="btn btn-primary">🎯 開始對齊</button>
+          </div>
+          <div class="lyr-input-main">
+            <textarea id="lyrics-raw-textarea" class="lyr-raw-textarea" rows="10"
+              placeholder="在此貼上歌詞（支援純文字段落或含時間軸的 LRC 格式）..."></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div id="lyrics-panel-structure" class="lyr-panel hidden">
+        <div id="lyrics-stanza-list" class="lyr-stanza-list">
+          <div class="empty-hint">尚未對齊歌詞。</div>
+        </div>
+        <div class="lyr-structure-foot">
+          <button id="lyrics-realign-unlocked-btn" type="button" class="btn btn-primary small" disabled>
+            🔁 重新對齊未鎖定段落
+          </button>
+        </div>
+      </div>
+    </div>
   </header>
 
   <!-- Full-Width Sheet-First Workspace -->
@@ -137,6 +215,7 @@
           </div>
           <div class="head-actions">
             <div id="view-tabs" class="tabs"></div>
+            <button id="toggle-lyrics-panel-btn" type="button" class="btn btn-ghost small">✏️ 歌詞</button>
             <div class="dropdown-wrap">
               <button id="download-menu-btn" type="button" class="btn btn-ghost small">⬇ 下載檔案 ▾</button>
               <div id="download-menu" class="dropdown-menu hidden"></div>
@@ -273,6 +352,10 @@
         </div>
         <div id="osmd-controls" class="osmd-controls">
           <span id="sync-status" class="pill">跟隨：就緒</span>
+          <label id="toggle-lyrics-wrap" class="inline-check">
+            <input id="toggle-lyrics-check" type="checkbox" checked />
+            <span>顯示歌詞</span>
+          </label>
           <label class="inline-check">
             <input id="auto-scroll-check" type="checkbox" checked />
             <span>自動捲動</span>
@@ -343,8 +426,34 @@
     </div>
   </div>
 
+  <!-- Inline OSMD Lyric Popover -->
+  <div id="lyric-popover" class="lyric-popover hidden" role="dialog" aria-label="編輯歌詞音節">
+    <div class="lyric-pop-head">
+      <div class="lyric-pop-meta">
+        <strong id="lyric-pop-title">m.1</strong>
+        <span id="lyric-pop-conf" class="pop-conf-badge"></span>
+      </div>
+      <button id="lyric-pop-close" type="button" class="btn btn-ghost small" title="關閉 (Esc)">✕</button>
+    </div>
+    <input id="lyric-pop-input" type="text" class="lyric-pop-input" placeholder="音節文字" />
+    <div class="lyric-pop-actions">
+      <button id="lyric-pop-listen" type="button" class="btn btn-ghost small" title="試聽此小節乾聲">🔊 聽此小節</button>
+      <button id="lyric-pop-lock" type="button" class="btn btn-ghost small" title="鎖定此字不被重排覆蓋">🔓 鎖定</button>
+      <button id="lyric-pop-left" type="button" class="btn btn-ghost small" data-default-title="向左移一格" title="向左移一格">←</button>
+      <button id="lyric-pop-right" type="button" class="btn btn-ghost small" data-default-title="向右移一格" title="向右移一格">→</button>
+      <button id="lyric-pop-extend" type="button" class="btn btn-ghost small" data-default-title="切換延長線 (_)" title="切換延長線 (_)">_</button>
+      <button id="lyric-pop-save" type="button" class="btn btn-primary small">儲存</button>
+    </div>
+    <div id="lyric-pop-error" class="lyric-pop-error hidden"></div>
+    <div class="muted small lyric-pop-hint">Enter 儲存 · Tab 下一個 · Shift+Tab 上一個 · Esc 取消</div>
+  </div>
+
+  <!-- Non-blocking Lyrics Toast -->
+  <div id="lyrics-toast" class="lyrics-toast hidden"></div>
+
   <script src="/static/opensheetmusicdisplay.min.js"></script>
   <script src="/static/piano_roll.js"></script>
+  <script src="/static/lyrics_ui.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

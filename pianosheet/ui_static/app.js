@@ -165,6 +165,7 @@
   let activeHighlightEls = [];
   let currentSyncMap = null;
   let rafId = null;
+  let lastLyricsSongId = null;
 
   // ---- Unified Transport & Web Audio 3-Stem State ----
   let transportSource = "piano"; // "stems" | "piano"
@@ -395,6 +396,7 @@
       if (!resp.ok) return;
       const data = await resp.json();
       renderJobs(data);
+      window.LyricsUI?.syncJobsSnapshot?.(data.jobs || []);
       const doneCount = (data.jobs || []).filter((j) => j.status === "done").length;
       if (doneCount > prevDoneCount) {
         prevDoneCount = doneCount;
@@ -669,6 +671,7 @@
   function syncVisualsToTime(t, mode, playing) {
     if (stageLayout !== "piano") syncCursorToTime(t, mode);
     if (stageLayout !== "sheet") pianoRoll?.setTime(timeToWholeNotes(t, mode), playing);
+    window.LyricsUI?.updateKaraokeTime?.(t);
   }
   function getActiveTimeAndMode() {
     if (activeAudioMode === "compare" && !audioCompare.paused) {
@@ -1007,7 +1010,10 @@
   document.addEventListener("keydown", (e) => {
     if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
     if (e.code === "Escape") {
-      if (deleteModal && !deleteModal.classList.contains("hidden")) {
+      const pop = document.getElementById("lyric-popover");
+      if (pop && !pop.classList.contains("hidden")) {
+        pop.classList.add("hidden");
+      } else if (deleteModal && !deleteModal.classList.contains("hidden")) {
         pendingDeleteId = null;
         deleteModal.classList.add("hidden");
       } else if (downloadMenu && !downloadMenu.classList.contains("hidden")) {
@@ -1073,6 +1079,7 @@
       pendingOsmdXml = null;
       osmdStatus.classList.add("hidden");
       syncStatus.textContent = "跟隨：就緒";
+      notifyLyricsOsmdRendered();
       const { t, mode } = getActiveTimeAndMode();
       if (t > 0) syncCursorToTime(t, mode);
     } catch (err) {
@@ -1164,7 +1171,14 @@
   }
 
   modeOsmdBtn.addEventListener("click", () => { previewMode = "osmd"; applyPreviewMode(); });
-  modePdfBtn.addEventListener("click", () => { previewMode = "pdf"; applyPreviewMode(); });
+  modePdfBtn.addEventListener("click", () => {
+    previewMode = "pdf";
+    applyPreviewMode();
+    const song = getActiveSong();
+    if (song && window.LyricsUI?.isShowLyrics?.() && song.has_lyrics) {
+      renderViewer();
+    }
+  });
   applyStageLayout(stageLayout);
 
   zoomSlider.addEventListener("input", () => { zoomVal.textContent = `${zoomSlider.value}%`; });
@@ -1174,6 +1188,7 @@
     try {
       osmd.render();
       buildCursorTimeline();
+      notifyLyricsOsmdRendered();
       const { t, mode } = getActiveTimeAndMode();
       if (t > 0) syncCursorToTime(t, mode);
     } catch { /* ignore */ }
@@ -1349,28 +1364,81 @@
     }
   }
 
-  function renderDownloadMenu(song, urls, isA, useVariant) {
+  function appendLyricsQuery(url, includeRev = false) {
+    if (!url) return url;
+    const show = window.LyricsUI ? window.LyricsUI.isShowLyrics() : true;
+    const sep = url.includes("?") ? "&" : "?";
+    let out = `${url}${sep}lyrics=${show ? 1 : 0}`;
+    if (includeRev && show) {
+      const lyr = window.LyricsUI?.getCurrentLyrics?.();
+      const rev = lyr?.revision;
+      if (rev != null) out += `&v=${encodeURIComponent(String(rev))}`;
+    }
+    return out;
+  }
+
+  function getActiveVariantContext(song) {
+    const vkey = makeVariantKey(activeProfile, activeKeyMode, activeFingering);
+    const useVariant =
+      (activeViewKey === "a_piano" || activeViewKey === "variant_solo") &&
+      vkey !== "original__original__f0" &&
+      Boolean(song?.variants?.[vkey]);
+    return { vkey, useVariant, variantInfo: useVariant ? song.variants[vkey] : null };
+  }
+
+  function notifyLyricsOsmdRendered() {
+    const song = getActiveSong();
+    const { variantInfo } = getActiveVariantContext(song);
+    window.LyricsUI?.onOsmdRendered?.(osmdContainer, {
+      viewKey: activeViewKey,
+      variantInfo,
+    });
+  }
+
+  function pdfTargetForView(viewKey, isA, useVariant) {
+    if (useVariant) return "variant_piano";
+    if (viewKey === "b_leadsheet") return "b_leadsheet";
+    if (isA) return "a_piano";
+    return "b_piano";
+  }
+
+  function triggerAsyncPdfDownload(song, target, variantKey) {
+    window.LyricsUI?.requestPdfWithLyrics?.(song, target, variantKey, {
+      onReady: (url) => {
+        const a = document.createElement("a");
+        a.href = `${url}?download=1`;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      },
+    });
+  }
+
+  function renderDownloadMenu(song, urls, isA, useVariant, variantKey = null) {
     if (!downloadMenu) return;
+    const showLyrics = window.LyricsUI ? window.LyricsUI.isShowLyrics() : false;
+    const useLyricsPdf = Boolean(showLyrics && song?.has_lyrics);
     const scoreItems = useVariant
       ? [
-          ["📄 下載 PDF 琴譜", urls.piano_pdf],
-          ["🎼 下載 MusicXML", urls.piano_musicxml],
+          ["📄 下載 PDF 琴譜", urls.piano_pdf, "variant_piano", variantKey],
+          ["🎼 下載 MusicXML", appendLyricsQuery(urls.piano_musicxml)],
           ["🎹 下載 MIDI", urls.piano_mid],
           ["📝 校對報告 (proofread.md)", urls.proofread_md],
         ]
       : isA
       ? [
-          ["📄 下載 PDF 琴譜", urls.piano_pdf],
-          ["🎼 下載 MusicXML", urls.piano_musicxml],
+          ["📄 下載 PDF 琴譜", urls.piano_pdf, "a_piano", null],
+          ["🎼 下載 MusicXML", appendLyricsQuery(urls.piano_musicxml)],
           ["🎹 下載 MIDI (譜)", urls.piano_mid],
           ["🎹 原始演奏 MIDI", urls.raw_mid],
           ["📝 校對報告 (proofread.md)", urls.proofread_md],
         ]
       : [
-          ["📄 彈唱總譜 (3行) PDF", urls.piano_pdf],
-          ["📄 主旋律簡譜 PDF", urls.leadsheet_pdf],
-          ["🎼 彈唱總譜 MusicXML", urls.piano_musicxml],
-          ["🎼 主旋律簡譜 MusicXML", urls.leadsheet_musicxml],
+          ["📄 彈唱總譜 (3行) PDF", urls.piano_pdf, "b_piano", null],
+          ["📄 主旋律簡譜 PDF", urls.leadsheet_pdf, "b_leadsheet", null],
+          ["🎼 彈唱總譜 MusicXML", appendLyricsQuery(urls.piano_musicxml)],
+          ["🎼 主旋律簡譜 MusicXML", appendLyricsQuery(urls.leadsheet_musicxml)],
           ["🎹 下載 MIDI", urls.piano_mid],
           ["📝 校對報告 (proofread.md)", urls.proofread_md],
         ];
@@ -1388,12 +1456,28 @@
       return `
         <div class="dl-group">
           <div class="dl-group-title">${escapeHtml(title)}</div>
-          ${valid.map(([lbl, u]) => `<a class="dl-link" href="${u}?download=1">${escapeHtml(lbl)}</a>`).join("")}
+          ${valid
+            .map(([lbl, u, pdfTarget, pdfVk]) => {
+              if (pdfTarget && useLyricsPdf) {
+                return `<button type="button" class="dl-link dl-lyrics-pdf-btn" data-target="${escapeHtml(pdfTarget)}" data-vkey="${escapeHtml(pdfVk || "")}">${escapeHtml(lbl)}（含歌詞）</button>`;
+              }
+              const sep = u.includes("?") ? "&" : "?";
+              return `<a class="dl-link" href="${u}${sep}download=1">${escapeHtml(lbl)}</a>`;
+            })
+            .join("")}
         </div>`;
     };
     downloadMenu.innerHTML =
       renderGrp("樂譜與 MIDI", scoreItems) + renderGrp("練習音檔", audioItems) ||
       `<div class="muted small" style="padding:6px 8px">無可下載檔案</div>`;
+
+    downloadMenu.querySelectorAll(".dl-lyrics-pdf-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        downloadMenu.classList.add("hidden");
+        triggerAsyncPdfDownload(song, btn.dataset.target, btn.dataset.vkey || null);
+      });
+    });
   }
 
   function renderViewer() {
@@ -1474,17 +1558,49 @@
         : "此版本無 compare.wav";
 
     renderTransportBar(song, isTransposed);
-    renderDownloadMenu(song, urls, isA, Boolean(useVariant));
+    renderDownloadMenu(song, urls, isA, Boolean(useVariant), useVariant ? vkey : null);
+
+    if (song.song_id !== lastLyricsSongId) {
+      lastLyricsSongId = song.song_id;
+      window.LyricsUI?.onSongChanged?.(song);
+    }
 
     const syncMapUrl = useVariant
       ? `/api/sync-map/variants/${encodeURIComponent(song.song_id)}/${encodeURIComponent(vkey)}`
       : `/api/sync-map/${encodeURIComponent(isA ? "track-a" : "track-b")}/${encodeURIComponent(song.song_id)}`;
     const cacheKey = useVariant ? `var:${song.song_id}:${vkey}` : `${isA ? "track-a" : "track-b"}:${song.song_id}`;
-    const xmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
+    const baseXmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
+    const xmlUrl = appendLyricsQuery(baseXmlUrl, true);
     loadOsmdScore(xmlUrl, syncMapUrl, cacheKey);
 
     const pdfUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_pdf : urls.piano_pdf;
-    if (pdfUrl) {
+    const showLyrics = window.LyricsUI ? window.LyricsUI.isShowLyrics() : false;
+    if (pdfUrl && showLyrics && song.has_lyrics && previewMode === "pdf") {
+      const target = pdfTargetForView(activeViewKey, isA, Boolean(useVariant));
+      pdfLabel.textContent = "PDF 含歌詞準備中...";
+      window.LyricsUI?.requestPdfWithLyrics?.(song, target, useVariant ? vkey : null, {
+        onReady: (lyricsPdfUrl) => {
+          if (pdfFrame.dataset.src !== lyricsPdfUrl) {
+            pdfFrame.src = lyricsPdfUrl;
+            pdfFrame.dataset.src = lyricsPdfUrl;
+          }
+          pdfOpenLink.href = lyricsPdfUrl;
+          pdfOpenLink.classList.remove("hidden");
+          pdfLabel.textContent = "PDF 樂譜預覽（含歌詞）";
+        },
+        onError: () => {
+          if (pdfFrame.dataset.src !== pdfUrl) {
+            pdfFrame.src = pdfUrl;
+            pdfFrame.dataset.src = pdfUrl;
+          }
+          pdfOpenLink.href = pdfUrl;
+          pdfOpenLink.classList.remove("hidden");
+          pdfLabel.textContent = "PDF 樂譜預覽（原版）";
+        },
+      });
+    } else if (pdfUrl && showLyrics && song.has_lyrics) {
+      pdfLabel.textContent = "切換至 PDF 預覽時將產生含歌詞版本";
+    } else if (pdfUrl) {
       if (pdfFrame.dataset.src !== pdfUrl) {
         pdfFrame.src = pdfUrl;
         pdfFrame.dataset.src = pdfUrl;
@@ -1504,6 +1620,32 @@
       requestAnimationFrame(() => pianoRoll?.resize());
     }
   }
+
+  window.LyricsUI?.init?.({
+    getActiveSong,
+    getActiveViewKey: () => activeViewKey,
+    getActiveProfile: () => activeProfile,
+    getActiveVariantKey: () => makeVariantKey(activeProfile, activeKeyMode, activeFingering),
+    isUseVariant: () => getActiveVariantContext(getActiveSong()).useVariant,
+    getVariantInfo: () => getActiveVariantContext(getActiveSong()).variantInfo,
+    ensureStemBuffers,
+    getStemBufferCache: () => stemBufferCache,
+    getAudioCtx: () => audioCtx,
+    getCurrentSyncMap: () => currentSyncMap,
+    pollJobs,
+    openQueueDrawer: () => {
+      closeDrawers();
+      drawerQueue?.classList.remove("hidden");
+    },
+    onLyricsPreferenceChanged: () => {
+      currentXmlKey = "";
+      renderViewer();
+    },
+    reloadScore: ({ forceLyricsReload = false } = {}) => {
+      if (forceLyricsReload) currentXmlKey = "";
+      renderViewer();
+    },
+  });
 
   refreshBtn?.addEventListener("click", loadSongs);
   loadSongs();

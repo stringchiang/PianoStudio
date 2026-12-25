@@ -821,6 +821,39 @@ def _test_9_lyrics_api_concurrency_and_cleanup() -> str:
     return "lyrics API + 409 guards + XML toggle + async PDF cache/prune + cleanup PASS"
 
 
+def _test_12_lyrics_ui_wiring() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = tdp / "uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+
+        r_js = c.get("/static/lyrics_ui.js")
+        assert r_js.status_code == 200 and b"LyricsUI" in r_js.data, r_js.status_code
+        assert b"/api/lyrics/render-pdf" in r_js.data, "lyrics_ui.js missing async lyrics PDF endpoint"
+
+        html = c.get("/").data
+        for token in (
+            b"toggle-lyrics-check",
+            b"toggle-lyrics-panel-btn",
+            b"lyrics-drawer",
+            b"lyric-popover",
+        ):
+            assert token in html, f"Missing lyrics UI token: {token}"
+
+        idx_lyrics_js = html.find(b"/static/lyrics_ui.js")
+        idx_app_js = html.find(b"/static/app.js")
+        assert 0 <= idx_lyrics_js < idx_app_js, "lyrics_ui.js must be loaded before app.js"
+
+        app_js = c.get("/static/app.js").data
+        assert b"LyricsUI" in app_js, "app.js missing LyricsUI integration"
+        assert b"requestPdfWithLyrics" in app_js, "app.js missing async lyrics PDF call"
+        assert b"lyrics=" in app_js, "app.js missing ?lyrics= query param wiring"
+    return "lyrics_ui.js 200 OK + DOM IDs + script order + app.js wiring verified"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -834,6 +867,7 @@ def run_self_test() -> int:
         ("9 Delete song & redesign markup", _test_9_delete_song_and_guards),
         ("10 Piano roll asset & markup", _test_10_piano_roll_asset_and_markup),
         ("11 Lyrics API concurrency & cleanup", _test_9_lyrics_api_concurrency_and_cleanup),
+        ("12 Lyrics UI wiring", _test_12_lyrics_ui_wiring),
     ]
     passed = 0
     for name, fn in tests:

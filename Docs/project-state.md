@@ -1,6 +1,6 @@
 # PianoSheet 專案狀態(Session 交接記錄)
 
-> 最後更新:2026-12-25(**階段 3 進行中:設計定稿＋spike 4/4＋選參 P1＋核心管線完成(5/5 首、self-test 9/9)＋A/B 實跑完成(5/5、`results\stage3-v1-ab\ab-report.md`);未結:Adele 對照、獨立驗收、收口——交接見「進行中」**)
+> 最後更新:2026-12-25(**v2 雙軌架構啟動:Phase 0 Git 初始化(`877ccd9`)＋設計稿(`Docs/design-v2-dual-track.md`)＋Phase 1 Track B(SheetSage2 骨幹 → 共用乾淨雕刻層 ＋ MuseScore 4 PDF/WAV/同步左右聲道對照 WAV)完成 5/5 首、self-test 6/6 PASS、PDF 視覺複驗通過;下一站:使用者試聽 WAV 驗貨 → Phase 2 Track A(RoFormer + Transkun V2)**)
 > 專案目標、驗收記錄、路線图見 [README](../README.md)(權威文件);本檔只記「接手一個新 session 需要知道的事」。
 
 ## 現位置

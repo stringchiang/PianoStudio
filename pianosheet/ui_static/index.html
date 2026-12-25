@@ -119,6 +119,30 @@
             <div id="view-tabs" class="tabs"></div>
           </div>
 
+          <div id="variant-toolbar" class="variant-toolbar hidden">
+            <div class="variant-group">
+              <span class="variant-label">難度版本</span>
+              <div id="profile-pills" class="variant-pills">
+                <button type="button" class="vp-btn" data-profile="original">原汁原味</button>
+                <button type="button" class="vp-btn" data-profile="accomp_novice">伴奏・入門</button>
+                <button type="button" class="vp-btn" data-profile="accomp_beginner">伴奏・初學</button>
+                <button type="button" class="vp-btn" data-profile="solo_novice">獨奏・入門</button>
+                <button type="button" class="vp-btn" data-profile="solo_beginner">獨奏・初學</button>
+              </div>
+            </div>
+            <div class="variant-group">
+              <div class="variant-pills">
+                <button type="button" class="vk-btn active" data-key="original">原調</button>
+                <button type="button" class="vk-btn" data-key="c_am">白鍵調 (C/Am)</button>
+              </div>
+              <label class="inline-check">
+                <input id="fingering-check" type="checkbox" />
+                <span>顯示指法 (1–5)</span>
+              </label>
+              <span id="variant-status" class="muted small hidden"></span>
+            </div>
+          </div>
+
           <div class="audio-grid">
             <div class="audio-box">
               <div class="audio-title">🎹 純鋼琴譜試聽 <span class="muted">(piano.wav)</span></div>

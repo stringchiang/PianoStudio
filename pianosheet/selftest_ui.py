@@ -181,6 +181,144 @@ def _test_5_osmd_bundle_and_sync_map() -> str:
     return f"OSMD JS ({len(r_js.data)//1024} KB) + sync-map OK + traversal blocked"
 
 
+def _test_6_variants_api_and_guards() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        r_root = Path(td) / "results"
+        _make_fixture(r_root)
+        # Add a Track-B-only song (no Track A!)
+        tb_only = r_root / "v2-track-b" / "vocal-only"
+        tb_only.mkdir(parents=True)
+        (tb_only / "report.json").write_text(
+            json.dumps(
+                {
+                    "song_id": "vocal-only",
+                    "title": "Vocal Only",
+                    "key": "C major",
+                    "meter": "4/4",
+                    "bpm": 90,
+                    "violations": [],
+                    "roundtrip": {"leadsheet": {"ok": True}, "piano": {"ok": True}},
+                    "outputs": {"piano_pdf": {"pages": 1}},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Mock variant generator writes minimal files to results/v2-variants/...
+        def mock_variant_runner(
+            song_id: str,
+            profile: str,
+            key_mode: str = "original",
+            fingering: bool | None = None,
+            results_root: Path | None = None,
+            **_kwargs,
+        ) -> dict:
+            from pianosheet.simplify import default_fingering_for_profile, make_variant_key
+            from pianosheet.common import PianoSheetError
+
+            use_f = default_fingering_for_profile(profile) if fingering is None else bool(fingering)
+            vkey = make_variant_key(profile, key_mode, use_f)
+            if profile in {"original", "accomp_novice", "accomp_beginner"} and not (
+                (results_root / "v2-track-a" / song_id / "report.json").is_file()
+            ):
+                raise PianoSheetError(f"Profile {profile!r} requires Track A")
+            if vkey == "original__original__f0":
+                return {
+                    "song_id": song_id,
+                    "variant_key": vkey,
+                    "profile": profile,
+                    "key_mode": key_mode,
+                    "fingering": False,
+                    "key": "A major",
+                    "meter": "2/4",
+                    "bpm": 67,
+                    "violations": [],
+                    "roundtrip": {"piano": {"ok": True}},
+                    "aliased_track_a": True,
+                }
+            vdir = results_root / "v2-variants" / song_id / vkey
+            vdir.mkdir(parents=True, exist_ok=True)
+            (vdir / f"{song_id}.piano.wav").write_bytes(b"RIFF" + b"v" * 124)
+            (vdir / f"{song_id}.piano.pdf").write_bytes(b"%PDF-1.7\n" + b"v" * 32)
+            (vdir / f"{song_id}.piano.musicxml").write_text("<score-partwise/>", encoding="utf-8")
+            (vdir / "sync_map.json").write_text(
+                json.dumps({"bpm": 90, "bpm_raw": 90.0, "compare_shift_s": 0.0, "measures": [{"index": 0, "score_start_wn": 0.0, "score_end_wn": 1.0, "active_start_wn": 0.0, "active_end_wn": 1.0, "audio_start_s": 0.0, "audio_end_s": 2.66}]}),
+                encoding="utf-8",
+            )
+            rep = {
+                "song_id": song_id,
+                "variant_key": vkey,
+                "profile": profile,
+                "key_mode": key_mode,
+                "fingering": use_f,
+                "key": "C major",
+                "original_key": "C major",
+                "transpose_semitones": 0,
+                "meter": "4/4",
+                "bpm": 90,
+                "solo_source": "track_b_vocal",
+                "notes_lh": 4,
+                "notes_rh": 8,
+                "violations": [],
+                "roundtrip": {"piano": {"ok": True}},
+                "outputs": {"piano_pdf": {"pages": 1}},
+            }
+            (vdir / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+            return rep
+
+        app = create_app(
+            results_root=r_root,
+            uploads_root=Path(td) / "uploads",
+            variant_runner=mock_variant_runner,
+        )
+        c = Client(app, Response)
+
+        # GET /api/songs includes capability flags and variants map
+        songs = c.get("/api/songs").get_json()["songs"]
+        by_id = {s["song_id"]: s for s in songs}
+        assert by_id["demo-song"]["has_track_a"] is True and by_id["demo-song"]["has_track_b"] is True
+        assert by_id["vocal-only"]["has_track_a"] is False and by_id["vocal-only"]["has_track_b"] is True
+        assert isinstance(by_id["demo-song"]["variants"], dict)
+
+        # Track-B-only: solo_novice -> 200, accomp_novice -> 400
+        r_ok = c.post(
+            "/api/variants/generate",
+            json={"song_id": "vocal-only", "profile": "solo_novice", "key_mode": "original", "fingering": True},
+        )
+        assert r_ok.status_code == 200, r_ok.data
+        assert r_ok.get_json()["variant_key"] == "solo_novice__original__f1"
+
+        r_bad = c.post(
+            "/api/variants/generate",
+            json={"song_id": "vocal-only", "profile": "accomp_novice", "key_mode": "original", "fingering": True},
+        )
+        assert r_bad.status_code == 400, r_bad.status_code
+
+        # original__original__f0 aliases track-a URLs without creating v2-variants
+        r_alias = c.post(
+            "/api/variants/generate",
+            json={"song_id": "demo-song", "profile": "original", "key_mode": "original", "fingering": False},
+        )
+        assert r_alias.status_code == 200
+        assert r_alias.get_json()["aliased_track_a"] is True
+        assert "/files/track-a/demo-song/" in r_alias.get_json()["urls"]["piano_wav"]
+
+        # Range 206 + traversal guard on /files/variants/ and /api/sync-map/variants/
+        r_206 = c.get(
+            "/files/variants/vocal-only/solo_novice__original__f1/vocal-only.piano.wav",
+            headers={"Range": "bytes=0-31"},
+        )
+        assert r_206.status_code == 206 and len(r_206.data) == 32, r_206.status_code
+        r_sm = c.get("/api/sync-map/variants/vocal-only/solo_novice__original__f1")
+        assert r_sm.status_code == 200 and r_sm.get_json()["bpm"] == 90
+
+        r_tr1 = c.get("/files/variants/..%2Fsecret/solo_novice__original__f1/report.json")
+        r_tr2 = c.get("/api/sync-map/variants/vocal-only/..%2Fsecret")
+        assert r_tr1.status_code in {400, 403, 404}
+        assert r_tr2.status_code in {400, 403, 404}
+    return "songs flags + Track-B-only gating + alias + HTTP 206 + traversal guards PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -188,6 +326,7 @@ def run_self_test() -> int:
         ("3 Range & traversal guard", _test_3_range_and_traversal_guard),
         ("4 Upload & queue", _test_4_convert_upload_and_queue),
         ("5 OSMD bundle & sync-map", _test_5_osmd_bundle_and_sync_map),
+        ("6 Variants API & guards", _test_6_variants_api_and_guards),
     ]
     passed = 0
     for name, fn in tests:

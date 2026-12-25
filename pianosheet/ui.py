@@ -133,6 +133,69 @@ def _json_response(payload: dict, status: int = 200) -> Response:
     )
 
 
+def _variant_file_url(song_id: str, variant_key: str, filename: str) -> str:
+    return (
+        f"/files/variants/{urllib.parse.quote(song_id)}/"
+        f"{urllib.parse.quote(variant_key)}/"
+        f"{urllib.parse.quote(filename)}"
+    )
+
+
+def _safe_variant_path(
+    song_id: str,
+    variant_key: str,
+    filename: str,
+    results_root: Path,
+) -> Path | None:
+    for seg in (song_id, variant_key, filename):
+        if not seg or "/" in seg or "\\" in seg or ".." in seg:
+            return None
+    base = (results_root / "v2-variants").resolve()
+    target = (base / song_id / variant_key / filename).resolve()
+    try:
+        if not target.is_relative_to(base):
+            return None
+    except AttributeError:
+        if str(base) not in str(target):
+            return None
+    return target if target.is_file() else None
+
+
+def _variant_urls(song_id: str, variant_key: str, vdir: Path) -> dict[str, str]:
+    mapping = {
+        "piano_pdf": f"{song_id}.piano.pdf",
+        "piano_wav": f"{song_id}.piano.wav",
+        "compare_wav": f"{song_id}.compare.wav",
+        "piano_musicxml": f"{song_id}.piano.musicxml",
+        "piano_mid": f"{song_id}.piano.mid",
+        "proofread_md": "proofread.md",
+    }
+    return {k: _variant_file_url(song_id, variant_key, fn) for k, fn in mapping.items() if (vdir / fn).is_file()}
+
+
+def _build_variant_entry(song_id: str, variant_key: str, rep: dict, vdir: Path) -> dict:
+    return {
+        "variant_key": variant_key,
+        "profile": rep.get("profile"),
+        "key_mode": rep.get("key_mode"),
+        "fingering": bool(rep.get("fingering")),
+        "key": rep.get("key"),
+        "original_key": rep.get("original_key") or rep.get("key"),
+        "transpose_semitones": int(rep.get("transpose_semitones") or 0),
+        "meter": rep.get("meter"),
+        "bpm": rep.get("bpm"),
+        "solo_source": rep.get("solo_source"),
+        "notes_lh": rep.get("notes_lh"),
+        "notes_rh": rep.get("notes_rh"),
+        "violations_count": len(rep.get("violations", [])),
+        "roundtrip_ok": bool(rep.get("roundtrip", {}).get("piano", {}).get("ok")),
+        "pdf_pages": rep.get("outputs", {}).get("piano_pdf", {}).get("pages"),
+        "compare_skipped": rep.get("outputs", {}).get("compare_wav", {}).get("skipped"),
+        "aliased_track_a": bool(rep.get("aliased_track_a")),
+        "urls": _variant_urls(song_id, variant_key, vdir),
+    }
+
+
 def _existing_urls(track_key: str, song_dir: Path, mapping: dict[str, str]) -> dict[str, str]:
     sid = song_dir.name
     out: dict[str, str] = {}
@@ -143,7 +206,7 @@ def _existing_urls(track_key: str, song_dir: Path, mapping: dict[str, str]) -> d
 
 
 def scan_songs(results_root: Path) -> list[dict]:
-    """Scan results/v2-track-a and results/v2-track-b and merge entries by song_id."""
+    """Scan results/v2-track-a, results/v2-track-b, and cached results/v2-variants."""
     merged: dict[str, dict] = {}
 
     for track_key, subdir in TRACK_DIR_MAP.items():
@@ -168,6 +231,9 @@ def scan_songs(results_root: Path) -> list[dict]:
                     "updated_ts": mtime,
                     "track_a": None,
                     "track_b": None,
+                    "has_track_a": False,
+                    "has_track_b": False,
+                    "variants": {},
                 },
             )
             if mtime > entry["updated_ts"]:
@@ -235,6 +301,29 @@ def scan_songs(results_root: Path) -> list[dict]:
                     "leadsheet_pages": rep.get("outputs", {}).get("leadsheet_pdf", {}).get("pages"),
                     "urls": urls,
                 }
+                entry["has_track_b"] = True
+
+    # Attach cached beginner/transposed/fingered variants
+    v_root = results_root / "v2-variants"
+    if v_root.is_dir():
+        for song_dir in sorted(p for p in v_root.iterdir() if p.is_dir()):
+            sid = song_dir.name
+            if sid not in merged:
+                continue
+            for vdir in sorted(p for p in song_dir.iterdir() if p.is_dir()):
+                rep_p = vdir / "report.json"
+                if not rep_p.is_file():
+                    continue
+                try:
+                    rep = json.loads(rep_p.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                vkey = vdir.name
+                merged[sid]["variants"][vkey] = _build_variant_entry(sid, vkey, rep, vdir)
+
+    for entry in merged.values():
+        entry["has_track_a"] = entry["track_a"] is not None
+        entry["has_track_b"] = entry["track_b"] is not None
 
     songs = list(merged.values())
     songs.sort(key=lambda s: (-s["updated_ts"], s["song_id"].lower()))
@@ -512,12 +601,36 @@ def create_app(
     results_root: Path | None = None,
     uploads_root: Path | None = None,
     runner: Callable | None = None,
+    variant_runner: Callable | None = None,
 ) -> Callable:
     """Create the PianoSheet Studio WSGI application."""
     r_root = (results_root or (REPO_ROOT / "results")).resolve()
     u_root = (uploads_root or (r_root / "ui-uploads")).resolve()
     u_root.mkdir(parents=True, exist_ok=True)
     jobs = JobManager(results_root=r_root, runner=runner)
+    variant_lock = threading.Lock()
+    v_runner = variant_runner
+
+    def _run_variant(song_id: str, profile: str, key_mode: str, fingering: bool | None, force: bool) -> dict:
+        if v_runner is not None:
+            return v_runner(
+                song_id=song_id,
+                profile=profile,
+                key_mode=key_mode,
+                fingering=fingering,
+                results_root=r_root,
+                force=force,
+            )
+        from pianosheet.simplify import generate_variant
+
+        return generate_variant(
+            song_id=song_id,
+            profile=profile,
+            key_mode=key_mode,
+            fingering=fingering,
+            results_root=r_root,
+            force=force,
+        )
 
     @Request.application
     def app(req: Request) -> Response:
@@ -540,6 +653,20 @@ def create_app(
         if method == "GET" and path == "/api/songs":
             return _json_response({"songs": scan_songs(r_root)})
 
+        if method == "GET" and path.startswith("/api/sync-map/variants/"):
+            rest = path[len("/api/sync-map/variants/") :].split("/")
+            if len(rest) != 2:
+                return _json_response({"error": "Invalid variant sync-map path"}, status=400)
+            song_id = urllib.parse.unquote(rest[0])
+            variant_key = urllib.parse.unquote(rest[1])
+            sm_path = _safe_variant_path(song_id, variant_key, "sync_map.json", r_root)
+            if sm_path is None:
+                return _json_response({"error": "Variant sync map not found"}, status=404)
+            try:
+                return _json_response(json.loads(sm_path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                return _json_response({"error": "Corrupt variant sync map"}, status=500)
+
         if method == "GET" and path.startswith("/api/sync-map/"):
             rest = path[len("/api/sync-map/") :].split("/")
             if len(rest) != 2:
@@ -550,6 +677,61 @@ def create_app(
             if smap is None:
                 return _json_response({"error": "Sync map not found"}, status=404)
             return _json_response(smap)
+
+        if method == "POST" and path == "/api/variants/generate":
+            from pianosheet.common import PianoSheetError
+            from pianosheet.simplify import PROFILES, default_fingering_for_profile, make_variant_key
+
+            try:
+                payload = req.get_json(force=True, silent=False) or {}
+            except Exception:
+                return _json_response({"error": "Invalid JSON body"}, status=400)
+            song_id = str(payload.get("song_id") or "").strip()
+            profile = str(payload.get("profile") or "").strip()
+            key_mode = str(payload.get("key_mode") or "original").strip()
+            fing_raw = payload.get("fingering")
+            force = bool(payload.get("force", False))
+            if not song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
+                return _json_response({"error": f"Invalid song_id: {song_id!r}"}, status=400)
+            if profile not in PROFILES:
+                return _json_response({"error": f"Unsupported profile: {profile!r}"}, status=400)
+            if key_mode not in {"original", "c_am"}:
+                return _json_response({"error": f"Unsupported key_mode: {key_mode!r}"}, status=400)
+            use_fing = default_fingering_for_profile(profile) if fing_raw is None else bool(fing_raw)
+            vkey = make_variant_key(profile, key_mode, use_fing)
+            try:
+                with variant_lock:
+                    rep = _run_variant(song_id, profile, key_mode, use_fing, force)
+            except PianoSheetError as exc:
+                return _json_response({"error": str(exc)}, status=400)
+            except Exception as exc:
+                return _json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+
+            if rep.get("aliased_track_a") or vkey == "original__original__f0":
+                ta_dir = r_root / "v2-track-a" / song_id
+                urls = _existing_urls(
+                    "track-a",
+                    ta_dir,
+                    {
+                        "piano_pdf": f"{song_id}.piano.pdf",
+                        "piano_wav": f"{song_id}.piano.wav",
+                        "compare_wav": f"{song_id}.compare.wav",
+                        "piano_musicxml": f"{song_id}.piano.musicxml",
+                        "piano_mid": f"{song_id}.piano.mid",
+                        "raw_mid": "raw_transkun.mid",
+                        "proofread_md": "proofread.md",
+                    },
+                )
+                entry = _build_variant_entry(song_id, vkey, rep, ta_dir)
+                entry["urls"] = urls
+                entry["aliased_track_a"] = True
+                entry["sync_map_url"] = f"/api/sync-map/track-a/{urllib.parse.quote(song_id)}"
+                return _json_response(entry)
+
+            vdir = r_root / "v2-variants" / song_id / vkey
+            entry = _build_variant_entry(song_id, vkey, rep, vdir)
+            entry["sync_map_url"] = f"/api/sync-map/variants/{urllib.parse.quote(song_id)}/{urllib.parse.quote(vkey)}"
+            return _json_response(entry)
 
         if method == "GET" and path == "/api/jobs":
             return _json_response(jobs.snapshot())
@@ -600,6 +782,19 @@ def create_app(
                     )
                 )
             return _json_response({"jobs": saved_jobs}, status=202)
+
+        if method == "GET" and path.startswith("/files/variants/"):
+            rest = path[len("/files/variants/") :].split("/")
+            if len(rest) != 3:
+                return Response("Bad file path", status=400)
+            song_id = urllib.parse.unquote(rest[0])
+            variant_key = urllib.parse.unquote(rest[1])
+            filename = urllib.parse.unquote(rest[2])
+            target = _safe_variant_path(song_id, variant_key, filename, r_root)
+            if target is None:
+                return Response("Not found", status=404)
+            download = req.args.get("download") in {"1", "true"}
+            return _serve_file(req, target, download=download)
 
         if method == "GET" and path.startswith("/files/"):
             rest = path[len("/files/") :].split("/")

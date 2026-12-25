@@ -21,6 +21,10 @@
   const viewTitle = document.getElementById("view-title");
   const metaPills = document.getElementById("meta-pills");
   const viewTabs = document.getElementById("view-tabs");
+  const variantToolbar = document.getElementById("variant-toolbar");
+  const profilePills = document.getElementById("profile-pills");
+  const fingeringCheck = document.getElementById("fingering-check");
+  const variantStatus = document.getElementById("variant-status");
   const downloadBar = document.getElementById("download-bar");
   const audioPiano = document.getElementById("audio-piano");
   const audioPianoMissing = document.getElementById("audio-piano-missing");
@@ -49,6 +53,10 @@
   let songs = [];
   let activeSongId = null;
   let activeViewKey = null; // "a_piano" | "b_piano" | "b_leadsheet"
+  let activeProfile = "original"; // original | accomp_novice | accomp_beginner | solo_novice | solo_beginner
+  let activeKeyMode = "original"; // original | c_am
+  let activeFingering = false;
+  let variantBusy = false;
   let previewMode = "osmd"; // "osmd" | "pdf"
   let prevDoneCount = 0;
   let pollTimer = null;
@@ -245,6 +253,9 @@
       btn.addEventListener("click", () => {
         activeSongId = btn.dataset.id;
         activeViewKey = null;
+        activeProfile = "original";
+        activeKeyMode = "original";
+        activeFingering = false;
         renderSongStrip();
         renderViewer();
       });
@@ -481,8 +492,8 @@
     applyPreviewMode();
   });
 
-  async function loadOsmdScore(xmlUrl, trackKey, songId) {
-    const key = `${trackKey}:${songId}:${xmlUrl}`;
+  async function loadOsmdScore(xmlUrl, syncMapUrl, cacheKey) {
+    const key = `${cacheKey}:${xmlUrl}`;
     if (key === currentXmlKey) return;
     currentXmlKey = key;
     const token = ++renderToken;
@@ -503,7 +514,7 @@
     try {
       const [xmlResp, smResp] = await Promise.all([
         fetch(xmlUrl),
-        fetch(`/api/sync-map/${encodeURIComponent(trackKey)}/${encodeURIComponent(songId)}`),
+        fetch(syncMapUrl),
       ]);
       if (token !== renderToken) return;
       if (!xmlResp.ok) throw new Error(`MusicXML HTTP ${xmlResp.status}`);
@@ -535,6 +546,118 @@
     }
   }
 
+  function makeVariantKey(profile, keyMode, fingering) {
+    return `${profile}__${keyMode}__${fingering ? "f1" : "f0"}`;
+  }
+
+  function setVariantStatus(msg, isError = false) {
+    if (!msg) {
+      variantStatus.textContent = "";
+      variantStatus.classList.add("hidden");
+      variantStatus.style.color = "";
+      return;
+    }
+    variantStatus.textContent = msg;
+    variantStatus.style.color = isError ? "#fca5a5" : "#7dd3fc";
+    variantStatus.classList.remove("hidden");
+  }
+
+  async function ensureAndRenderVariant(song) {
+    const vkey = makeVariantKey(activeProfile, activeKeyMode, activeFingering);
+    if (vkey === "original__original__f0") {
+      setVariantStatus("");
+      renderViewer();
+      return;
+    }
+    if (song.variants && song.variants[vkey]) {
+      setVariantStatus("");
+      renderViewer();
+      return;
+    }
+    if (variantBusy) return;
+    variantBusy = true;
+    setVariantStatus("正在產生簡化譜 / 指法 (約 5–10 秒)...");
+    try {
+      const resp = await fetch("/api/variants/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          song_id: song.song_id,
+          profile: activeProfile,
+          key_mode: activeKeyMode,
+          fingering: activeFingering,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setVariantStatus(data.error || `產生失敗 (HTTP ${resp.status})`, true);
+        return;
+      }
+      song.variants = song.variants || {};
+      song.variants[vkey] = data;
+      setVariantStatus("");
+      renderViewer();
+    } catch (err) {
+      setVariantStatus(`產生失敗：${err.message}`, true);
+    } finally {
+      variantBusy = false;
+    }
+  }
+
+  if (profilePills) {
+    profilePills.querySelectorAll(".vp-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const song = songs.find((s) => s.song_id === activeSongId);
+        if (!song || btn.disabled) return;
+        activeProfile = btn.dataset.profile;
+        activeFingering = activeProfile !== "original";
+        activeViewKey = "a_piano";
+        renderVariantToolbar(song);
+        ensureAndRenderVariant(song);
+      });
+    });
+  }
+  document.querySelectorAll(".vk-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const song = songs.find((s) => s.song_id === activeSongId);
+      if (!song) return;
+      activeKeyMode = btn.dataset.key;
+      renderVariantToolbar(song);
+      ensureAndRenderVariant(song);
+    });
+  });
+  if (fingeringCheck) {
+    fingeringCheck.addEventListener("change", () => {
+      const song = songs.find((s) => s.song_id === activeSongId);
+      if (!song) return;
+      activeFingering = fingeringCheck.checked;
+      ensureAndRenderVariant(song);
+    });
+  }
+
+  function renderVariantToolbar(song) {
+    if (!variantToolbar) return;
+    const show = activeViewKey === "a_piano" || (!song.has_track_a && song.has_track_b);
+    variantToolbar.classList.toggle("hidden", !show);
+    if (!show) return;
+    const needsA = new Set(["original", "accomp_novice", "accomp_beginner"]);
+    if (!song.has_track_a && needsA.has(activeProfile)) {
+      activeProfile = "solo_novice";
+      activeFingering = true;
+    }
+    profilePills.querySelectorAll(".vp-btn").forEach((btn) => {
+      const p = btn.dataset.profile;
+      const disabled = !song.has_track_a && needsA.has(p);
+      btn.disabled = disabled;
+      btn.title = disabled ? "此曲目尚無 Track A 原曲鋼琴分析" : "";
+      btn.classList.toggle("active", p === activeProfile);
+    });
+    document.querySelectorAll(".vk-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.key === activeKeyMode);
+    });
+    fingeringCheck.checked = activeFingering;
+  }
+
   function renderViewer() {
     const song = songs.find((s) => s.song_id === activeSongId);
     if (!song) {
@@ -547,7 +670,7 @@
     viewTitle.textContent = song.title;
 
     const views = [];
-    if (song.track_a) views.push({ key: "a_piano", label: "Track A 原曲鋼琴還原" });
+    if (song.track_a) views.push({ key: "a_piano", label: "Track A 原曲鋼琴 / 簡化譜" });
     if (song.track_b) views.push({ key: "b_piano", label: "Track B Piano-Vocal" });
     if (song.track_b && song.track_b.urls.leadsheet_pdf) {
       views.push({ key: "b_leadsheet", label: "Track B Lead Sheet" });
@@ -569,10 +692,22 @@
       });
     });
 
+    renderVariantToolbar(song);
+
+    const vkey = makeVariantKey(activeProfile, activeKeyMode, activeFingering);
+    const useVariant =
+      activeViewKey === "a_piano" &&
+      vkey !== "original__original__f0" &&
+      song.variants &&
+      song.variants[vkey];
+
     const isA = activeViewKey === "a_piano";
-    const trackKey = isA ? "track-a" : "track-b";
-    const info = isA ? song.track_a : song.track_b;
+    const info = useVariant ? song.variants[vkey] : isA ? song.track_a : song.track_b;
     const urls = info?.urls || {};
+    const syncMapUrl = useVariant
+      ? `/api/sync-map/variants/${encodeURIComponent(song.song_id)}/${encodeURIComponent(vkey)}`
+      : `/api/sync-map/${encodeURIComponent(isA ? "track-a" : "track-b")}/${encodeURIComponent(song.song_id)}`;
+    const cacheKey = useVariant ? `var:${song.song_id}:${vkey}` : `${isA ? "track-a" : "track-b"}:${song.song_id}`;
 
     const pills = [
       `<span class="pill">Key: ${escapeHtml(info.key)}</span>`,
@@ -580,7 +715,13 @@
       `<span class="pill ${info.violations_count === 0 ? "pill-ok" : "pill-err"}">Violations: ${info.violations_count}</span>`,
       `<span class="pill ${info.roundtrip_ok ? "pill-ok" : "pill-err"}">Round-trip: ${info.roundtrip_ok ? "PASS" : "FAIL"}</span>`,
     ];
-    if (isA && info.rms_ratio != null) {
+    if (useVariant) {
+      if (info.transpose_semitones) {
+        pills.push(`<span class="pill">移調: ${info.transpose_semitones > 0 ? "+" : ""}${info.transpose_semitones} 半音</span>`);
+      }
+      pills.push(`<span class="pill">${info.notes_lh} LH / ${info.notes_rh} RH</span>`);
+      pills.push(`<span class="pill">${info.fingering ? "指法: ON" : "指法: OFF"}</span>`);
+    } else if (isA && info.rms_ratio != null) {
       pills.push(`<span class="pill">鋼琴軌 RMS 比: ${info.rms_ratio}</span>`);
       pills.push(`<span class="pill">${info.notes_lh} LH / ${info.notes_rh} RH</span>`);
     } else if (!isA) {
@@ -591,10 +732,15 @@
 
     setAudio(audioPiano, audioPianoMissing, urls.piano_wav);
     setAudio(audioCompare, audioCompareMissing, urls.compare_wav);
+    if (!urls.compare_wav && useVariant && info.compare_skipped) {
+      audioCompareMissing.textContent = "移調版本不產出原曲對照音檔（請試聽 piano.wav）";
+    } else {
+      audioCompareMissing.textContent = "此版本無 compare.wav";
+    }
 
     // Load interactive OSMD MusicXML score
     const xmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
-    loadOsmdScore(xmlUrl, trackKey, song.song_id);
+    loadOsmdScore(xmlUrl, syncMapUrl, cacheKey);
 
     // Also update PDF iframe URL
     const pdfUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_pdf : urls.piano_pdf;
@@ -614,7 +760,16 @@
       pdfLabel.textContent = "無 PDF 檔案";
     }
 
-    const dlItems = isA
+    const dlItems = useVariant
+      ? [
+          ["⬇ PDF", urls.piano_pdf],
+          ["⬇ MusicXML", urls.piano_musicxml],
+          ["⬇ MIDI", urls.piano_mid],
+          ["⬇ piano.wav", urls.piano_wav],
+          ["⬇ compare.wav", urls.compare_wav],
+          ["⬇ proofread.md", urls.proofread_md],
+        ]
+      : isA
       ? [
           ["⬇ PDF", urls.piano_pdf],
           ["⬇ MusicXML", urls.piano_musicxml],

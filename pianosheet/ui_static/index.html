@@ -7,65 +7,68 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
+  <!-- Sticky Topbar with Collapsible Drawers -->
   <header class="topbar">
-    <div class="brand">
-      <span class="logo">🎹</span>
-      <div>
-        <h1>PianoSheet Studio</h1>
-        <p class="subtitle">音訊轉鋼琴譜 · 雙軌 (Track A 原曲還原 / Track B 總譜伴奏)</p>
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="logo">🎹</span>
+        <div>
+          <h1>PianoSheet Studio</h1>
+          <p class="subtitle">雙軌轉譜 · 初學者簡化 · 練習分軌混音</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="toggle-library-btn" class="btn btn-ghost small" type="button">
+          📚 曲庫 (<span id="song-count">0</span>) ▾
+        </button>
+        <button id="toggle-upload-btn" class="btn btn-ghost small" type="button">
+          ➕ 轉新歌 / YouTube ▾
+        </button>
+        <button id="queue-badge" class="badge badge-idle" type="button" title="檢視轉換佇列紀錄">
+          佇列：閒置 ▾
+        </button>
+        <button id="refresh-btn" class="btn btn-ghost small" type="button" title="重新整理成品庫">↻</button>
       </div>
     </div>
-    <div class="topbar-actions">
-      <span id="queue-badge" class="badge badge-idle">佇列：閒置</span>
-      <button id="refresh-btn" class="btn btn-ghost" type="button">↻ 重新整理成品庫</button>
-    </div>
-  </header>
 
-  <main class="layout">
-    <!-- Left panel: Upload + Queue -->
-    <aside class="sidebar">
-      <section class="card">
-        <h2>1. 上傳音檔並轉譜</h2>
-        <form id="convert-form">
-          <div id="drop-zone" class="drop-zone">
+    <!-- Collapsible Drawer: Library -->
+    <div id="drawer-library" class="drawer hidden">
+      <div class="drawer-head">
+        <span class="muted small">選擇歌曲（選完自動收起，點 🗑 可刪除成品）</span>
+        <button type="button" class="btn btn-ghost small" data-close-drawers>✕ 收起</button>
+      </div>
+      <div id="song-strip" class="song-grid">
+        <div class="empty-hint">載入中...</div>
+      </div>
+    </div>
+
+    <!-- Collapsible Drawer: Upload / YouTube -->
+    <div id="drawer-upload" class="drawer hidden">
+      <div class="drawer-head">
+        <span class="muted small">上傳本機音檔或貼上 YouTube 單曲連結（自動執行 Track B + Track A 並抽取練習分軌）</span>
+        <button type="button" class="btn btn-ghost small" data-close-drawers>✕ 收起</button>
+      </div>
+      <form id="convert-form" class="upload-form-grid">
+        <div class="uf-col-drop">
+          <div id="drop-zone" class="drop-zone compact">
             <input id="file-input" type="file" name="files" multiple
                    accept=".mp3,.wav,.flac,.ogg,.oga,.m4a,.aac,.opus,.wma" hidden />
-            <div class="drop-icon">🎵</div>
-            <div class="drop-text">拖曳多首音檔到這裡，或<strong>點選檔案</strong></div>
-            <div class="drop-hint">支援 MP3 / WAV / FLAC / OGG / M4A / AAC / OPUS / WMA</div>
+            <div class="drop-text">🎵 拖曳音檔或<strong>點選檔案</strong></div>
+            <div class="drop-hint">MP3 / WAV / FLAC / OGG / M4A / AAC / OPUS</div>
           </div>
           <ul id="selected-files" class="file-list"></ul>
+        </div>
 
-          <div class="or-divider"><span>或貼上 YouTube 網址</span></div>
+        <div class="uf-col-fields">
           <label class="field">
-            <span>YouTube 網址（單支公開影片 ≤ 15 分鐘）</span>
+            <span>或貼上 YouTube 網址（單支公開影片 ≤ 15 分鐘）</span>
             <input id="youtube-url-input" type="url" placeholder="https://www.youtube.com/watch?v=... 或 https://youtu.be/..." />
           </label>
-
-          <label class="field">
-            <span>譜面標題（選填，單檔時套用）</span>
-            <input id="title-input" type="text" placeholder="留白則自動使用檔名" />
-          </label>
-
-          <fieldset class="field">
-            <legend>輸出模式</legend>
-            <div class="radio-group">
-              <label class="radio-pill">
-                <input type="radio" name="mode" value="both" checked />
-                <span>雙軌全出 (B + A)</span>
-              </label>
-              <label class="radio-pill">
-                <input type="radio" name="mode" value="track_b" />
-                <span>Track B 總譜</span>
-              </label>
-              <label class="radio-pill">
-                <input type="radio" name="mode" value="track_a" />
-                <span>Track A 鋼琴</span>
-              </label>
-            </div>
-          </fieldset>
-
           <div class="field-row">
+            <label class="field">
+              <span>譜面標題（選填）</span>
+              <input id="title-input" type="text" placeholder="留白自動使用檔名或影片標題" />
+            </label>
             <label class="field">
               <span>Track A 分離方式</span>
               <select id="sep-mode">
@@ -74,81 +77,101 @@
                 <option value="none">純鋼琴獨奏 (不分離)</option>
               </select>
             </label>
-            <label class="field">
-              <span>Track B 人聲八度</span>
-              <select id="vocal-octave">
-                <option value="auto" selected>自動降八度 (auto)</option>
-                <option value="0">保持原八度 (0)</option>
-                <option value="-12">強制降八度 (-12)</option>
-              </select>
-            </label>
           </div>
-
-          <label class="checkbox-field">
-            <input id="force-check" type="checkbox" />
-            <span>強制重算（略過既有分離/轉錄快取）</span>
-          </label>
-
-          <div id="form-error" class="form-error hidden"></div>
-          <button id="submit-btn" class="btn btn-primary" type="submit">🚀 加入轉換佇列</button>
-        </form>
-      </section>
-
-      <section class="card">
-        <h2>轉換佇列與即時進度</h2>
-        <div id="jobs-container" class="jobs-list">
-          <div class="empty-hint">目前沒有轉換任務</div>
-        </div>
-      </section>
-    </aside>
-
-    <!-- Right panel: Library + Viewer -->
-    <section class="workspace">
-      <section class="card library-card">
-        <div class="card-head">
-          <h2>2. 成品庫</h2>
-          <span id="song-count" class="muted">0 首</span>
-        </div>
-        <div id="song-strip" class="song-strip">
-          <div class="empty-hint">載入中...</div>
-        </div>
-      </section>
-
-      <section id="viewer-card" class="card viewer-card">
-        <div id="viewer-empty" class="empty-hint large">請從上方成品庫選擇一首歌曲，或上傳新音檔開始轉譜。</div>
-        <div id="viewer-body" class="hidden">
-          <div class="viewer-head">
-            <div>
-              <h2 id="view-title">—</h2>
-              <div id="meta-pills" class="pills"></div>
-            </div>
-            <div id="view-tabs" class="tabs"></div>
-          </div>
-
-          <div id="variant-toolbar" class="variant-toolbar hidden">
-            <div class="variant-group">
-              <span class="variant-label">難度版本</span>
-              <div id="profile-pills" class="variant-pills">
-                <button type="button" class="vp-btn" data-profile="original">原汁原味</button>
-                <button type="button" class="vp-btn" data-profile="accomp_novice">伴奏・入門</button>
-                <button type="button" class="vp-btn" data-profile="accomp_beginner">伴奏・初學</button>
-                <button type="button" class="vp-btn" data-profile="solo_novice">獨奏・入門</button>
-                <button type="button" class="vp-btn" data-profile="solo_beginner">獨奏・初學</button>
-              </div>
-            </div>
-            <div class="variant-group">
-              <div class="variant-pills">
-                <button type="button" class="vk-btn active" data-key="original">原調</button>
-                <button type="button" class="vk-btn" data-key="c_am">白鍵調 (C/Am)</button>
-              </div>
-              <label class="inline-check">
-                <input id="fingering-check" type="checkbox" />
-                <span>顯示指法 (1–5)</span>
+          <div class="uf-bottom-row">
+            <div class="radio-group">
+              <label class="radio-pill">
+                <input type="radio" name="mode" value="both" checked />
+                <span>雙軌全出</span>
               </label>
-              <span id="variant-status" class="muted small hidden"></span>
+              <label class="radio-pill">
+                <input type="radio" name="mode" value="track_b" />
+                <span>Track B</span>
+              </label>
+              <label class="radio-pill">
+                <input type="radio" name="mode" value="track_a" />
+                <span>Track A</span>
+              </label>
+            </div>
+            <select id="vocal-octave" class="compact-select" title="Track B 人聲八度">
+              <option value="auto" selected>人聲八度：自動</option>
+              <option value="0">保持原八度</option>
+              <option value="-12">強制降八度</option>
+            </select>
+            <label class="inline-check">
+              <input id="force-check" type="checkbox" />
+              <span>強制重算</span>
+            </label>
+            <button id="submit-btn" class="btn btn-primary" type="submit">🚀 加入轉換佇列</button>
+          </div>
+          <div id="form-error" class="form-error hidden"></div>
+        </div>
+      </form>
+    </div>
+
+    <!-- Collapsible Drawer: Queue Logs -->
+    <div id="drawer-queue" class="drawer hidden">
+      <div class="drawer-head">
+        <span class="muted small">轉換佇列與即時進度</span>
+        <button type="button" class="btn btn-ghost small" data-close-drawers>✕ 收起</button>
+      </div>
+      <div id="jobs-container" class="jobs-list">
+        <div class="empty-hint">目前沒有轉換任務</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Full-Width Sheet-First Workspace -->
+  <main class="stage-main">
+    <section id="viewer-empty" class="card empty-hint large">
+      請點上方 <strong>「📚 曲庫」</strong> 選擇一首歌曲，或點 <strong>「➕ 轉新歌 / YouTube」</strong> 開始轉譜。
+    </section>
+
+    <div id="viewer-body" class="viewer-stack hidden">
+      <!-- Compact Song Header + Difficulty/Key/Fingering + Unified Download & Collapsible Verify -->
+      <section class="card compact-card">
+        <div class="viewer-head">
+          <div class="title-group">
+            <h2 id="view-title">—</h2>
+            <span id="song-meta-brief" class="muted small"></span>
+          </div>
+          <div class="head-actions">
+            <div id="view-tabs" class="tabs"></div>
+            <div class="dropdown-wrap">
+              <button id="download-menu-btn" type="button" class="btn btn-ghost small">⬇ 下載檔案 ▾</button>
+              <div id="download-menu" class="dropdown-menu hidden"></div>
+            </div>
+            <button id="toggle-verify-btn" type="button" class="btn btn-ghost small">🛠 驗證對照 ▾</button>
+          </div>
+        </div>
+
+        <div id="variant-toolbar" class="variant-toolbar hidden">
+          <div class="variant-group">
+            <span class="variant-label">難度</span>
+            <div id="profile-pills" class="variant-pills">
+              <button type="button" class="vp-btn" data-profile="original">原汁原味</button>
+              <button type="button" class="vp-btn" data-profile="accomp_novice">伴奏・入門</button>
+              <button type="button" class="vp-btn" data-profile="accomp_beginner">伴奏・初學</button>
+              <button type="button" class="vp-btn" data-profile="solo_novice">獨奏・入門</button>
+              <button type="button" class="vp-btn" data-profile="solo_beginner">獨奏・初學</button>
             </div>
           </div>
+          <div class="variant-group">
+            <div class="variant-pills">
+              <button type="button" class="vk-btn active" data-key="original">原調</button>
+              <button type="button" class="vk-btn" data-key="c_am">白鍵 (C/Am)</button>
+            </div>
+            <label class="inline-check">
+              <input id="fingering-check" type="checkbox" />
+              <span>顯示指法 (1–5)</span>
+            </label>
+            <span id="variant-status" class="muted small hidden"></span>
+          </div>
+        </div>
 
+        <!-- Collapsible Technical Verification Panel (Hidden by default) -->
+        <div id="verify-panel" class="verify-panel hidden">
+          <div id="meta-pills" class="pills"></div>
           <div class="audio-grid">
             <div class="audio-box">
               <div class="audio-title">🎹 純鋼琴譜試聽 <span class="muted">(piano.wav)</span></div>
@@ -161,88 +184,130 @@
               <div id="audio-compare-missing" class="muted small hidden">此版本無 compare.wav</div>
             </div>
           </div>
-
-          <div id="stem-mixer-card" class="stem-mixer">
-            <div class="stem-mixer-head">
-              <div class="audio-title">🎚 練習分軌混音器 <span class="muted">(練琴去鋼琴 / 只留人聲 / 唱歌去人聲)</span></div>
-              <div id="stem-downloads" class="stem-downloads"></div>
-            </div>
-            <div id="stem-extract-bar" class="stem-extract-bar hidden">
-              <span class="muted small">此曲目尚未保留練習分軌，可一鍵補抽（不影響既有琴譜）：</span>
-              <button id="extract-stems-btn" type="button" class="btn btn-ghost small">✨ 補抽練習分軌（約 15 秒）</button>
-              <span id="stem-extract-msg" class="muted small hidden"></span>
-            </div>
-            <div id="stem-mixer-body" class="hidden">
-              <div id="stem-presets" class="stem-presets">
-                <button type="button" class="vp-btn" data-v="100" data-p="0" data-b="100">🎹 練琴（去鋼琴）</button>
-                <button type="button" class="vp-btn" data-v="100" data-p="25" data-b="100">💡 練琴提示（鋼琴 25%）</button>
-                <button type="button" class="vp-btn" data-v="100" data-p="0" data-b="0">🎤 只留人聲</button>
-                <button type="button" class="vp-btn" data-v="0" data-p="100" data-b="100">🎶 唱歌（去人聲）</button>
-                <button type="button" class="vp-btn" data-v="100" data-p="100" data-b="100">🔊 原曲全開</button>
-              </div>
-              <div class="stem-transport">
-                <button id="stem-play-btn" type="button" class="btn small">▶ 播放分軌</button>
-                <button id="stem-reset-btn" type="button" class="btn btn-ghost small">⏮</button>
-                <input id="stem-seek" type="range" min="0" max="1000" value="0" />
-                <span id="stem-time" class="muted small">0:00 / 0:00</span>
-                <span id="stem-status" class="muted small"></span>
-              </div>
-              <div class="stem-sliders">
-                <label class="stem-slider-row">
-                  <span>🎤 人聲</span>
-                  <input id="slider-vocals" type="range" min="0" max="100" value="100" />
-                  <span id="val-vocals" class="muted small">100%</span>
-                </label>
-                <label class="stem-slider-row">
-                  <span>🎹 原曲鋼琴</span>
-                  <input id="slider-piano" type="range" min="0" max="100" value="0" />
-                  <span id="val-piano" class="muted small">0%</span>
-                </label>
-                <label id="band-slider-row" class="stem-slider-row">
-                  <span>🥁 其他樂器</span>
-                  <input id="slider-band" type="range" min="0" max="100" value="100" />
-                  <span id="val-band" class="muted small">100%</span>
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <div id="download-bar" class="download-bar"></div>
-
-          <div class="preview-mode-bar">
-            <div class="preview-switch">
-              <button id="mode-osmd-btn" type="button" class="tab-btn active">▶ 互動跟譜（即時亮燈）</button>
-              <button id="mode-pdf-btn" type="button" class="tab-btn">📄 PDF 預覽</button>
-            </div>
-            <div id="osmd-controls" class="osmd-controls">
-              <span id="sync-status" class="pill">跟隨：尚未播放</span>
-              <label class="inline-check">
-                <input id="auto-scroll-check" type="checkbox" checked />
-                <span>自動捲動</span>
-              </label>
-              <label class="zoom-ctl">
-                <span>縮放 <strong id="zoom-val">95%</strong></span>
-                <input id="zoom-slider" type="range" min="65" max="130" step="5" value="95" />
-              </label>
-              <button id="cursor-reset-btn" type="button" class="btn btn-ghost small">⏮ 回到開頭</button>
-            </div>
-            <div id="pdf-controls" class="osmd-controls hidden">
-              <span id="pdf-label" class="muted">PDF 樂譜預覽</span>
-              <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
-            </div>
-          </div>
-
-          <div id="osmd-wrap" class="osmd-wrap">
-            <div id="osmd-status" class="osmd-status hidden"></div>
-            <div id="osmd-container"></div>
-          </div>
-          <div id="pdf-wrap" class="pdf-wrap hidden">
-            <iframe id="pdf-frame" title="PDF 樂譜預覽"></iframe>
-          </div>
         </div>
       </section>
-    </section>
+
+      <!-- Sticky Unified Transport & Practice Audio Bar -->
+      <section id="stem-mixer-card" class="card transport-card">
+        <div class="transport-row">
+          <div class="transport-btns">
+            <button id="btn-play" type="button" class="btn btn-primary transport-btn">▶ 播放</button>
+            <button id="btn-pause" type="button" class="btn btn-ghost transport-btn">⏸ 暫停</button>
+            <button id="btn-stop" type="button" class="btn btn-ghost transport-btn">⏹ 停止</button>
+          </div>
+          <div class="transport-seek-wrap">
+            <span id="transport-now" class="time-text">0:00</span>
+            <input id="transport-seek" type="range" min="0" max="1000" value="0" />
+            <span id="transport-total" class="time-text muted">0:00</span>
+          </div>
+          <div class="transport-right">
+            <label class="speed-ctl">
+              <span class="muted small">速度</span>
+              <select id="speed-select" class="compact-select">
+                <option value="0.6">0.6x</option>
+                <option value="0.75">0.75x</option>
+                <option value="0.85">0.85x</option>
+                <option value="1" selected>1.0x</option>
+              </select>
+            </label>
+            <span id="stem-status" class="muted small"></span>
+            <span class="muted small shortcut-hint">Space 播放/暫停 · Esc 停止</span>
+          </div>
+        </div>
+
+        <div class="transport-modes-row">
+          <div id="stem-presets" class="variant-pills">
+            <span class="variant-label">播放模式</span>
+            <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="0" data-b="100">🎹 去鋼琴練琴</button>
+            <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="25" data-b="100">💡 鋼琴 25%</button>
+            <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="0" data-b="0">🎤 只留人聲</button>
+            <button type="button" class="vp-btn" data-mode="stems" data-v="0" data-p="100" data-b="100">🎶 唱歌去人聲</button>
+            <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="100" data-b="100">🔊 原曲全開</button>
+            <button type="button" class="vp-btn" data-mode="piano">🎵 合成琴譜</button>
+          </div>
+          <div class="transport-mode-actions">
+            <div id="stem-extract-bar" class="stem-extract-inline hidden">
+              <button id="extract-stems-btn" type="button" class="btn btn-ghost small">✨ 補抽練習分軌</button>
+              <span id="stem-extract-msg" class="muted small hidden"></span>
+            </div>
+            <button id="toggle-sliders-btn" type="button" class="btn btn-ghost small">🎚 滑桿 ▾</button>
+          </div>
+        </div>
+
+        <!-- Collapsible 3-Stem Fine Sliders -->
+        <div id="stem-sliders-panel" class="stem-sliders hidden">
+          <label class="stem-slider-row">
+            <span>🎤 人聲</span>
+            <input id="slider-vocals" type="range" min="0" max="100" value="100" />
+            <span id="val-vocals" class="muted small">100%</span>
+          </label>
+          <label class="stem-slider-row">
+            <span>🎹 原曲鋼琴</span>
+            <input id="slider-piano" type="range" min="0" max="100" value="0" />
+            <span id="val-piano" class="muted small">0%</span>
+          </label>
+          <label id="band-slider-row" class="stem-slider-row">
+            <span>🥁 其他樂器</span>
+            <input id="slider-band" type="range" min="0" max="100" value="100" />
+            <span id="val-band" class="muted small">100%</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Sheet Controls Bar -->
+      <div class="preview-mode-bar">
+        <div class="preview-switch">
+          <div class="seg-group">
+            <button id="mode-osmd-btn" type="button" class="seg-btn active">▶ 互動跟譜</button>
+            <button id="mode-pdf-btn" type="button" class="seg-btn">📄 PDF 預覽</button>
+          </div>
+          <div class="seg-group">
+            <button id="sheet-light-btn" type="button" class="seg-btn active">☀ 白底黑音符</button>
+            <button id="sheet-dark-btn" type="button" class="seg-btn">🌙 黑底白音符</button>
+          </div>
+        </div>
+        <div id="osmd-controls" class="osmd-controls">
+          <span id="sync-status" class="pill">跟隨：就緒</span>
+          <label class="inline-check">
+            <input id="auto-scroll-check" type="checkbox" checked />
+            <span>自動捲動</span>
+          </label>
+          <label class="zoom-ctl">
+            <span>縮放 <strong id="zoom-val">95%</strong></span>
+            <input id="zoom-slider" type="range" min="65" max="130" step="5" value="95" />
+          </label>
+        </div>
+        <div id="pdf-controls" class="osmd-controls hidden">
+          <span id="pdf-label" class="muted">PDF 樂譜預覽</span>
+          <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
+        </div>
+      </div>
+
+      <!-- Full-Width Sheet Stage -->
+      <div id="osmd-wrap" class="osmd-wrap sheet-light">
+        <div id="osmd-status" class="osmd-status hidden"></div>
+        <div id="osmd-container"></div>
+      </div>
+      <div id="pdf-wrap" class="pdf-wrap hidden">
+        <iframe id="pdf-frame" title="PDF 樂譜預覽"></iframe>
+      </div>
+    </div>
   </main>
+
+  <!-- Delete Song Confirmation Modal -->
+  <div id="delete-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>確認刪除歌曲？</h3>
+      <p class="muted small modal-text">
+        確定要刪除「<strong id="del-song-name"></strong>」嗎？
+        將會移除 <code class="mono">results/</code> 下該曲的所有琴譜、簡化變體、練習分軌與上傳複本（<code class="mono">audio/</code> 原始檔不受影響）。
+      </p>
+      <div class="modal-actions">
+        <button id="del-cancel-btn" type="button" class="btn btn-ghost small">取消</button>
+        <button id="del-confirm-btn" type="button" class="btn btn-danger small">🗑 確認刪除</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/opensheetmusicdisplay.min.js"></script>
   <script src="/static/app.js"></script>

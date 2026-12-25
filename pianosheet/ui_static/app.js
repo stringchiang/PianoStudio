@@ -1,4 +1,15 @@
 (() => {
+  // ---- Topbar & Collapsible Drawers ----
+  const toggleLibraryBtn = document.getElementById("toggle-library-btn");
+  const toggleUploadBtn = document.getElementById("toggle-upload-btn");
+  const queueBadge = document.getElementById("queue-badge");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const drawerLibrary = document.getElementById("drawer-library");
+  const drawerUpload = document.getElementById("drawer-upload");
+  const drawerQueue = document.getElementById("drawer-queue");
+  const drawers = { library: drawerLibrary, upload: drawerUpload, queue: drawerQueue };
+
+  // ---- Upload / YouTube Form ----
   const dropZone = document.getElementById("drop-zone");
   const fileInput = document.getElementById("file-input");
   const selectedFilesEl = document.getElementById("selected-files");
@@ -11,36 +22,47 @@
   const vocalOctave = document.getElementById("vocal-octave");
   const forceCheck = document.getElementById("force-check");
 
-  const queueBadge = document.getElementById("queue-badge");
+  // ---- Queue & Library ----
   const jobsContainer = document.getElementById("jobs-container");
-  const refreshBtn = document.getElementById("refresh-btn");
   const songStrip = document.getElementById("song-strip");
   const songCount = document.getElementById("song-count");
 
+  // ---- Viewer Header, Download Menu & Verify Panel ----
   const viewerEmpty = document.getElementById("viewer-empty");
   const viewerBody = document.getElementById("viewer-body");
   const viewTitle = document.getElementById("view-title");
-  const metaPills = document.getElementById("meta-pills");
+  const songMetaBrief = document.getElementById("song-meta-brief");
   const viewTabs = document.getElementById("view-tabs");
-  const variantToolbar = document.getElementById("variant-toolbar");
-  const profilePills = document.getElementById("profile-pills");
-  const fingeringCheck = document.getElementById("fingering-check");
-  const variantStatus = document.getElementById("variant-status");
-  const downloadBar = document.getElementById("download-bar");
+  const downloadMenuBtn = document.getElementById("download-menu-btn");
+  const downloadMenu = document.getElementById("download-menu");
+  const toggleVerifyBtn = document.getElementById("toggle-verify-btn");
+  const verifyPanel = document.getElementById("verify-panel");
+  const metaPills = document.getElementById("meta-pills");
   const audioPiano = document.getElementById("audio-piano");
   const audioPianoMissing = document.getElementById("audio-piano-missing");
   const audioCompare = document.getElementById("audio-compare");
   const audioCompareMissing = document.getElementById("audio-compare-missing");
+
+  // ---- Variant Toolbar ----
+  const variantToolbar = document.getElementById("variant-toolbar");
+  const profilePills = document.getElementById("profile-pills");
+  const fingeringCheck = document.getElementById("fingering-check");
+  const variantStatus = document.getElementById("variant-status");
+
+  // ---- Unified Transport Bar & Stem Mixer ----
+  const btnPlay = document.getElementById("btn-play");
+  const btnPause = document.getElementById("btn-pause");
+  const btnStop = document.getElementById("btn-stop");
+  const transportNow = document.getElementById("transport-now");
+  const transportTotal = document.getElementById("transport-total");
+  const transportSeek = document.getElementById("transport-seek");
+  const speedSelect = document.getElementById("speed-select");
+  const stemPresets = document.getElementById("stem-presets");
   const stemExtractBar = document.getElementById("stem-extract-bar");
   const extractStemsBtn = document.getElementById("extract-stems-btn");
   const stemExtractMsg = document.getElementById("stem-extract-msg");
-  const stemMixerBody = document.getElementById("stem-mixer-body");
-  const stemDownloads = document.getElementById("stem-downloads");
-  const stemPresets = document.getElementById("stem-presets");
-  const stemPlayBtn = document.getElementById("stem-play-btn");
-  const stemResetBtn = document.getElementById("stem-reset-btn");
-  const stemSeek = document.getElementById("stem-seek");
-  const stemTime = document.getElementById("stem-time");
+  const toggleSlidersBtn = document.getElementById("toggle-sliders-btn");
+  const stemSlidersPanel = document.getElementById("stem-sliders-panel");
   const stemStatus = document.getElementById("stem-status");
   const sliderVocals = document.getElementById("slider-vocals");
   const sliderPiano = document.getElementById("slider-piano");
@@ -50,8 +72,11 @@
   const valPiano = document.getElementById("val-piano");
   const valBand = document.getElementById("val-band");
 
+  // ---- Sheet Controls & Stage ----
   const modeOsmdBtn = document.getElementById("mode-osmd-btn");
   const modePdfBtn = document.getElementById("mode-pdf-btn");
+  const sheetLightBtn = document.getElementById("sheet-light-btn");
+  const sheetDarkBtn = document.getElementById("sheet-dark-btn");
   const osmdControls = document.getElementById("osmd-controls");
   const pdfControls = document.getElementById("pdf-controls");
   const osmdWrap = document.getElementById("osmd-wrap");
@@ -61,38 +86,52 @@
   const pdfFrame = document.getElementById("pdf-frame");
   const pdfLabel = document.getElementById("pdf-label");
   const pdfOpenLink = document.getElementById("pdf-open-link");
-
   const syncStatus = document.getElementById("sync-status");
   const autoScrollCheck = document.getElementById("auto-scroll-check");
   const zoomSlider = document.getElementById("zoom-slider");
   const zoomVal = document.getElementById("zoom-val");
-  const cursorResetBtn = document.getElementById("cursor-reset-btn");
 
+  // ---- Delete Confirmation Modal ----
+  const deleteModal = document.getElementById("delete-modal");
+  const delSongName = document.getElementById("del-song-name");
+  const delCancelBtn = document.getElementById("del-cancel-btn");
+  const delConfirmBtn = document.getElementById("del-confirm-btn");
+
+  // ---- App State ----
   let pickedFiles = [];
   let songs = [];
   let activeSongId = null;
-  let activeViewKey = null; // "a_piano" | "b_piano" | "b_leadsheet"
-  let activeProfile = "original"; // original | accomp_novice | accomp_beginner | solo_novice | solo_beginner
-  let activeKeyMode = "original"; // original | c_am
+  let activeViewKey = null; // "a_piano" | "variant_solo" | "b_piano" | "b_leadsheet"
+  let activeProfile = "original";
+  let activeKeyMode = "original";
   let activeFingering = false;
   let variantBusy = false;
   let pendingVariantRefresh = false;
   let previewMode = "osmd"; // "osmd" | "pdf"
+  let sheetTheme = "light"; // "light" | "dark"
+  try {
+    const savedTheme = localStorage.getItem("pianosheet_sheet_theme");
+    if (savedTheme === "dark" || savedTheme === "light") sheetTheme = savedTheme;
+  } catch {
+    /* ignore storage errors */
+  }
+  let pendingDeleteId = null;
   let prevDoneCount = 0;
   let pollTimer = null;
 
-  // ---- OSMD live follow-along state ----
+  // ---- OSMD State ----
   let osmd = null;
   let currentXmlKey = "";
   let renderToken = 0;
-  let cursorTimeline = []; // whole-note RealValue at each cursor step
+  let cursorTimeline = [];
   let currentStep = -1;
   let activeHighlightEls = [];
   let currentSyncMap = null;
-  let activeAudioMode = "piano"; // "piano" | "compare" | "stems"
   let rafId = null;
 
-  // ---- Web Audio 3-stem practice mixer state ----
+  // ---- Unified Transport & Web Audio 3-Stem State ----
+  let transportSource = "piano"; // "stems" | "piano"
+  let activeAudioMode = "piano"; // "piano" | "compare" | "stems"
   let audioCtx = null;
   const stemBufferCache = {}; // songId -> { vocals, piano, band, duration }
   let stemSources = null;
@@ -101,265 +140,18 @@
   let stemLoading = false;
   let stemStartCtxTime = 0;
   let stemOffsetSec = 0;
+  let stemRate = 1.0;
   let stemDurationSec = 0;
-  let stemRafId = null;
 
+  // ---- Helpers ----
   function fmtSec(sec) {
     const s = Math.max(0, Math.floor(sec || 0));
-    const m = Math.floor(s / 60);
-    return `${m}:${String(s % 60).padStart(2, "0")}`;
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   }
-
-  function applyStemGains() {
-    const v = Number(sliderVocals?.value || 0) / 100.0;
-    const p = Number(sliderPiano?.value || 0) / 100.0;
-    const b = Number(sliderBand?.value || 0) / 100.0;
-    if (valVocals) valVocals.textContent = `${Math.round(v * 100)}%`;
-    if (valPiano) valPiano.textContent = `${Math.round(p * 100)}%`;
-    if (valBand) valBand.textContent = `${Math.round(b * 100)}%`;
-    if (stemGains) {
-      if (stemGains.vocals) stemGains.vocals.gain.value = v;
-      if (stemGains.piano) stemGains.piano.gain.value = p;
-      if (stemGains.band) stemGains.band.gain.value = b;
-    }
-  }
-
-  function stopStemPlayback(keepOffset = true) {
-    if (stemRafId !== null) {
-      cancelAnimationFrame(stemRafId);
-      stemRafId = null;
-    }
-    if (stemPlaying && audioCtx && keepOffset) {
-      stemOffsetSec = Math.max(0, Math.min(stemDurationSec, audioCtx.currentTime - stemStartCtxTime));
-    }
-    if (stemSources) {
-      for (const node of Object.values(stemSources)) {
-        if (node) {
-          try {
-            node.stop();
-          } catch {
-            /* ignore */
-          }
-          try {
-            node.disconnect();
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      stemSources = null;
-    }
-    stemGains = null;
-    stemPlaying = false;
-    if (stemPlayBtn) stemPlayBtn.textContent = "▶ 播放分軌";
-    if (!keepOffset) {
-      stemOffsetSec = 0;
-      if (stemSeek) stemSeek.value = "0";
-      if (stemTime) stemTime.textContent = `0:00 / ${fmtSec(stemDurationSec)}`;
-    }
-    if (activeAudioMode === "stems" && audioPiano.paused && audioCompare.paused) {
-      syncStatus.textContent = "跟隨：已暫停";
-    }
-  }
-
-  async function ensureStemBuffers(song) {
-    if (!song?.stems?.urls) return null;
-    if (stemBufferCache[song.song_id]) return stemBufferCache[song.song_id];
-    if (!audioCtx) {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new Ctx();
-    }
-    if (audioCtx.state === "suspended") await audioCtx.resume();
-    stemLoading = true;
-    if (stemStatus) stemStatus.textContent = "載入分軌音訊中...";
-    try {
-      const urls = song.stems.urls;
-      const keys = ["vocals", "piano", ...(urls.band ? ["band"] : [])];
-      const loaded = {};
-      let maxDur = 0;
-      await Promise.all(
-        keys.map(async (k) => {
-          const resp = await fetch(urls[k]);
-          if (!resp.ok) throw new Error(`${k} HTTP ${resp.status}`);
-          const buf = await resp.arrayBuffer();
-          const audioBuf = await audioCtx.decodeAudioData(buf);
-          loaded[k] = audioBuf;
-          if (audioBuf.duration > maxDur) maxDur = audioBuf.duration;
-        })
-      );
-      const entry = {
-        vocals: loaded.vocals || null,
-        piano: loaded.piano || null,
-        band: loaded.band || null,
-        duration: maxDur || song.stems.duration_s || 0,
-      };
-      stemBufferCache[song.song_id] = entry;
-      if (stemStatus) stemStatus.textContent = "就緒";
-      return entry;
-    } catch (err) {
-      if (stemStatus) stemStatus.textContent = `分軌載入失敗：${err.message}`;
-      return null;
-    } finally {
-      stemLoading = false;
-    }
-  }
-
-  function stemTick() {
-    if (!stemPlaying || !audioCtx) return;
-    const cur = audioCtx.currentTime - stemStartCtxTime;
-    if (cur >= stemDurationSec) {
-      stopStemPlayback(false);
-      return;
-    }
-    if (stemSeek && stemDurationSec > 0) {
-      stemSeek.value = String(Math.round((cur / stemDurationSec) * 1000));
-    }
-    if (stemTime) stemTime.textContent = `${fmtSec(cur)} / ${fmtSec(stemDurationSec)}`;
-    syncCursorToTime(cur, "compare");
-    stemRafId = requestAnimationFrame(stemTick);
-  }
-
-  async function startStemPlayback(song, offsetSec) {
-    if (!song?.stems || stemLoading) return;
-    if (!audioPiano.paused) audioPiano.pause();
-    if (!audioCompare.paused) audioCompare.pause();
-    const bufs = await ensureStemBuffers(song);
-    if (!bufs) return;
-    stopStemPlayback(false);
-    if (audioCtx.state === "suspended") await audioCtx.resume();
-    stemDurationSec = bufs.duration;
-    const off = Math.max(0, Math.min(stemDurationSec - 0.05, offsetSec || 0));
-    const t0 = audioCtx.currentTime + 0.03;
-    const sources = {};
-    const gains = {};
-    for (const k of ["vocals", "piano", "band"]) {
-      if (!bufs[k]) continue;
-      const src = audioCtx.createBufferSource();
-      const gain = audioCtx.createGain();
-      src.buffer = bufs[k];
-      src.connect(gain);
-      gain.connect(audioCtx.destination);
-      src.start(t0, off);
-      sources[k] = src;
-      gains[k] = gain;
-    }
-    stemSources = sources;
-    stemGains = gains;
-    stemStartCtxTime = t0 - off;
-    stemOffsetSec = off;
-    stemPlaying = true;
-    activeAudioMode = "stems";
-    applyStemGains();
-    if (stemPlayBtn) stemPlayBtn.textContent = "⏸ 暫停";
-    syncStatus.textContent = "▶ 跟隨分軌混音器";
-    if (stemRafId !== null) cancelAnimationFrame(stemRafId);
-    stemRafId = requestAnimationFrame(stemTick);
-  }
-
-  function renderStemMixer(song) {
-    if (!stemExtractBar || !stemMixerBody || !stemDownloads) return;
-    const stems = song?.stems;
-    if (!stems || !stems.urls) {
-      stemExtractBar.classList.remove("hidden");
-      stemMixerBody.classList.add("hidden");
-      stemDownloads.innerHTML = "";
-      return;
-    }
-    stemExtractBar.classList.add("hidden");
-    stemMixerBody.classList.remove("hidden");
-    if (bandSliderRow) bandSliderRow.classList.toggle("hidden", !stems.has_band);
-    stemDurationSec = stems.duration_s || stemDurationSec || 0;
-    if (stemTime && !stemPlaying) {
-      stemTime.textContent = `${fmtSec(stemOffsetSec)} / ${fmtSec(stemDurationSec)}`;
-    }
-    const dl = [
-      ["⬇ 去鋼琴 MP3", stems.urls.no_piano],
-      ["⬇ 去人聲 MP3", stems.urls.no_vocals],
-      ["⬇ 純人聲 MP3", stems.urls.vocals],
-    ];
-    stemDownloads.innerHTML = dl
-      .filter(([, u]) => Boolean(u))
-      .map(([lbl, u]) => `<a class="btn small" href="${u}?download=1">${escapeHtml(lbl)}</a>`)
-      .join("");
-    applyStemGains();
-  }
-
-  if (stemPlayBtn) {
-    stemPlayBtn.addEventListener("click", () => {
-      const song = songs.find((s) => s.song_id === activeSongId);
-      if (!song?.stems) return;
-      if (stemPlaying) stopStemPlayback(true);
-      else startStemPlayback(song, stemOffsetSec);
-    });
-  }
-  if (stemResetBtn) {
-    stemResetBtn.addEventListener("click", () => {
-      const song = songs.find((s) => s.song_id === activeSongId);
-      const wasPlaying = stemPlaying;
-      stopStemPlayback(false);
-      syncCursorToTime(0, "compare");
-      if (wasPlaying && song?.stems) startStemPlayback(song, 0);
-    });
-  }
-  if (stemSeek) {
-    stemSeek.addEventListener("change", () => {
-      const song = songs.find((s) => s.song_id === activeSongId);
-      if (!song?.stems || stemDurationSec <= 0) return;
-      const target = (Number(stemSeek.value) / 1000) * stemDurationSec;
-      const wasPlaying = stemPlaying;
-      stemOffsetSec = target;
-      if (stemTime) stemTime.textContent = `${fmtSec(target)} / ${fmtSec(stemDurationSec)}`;
-      syncCursorToTime(target, "compare");
-      if (wasPlaying) startStemPlayback(song, target);
-    });
-  }
-  [sliderVocals, sliderPiano, sliderBand].forEach((sl) => {
-    if (sl) sl.addEventListener("input", applyStemGains);
-  });
-  if (stemPresets) {
-    stemPresets.querySelectorAll("button").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (sliderVocals) sliderVocals.value = btn.dataset.v;
-        if (sliderPiano) sliderPiano.value = btn.dataset.p;
-        if (sliderBand) sliderBand.value = btn.dataset.b;
-        applyStemGains();
-      });
-    });
-  }
-  if (extractStemsBtn) {
-    extractStemsBtn.addEventListener("click", async () => {
-      const song = songs.find((s) => s.song_id === activeSongId);
-      if (!song) return;
-      extractStemsBtn.disabled = true;
-      if (stemExtractMsg) {
-        stemExtractMsg.textContent = "已加入佇列，抽取中...";
-        stemExtractMsg.classList.remove("hidden");
-      }
-      try {
-        const resp = await fetch("/api/stems/extract", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ song_id: song.song_id, sep_mode: "piano" }),
-        });
-        const data = await resp.json();
-        if (!resp.ok && stemExtractMsg) {
-          stemExtractMsg.textContent = data.error || `失敗 (HTTP ${resp.status})`;
-        } else {
-          await pollJobs();
-        }
-      } catch (err) {
-        if (stemExtractMsg) stemExtractMsg.textContent = `連線失敗：${err.message}`;
-      } finally {
-        extractStemsBtn.disabled = false;
-      }
-    });
-  }
-
   function fmtSize(bytes) {
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
-
   function escapeHtml(str) {
     return String(str ?? "")
       .replaceAll("&", "&amp;")
@@ -367,16 +159,68 @@
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;");
   }
-
-  function renderPickedFiles() {
-    selectedFilesEl.innerHTML = pickedFiles
-      .map(
-        (f) =>
-          `<li><span>${escapeHtml(f.name)}</span><span class="muted">${fmtSize(f.size)}</span></li>`
-      )
-      .join("");
+  function makeVariantKey(profile, keyMode, fingering) {
+    return `${profile}__${keyMode}__${fingering ? "f1" : "f0"}`;
+  }
+  function getActiveSong() {
+    return songs.find((s) => s.song_id === activeSongId) || null;
+  }
+  function getSpeed() {
+    return Math.max(0.5, Math.min(1.5, Number(speedSelect?.value || 1.0)));
   }
 
+  // ---- Drawers ----
+  function closeDrawers() {
+    Object.values(drawers).forEach((d) => d && d.classList.add("hidden"));
+  }
+  function toggleDrawer(name) {
+    const target = drawers[name];
+    if (!target) return;
+    const willOpen = target.classList.contains("hidden");
+    closeDrawers();
+    if (willOpen) target.classList.remove("hidden");
+  }
+  toggleLibraryBtn?.addEventListener("click", () => toggleDrawer("library"));
+  toggleUploadBtn?.addEventListener("click", () => toggleDrawer("upload"));
+  queueBadge?.addEventListener("click", () => toggleDrawer("queue"));
+  document.querySelectorAll("[data-close-drawers]").forEach((b) => b.addEventListener("click", closeDrawers));
+
+  // Download dropdown & Verify & Sliders toggles
+  downloadMenuBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    downloadMenu?.classList.toggle("hidden");
+  });
+  document.addEventListener("click", (e) => {
+    if (downloadMenu && !downloadMenu.contains(e.target) && e.target !== downloadMenuBtn) {
+      downloadMenu.classList.add("hidden");
+    }
+  });
+  toggleVerifyBtn?.addEventListener("click", () => verifyPanel?.classList.toggle("hidden"));
+  toggleSlidersBtn?.addEventListener("click", () => stemSlidersPanel?.classList.toggle("hidden"));
+
+  // ---- Sheet Theme Toggle (Light / Dark) ----
+  function applySheetTheme(mode) {
+    sheetTheme = mode === "dark" ? "dark" : "light";
+    osmdWrap.classList.toggle("sheet-light", sheetTheme === "light");
+    osmdWrap.classList.toggle("sheet-dark", sheetTheme === "dark");
+    sheetLightBtn?.classList.toggle("active", sheetTheme === "light");
+    sheetDarkBtn?.classList.toggle("active", sheetTheme === "dark");
+    try {
+      localStorage.setItem("pianosheet_sheet_theme", sheetTheme);
+    } catch {
+      /* ignore */
+    }
+  }
+  sheetLightBtn?.addEventListener("click", () => applySheetTheme("light"));
+  sheetDarkBtn?.addEventListener("click", () => applySheetTheme("dark"));
+  applySheetTheme(sheetTheme);
+
+  // ---- Upload / YouTube Form ----
+  function renderPickedFiles() {
+    selectedFilesEl.innerHTML = pickedFiles
+      .map((f) => `<li><span>${escapeHtml(f.name)}</span><span class="muted">${fmtSize(f.size)}</span></li>`)
+      .join("");
+  }
   function showError(msg) {
     if (!msg) {
       formError.classList.add("hidden");
@@ -386,7 +230,6 @@
       formError.classList.remove("hidden");
     }
   }
-
   dropZone.addEventListener("click", () => fileInput.click());
   fileInput.addEventListener("change", () => {
     pickedFiles = Array.from(fileInput.files || []);
@@ -439,7 +282,6 @@
           renderPickedFiles();
         }
       }
-
       if (!hadError && ytUrl) {
         const resp = await fetch("/api/convert-youtube", {
           method: "POST",
@@ -461,9 +303,10 @@
           youtubeUrlInput.value = "";
         }
       }
-
       if (!hadError) {
         titleInput.value = "";
+        closeDrawers();
+        drawerQueue?.classList.remove("hidden");
         await pollJobs();
       }
     } catch (err) {
@@ -473,16 +316,17 @@
     }
   });
 
+  // ---- Queue Polling ----
   function statusLabel(st) {
     if (st === "queued") return "⏳ 排隊中";
     if (st === "running") return "⚙ 轉換中";
     if (st === "done") return "✅ 完成";
     return "❌ 失敗";
   }
-
   function renderJobs(data) {
     const busy = Boolean(data.busy);
-    queueBadge.textContent = busy ? "佇列：轉換中..." : "佇列：閒置";
+    const activeCount = (data.jobs || []).filter((j) => j.status === "queued" || j.status === "running").length;
+    queueBadge.textContent = busy ? `佇列：處理中 (${activeCount}) ▾` : "佇列：閒置 ▾";
     queueBadge.className = `badge ${busy ? "badge-busy" : "badge-idle"}`;
 
     const jobs = data.jobs || [];
@@ -527,14 +371,18 @@
     }
   }
 
+  // ---- Library & Safe Song Deletion ----
   async function loadSongs() {
     try {
       const resp = await fetch("/api/songs");
       if (!resp.ok) return;
       const data = await resp.json();
       songs = data.songs || [];
-      songCount.textContent = `${songs.length} 首`;
-      if (!activeSongId && songs.length) {
+      songCount.textContent = String(songs.length);
+      if (!songs.length) {
+        activeSongId = null;
+        drawerUpload?.classList.remove("hidden");
+      } else if (!songs.some((s) => s.song_id === activeSongId)) {
         activeSongId = songs[0].song_id;
       }
       renderSongStrip();
@@ -555,55 +403,80 @@
         const tags = [
           s.track_a ? `<span class="tag tag-a">Track A</span>` : "",
           s.track_b ? `<span class="tag tag-b">Track B</span>` : "",
+          s.stems ? `<span class="tag tag-s">3軌分軌</span>` : "",
         ].join("");
         return `
-          <button type="button" class="song-chip ${active}" data-id="${escapeHtml(s.song_id)}">
-            <div class="chip-title">${escapeHtml(s.title)}</div>
-            <div class="chip-tags">${tags}</div>
-          </button>`;
+          <div class="song-card ${active}">
+            <button type="button" class="song-card-main" data-id="${escapeHtml(s.song_id)}">
+              <div class="chip-title">${escapeHtml(s.title)}</div>
+              <div class="chip-tags">${tags}</div>
+            </button>
+            <button type="button" class="del-song-btn" data-del-id="${escapeHtml(s.song_id)}" title="刪除此歌曲">🗑</button>
+          </div>`;
       })
       .join("");
-    songStrip.querySelectorAll(".song-chip").forEach((btn) => {
+
+    songStrip.querySelectorAll(".song-card-main").forEach((btn) => {
       btn.addEventListener("click", () => {
-        stopStemPlayback(false);
+        stopAllPlayback(true);
         activeSongId = btn.dataset.id;
         activeViewKey = null;
         activeProfile = "original";
         activeKeyMode = "original";
         activeFingering = false;
+        const picked = getActiveSong();
+        transportSource = picked?.stems ? "stems" : "piano";
         if (stemExtractMsg) stemExtractMsg.classList.add("hidden");
+        closeDrawers();
         renderSongStrip();
         renderViewer();
       });
     });
+
+    songStrip.querySelectorAll(".del-song-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const s = songs.find((x) => x.song_id === btn.dataset.delId);
+        if (!s) return;
+        pendingDeleteId = s.song_id;
+        delSongName.textContent = s.title;
+        deleteModal?.classList.remove("hidden");
+      });
+    });
   }
 
-  function setAudio(el, missingEl, url) {
-    if (url) {
-      if (el.dataset.src !== url) {
-        el.src = url;
-        el.dataset.src = url;
-        el.load();
+  delCancelBtn?.addEventListener("click", () => {
+    pendingDeleteId = null;
+    deleteModal?.classList.add("hidden");
+  });
+  delConfirmBtn?.addEventListener("click", async () => {
+    if (!pendingDeleteId) return;
+    const idToDelete = pendingDeleteId;
+    delConfirmBtn.disabled = true;
+    try {
+      const resp = await fetch(`/api/songs/${encodeURIComponent(idToDelete)}`, { method: "DELETE" });
+      const data = await resp.json();
+      if (!resp.ok) {
+        alert(data.error || `刪除失敗 (HTTP ${resp.status})`);
+      } else {
+        if (activeSongId === idToDelete) stopAllPlayback(true);
+        delete stemBufferCache[idToDelete];
+        await loadSongs();
       }
-      el.classList.remove("hidden");
-      missingEl.classList.add("hidden");
-    } else {
-      el.pause();
-      el.removeAttribute("src");
-      el.dataset.src = "";
-      el.classList.add("hidden");
-      missingEl.classList.remove("hidden");
+    } catch (err) {
+      alert(`刪除失敗：${err.message}`);
+    } finally {
+      delConfirmBtn.disabled = false;
+      pendingDeleteId = null;
+      deleteModal?.classList.add("hidden");
     }
-  }
+  });
 
   // ---- OSMD Interactive Score & Cursor Highlighting ----
   function clearHighlights() {
-    for (const el of activeHighlightEls) {
-      el.classList.remove("osmd-note-active");
-    }
+    for (const el of activeHighlightEls) el.classList.remove("osmd-note-active");
     activeHighlightEls = [];
   }
-
   function highlightCurrentNotes() {
     clearHighlights();
     if (!osmd || !osmd.cursor || osmd.cursor.hidden) return;
@@ -616,28 +489,22 @@
     for (const gn of gnotes) {
       let svgEl = null;
       try {
-        if (typeof gn.getSVGGElement === "function") {
-          svgEl = gn.getSVGGElement();
-        }
+        if (typeof gn.getSVGGElement === "function") svgEl = gn.getSVGGElement();
       } catch {
         svgEl = null;
       }
-      if (!svgEl && gn.vfnote && gn.vfnote[0] && gn.vfnote[0].attrs && gn.vfnote[0].attrs.el) {
-        svgEl = gn.vfnote[0].attrs.el;
-      }
+      if (!svgEl && gn.vfnote?.[0]?.attrs?.el) svgEl = gn.vfnote[0].attrs.el;
       if (svgEl) {
         svgEl.classList.add("osmd-note-active");
         activeHighlightEls.push(svgEl);
       }
     }
   }
-
   function buildCursorTimeline() {
     cursorTimeline = [];
     if (!osmd || !osmd.cursor) return;
     osmd.cursor.reset();
-    const maxSteps = 20000;
-    for (let i = 0; i < maxSteps && !osmd.cursor.iterator.EndReached; i++) {
+    for (let i = 0; i < 20000 && !osmd.cursor.iterator.EndReached; i++) {
       cursorTimeline.push(osmd.cursor.iterator.currentTimeStamp.RealValue);
       osmd.cursor.next();
     }
@@ -646,7 +513,6 @@
     currentStep = 0;
     highlightCurrentNotes();
   }
-
   function findStepIndex(wn) {
     const n = cursorTimeline.length;
     if (!n) return -1;
@@ -661,7 +527,6 @@
     }
     return lo;
   }
-
   function timeToWholeNotes(t, mode) {
     if (!currentSyncMap) return 0;
     if (mode === "piano") {
@@ -669,10 +534,7 @@
       return Math.max(0, t * (bpm / 240.0));
     }
     const ms = currentSyncMap.measures || [];
-    if (!ms.length) {
-      const bpm = currentSyncMap.bpm || 120;
-      return Math.max(0, t * (bpm / 240.0));
-    }
+    if (!ms.length) return Math.max(0, t * ((currentSyncMap.bpm || 120) / 240.0));
     if (t <= ms[0].audio_start_s) return ms[0].active_start_wn;
     for (let i = 0; i < ms.length; i++) {
       const m = ms[i];
@@ -684,26 +546,21 @@
     }
     return ms[ms.length - 1].active_end_wn;
   }
-
   function scrollCursorIntoView() {
-    if (!autoScrollCheck.checked || !osmd || !osmd.cursor || !osmd.cursor.cursorElement) return;
+    if (!autoScrollCheck.checked || !osmd?.cursor?.cursorElement) return;
     const cRect = osmd.cursor.cursorElement.getBoundingClientRect();
     const wRect = osmdWrap.getBoundingClientRect();
     if (cRect.height === 0 && cRect.width === 0) return;
     const relTop = cRect.top - wRect.top;
-    const bandTop = wRect.height * 0.22;
-    const bandBot = wRect.height * 0.72;
-    if (relTop < bandTop || relTop > bandBot) {
+    if (relTop < wRect.height * 0.22 || relTop > wRect.height * 0.72) {
       osmdWrap.scrollTop += relTop - wRect.height * 0.35;
     }
   }
-
   function syncCursorToTime(t, mode) {
-    if (!osmd || !osmd.cursor || !cursorTimeline.length) return;
+    if (!osmd?.cursor || !cursorTimeline.length) return;
     const wn = timeToWholeNotes(t, mode);
     const target = findStepIndex(wn);
     if (target < 0 || target === currentStep) return;
-
     if (target === currentStep + 1) {
       osmd.cursor.next();
     } else if (target > currentStep && target - currentStep <= 48) {
@@ -717,80 +574,409 @@
     highlightCurrentNotes();
     scrollCursorIntoView();
   }
+  function resetCursorToStart() {
+    if (!osmd?.cursor || !cursorTimeline.length) return;
+    osmd.cursor.reset();
+    osmd.cursor.show();
+    currentStep = 0;
+    highlightCurrentNotes();
+    osmdWrap.scrollTop = 0;
+  }
 
-  function tick() {
-    const audioEl = activeAudioMode === "compare" ? audioCompare : audioPiano;
-    if (!audioEl || audioEl.paused || audioEl.ended) {
-      rafId = null;
-      return;
+  // ---- Unified Transport Engine (3-Stem Web Audio + Synthesized piano.wav) ----
+  function applyStemGains() {
+    const v = Number(sliderVocals?.value || 0) / 100.0;
+    const p = Number(sliderPiano?.value || 0) / 100.0;
+    const b = Number(sliderBand?.value || 0) / 100.0;
+    if (valVocals) valVocals.textContent = `${Math.round(v * 100)}%`;
+    if (valPiano) valPiano.textContent = `${Math.round(p * 100)}%`;
+    if (valBand) valBand.textContent = `${Math.round(b * 100)}%`;
+    if (stemGains) {
+      if (stemGains.vocals) stemGains.vocals.gain.value = v;
+      if (stemGains.piano) stemGains.piano.gain.value = p;
+      if (stemGains.band) stemGains.band.gain.value = b;
     }
-    syncCursorToTime(audioEl.currentTime || 0, activeAudioMode);
-    rafId = requestAnimationFrame(tick);
   }
-
-  function startSyncLoop(mode) {
-    activeAudioMode = mode;
-    syncStatus.textContent = mode === "compare" ? "▶ 跟隨 compare.wav" : "▶ 跟隨 piano.wav";
-    if (rafId !== null) cancelAnimationFrame(rafId);
-    rafId = requestAnimationFrame(tick);
+  function updateTransportReadout(cur, dur) {
+    const d = Math.max(0, dur || 0);
+    const c = Math.max(0, Math.min(d || cur, cur || 0));
+    if (transportNow) transportNow.textContent = fmtSec(c);
+    if (transportTotal) transportTotal.textContent = fmtSec(d);
+    if (transportSeek && d > 0) transportSeek.value = String(Math.round((c / d) * 1000));
+    else if (transportSeek) transportSeek.value = "0";
   }
-
-  function stopSyncLoop() {
+  function getStemCurrentTime() {
+    if (!stemPlaying || !audioCtx) return stemOffsetSec;
+    return Math.max(0, Math.min(stemDurationSec, stemOffsetSec + (audioCtx.currentTime - stemStartCtxTime) * stemRate));
+  }
+  function stopStemNodes(resetOffset) {
+    if (stemPlaying) stemOffsetSec = getStemCurrentTime();
+    if (stemSources) {
+      for (const node of Object.values(stemSources)) {
+        if (!node) continue;
+        try { node.stop(); } catch { /* ignore */ }
+        try { node.disconnect(); } catch { /* ignore */ }
+      }
+      stemSources = null;
+    }
+    stemGains = null;
+    stemPlaying = false;
+    if (resetOffset) stemOffsetSec = 0;
+  }
+  function stopRaf() {
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
-    if (audioPiano.paused && audioCompare.paused) {
+  }
+  function stopAllPlayback(resetToStart = false) {
+    stopRaf();
+    stopStemNodes(resetToStart);
+    if (!audioPiano.paused) audioPiano.pause();
+    if (!audioCompare.paused) audioCompare.pause();
+    if (resetToStart) {
+      if (audioPiano.currentTime) audioPiano.currentTime = 0;
+      if (audioCompare.currentTime) audioCompare.currentTime = 0;
+      const dur = transportSource === "stems" ? stemDurationSec : (audioPiano.duration || 0);
+      updateTransportReadout(0, dur);
+      resetCursorToStart();
+      syncStatus.textContent = "跟隨：已停止";
+    } else {
       syncStatus.textContent = "跟隨：已暫停";
     }
   }
 
-  audioPiano.addEventListener("play", () => {
-    if (stemPlaying) stopStemPlayback(true);
+  async function ensureStemBuffers(song) {
+    if (!song?.stems?.urls) return null;
+    if (stemBufferCache[song.song_id]) return stemBufferCache[song.song_id];
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new Ctx();
+    }
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    stemLoading = true;
+    if (stemStatus) stemStatus.textContent = "載入分軌中...";
+    try {
+      const urls = song.stems.urls;
+      const keys = ["vocals", "piano", ...(urls.band ? ["band"] : [])];
+      const loaded = {};
+      let maxDur = 0;
+      await Promise.all(
+        keys.map(async (k) => {
+          const resp = await fetch(urls[k]);
+          if (!resp.ok) throw new Error(`${k} HTTP ${resp.status}`);
+          const buf = await resp.arrayBuffer();
+          const audioBuf = await audioCtx.decodeAudioData(buf);
+          loaded[k] = audioBuf;
+          if (audioBuf.duration > maxDur) maxDur = audioBuf.duration;
+        })
+      );
+      const entry = {
+        vocals: loaded.vocals || null,
+        piano: loaded.piano || null,
+        band: loaded.band || null,
+        duration: maxDur || song.stems.duration_s || 0,
+      };
+      stemBufferCache[song.song_id] = entry;
+      if (stemStatus) stemStatus.textContent = "";
+      return entry;
+    } catch (err) {
+      if (stemStatus) stemStatus.textContent = `分軌載入失敗：${err.message}`;
+      return null;
+    } finally {
+      stemLoading = false;
+    }
+  }
+
+  function transportTick() {
+    if (activeAudioMode === "stems") {
+      if (!stemPlaying) { rafId = null; return; }
+      const cur = getStemCurrentTime();
+      if (cur >= stemDurationSec) {
+        stopAllPlayback(true);
+        return;
+      }
+      updateTransportReadout(cur, stemDurationSec);
+      syncCursorToTime(cur, "compare");
+    } else {
+      const el = activeAudioMode === "compare" ? audioCompare : audioPiano;
+      if (!el || el.paused || el.ended) { rafId = null; return; }
+      const cur = el.currentTime || 0;
+      updateTransportReadout(cur, el.duration || 0);
+      syncCursorToTime(cur, activeAudioMode);
+    }
+    rafId = requestAnimationFrame(transportTick);
+  }
+
+  async function startStemPlayback(song, offsetSec) {
+    if (!song?.stems || stemLoading) return;
+    if (!audioPiano.paused) audioPiano.pause();
     if (!audioCompare.paused) audioCompare.pause();
-    startSyncLoop("piano");
+    const bufs = await ensureStemBuffers(song);
+    if (!bufs) return;
+    stopStemNodes(false);
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    stemDurationSec = bufs.duration;
+    stemRate = getSpeed();
+    const off = Math.max(0, Math.min(Math.max(0, stemDurationSec - 0.05), offsetSec || 0));
+    const t0 = audioCtx.currentTime + 0.03;
+    const sources = {};
+    const gains = {};
+    for (const k of ["vocals", "piano", "band"]) {
+      if (!bufs[k]) continue;
+      const src = audioCtx.createBufferSource();
+      const gain = audioCtx.createGain();
+      src.buffer = bufs[k];
+      src.playbackRate.value = stemRate;
+      src.connect(gain);
+      gain.connect(audioCtx.destination);
+      src.start(t0, off);
+      sources[k] = src;
+      gains[k] = gain;
+    }
+    stemSources = sources;
+    stemGains = gains;
+    stemOffsetSec = off;
+    stemStartCtxTime = t0;
+    stemPlaying = true;
+    activeAudioMode = "stems";
+    applyStemGains();
+    syncStatus.textContent = "▶ 跟隨分軌混音";
+    stopRaf();
+    rafId = requestAnimationFrame(transportTick);
+  }
+
+  async function playActiveTransport() {
+    const song = getActiveSong();
+    if (!song) return;
+    if (transportSource === "stems" && song.stems) {
+      if (!stemPlaying) await startStemPlayback(song, stemOffsetSec);
+    } else if (audioPiano.dataset.src) {
+      stopStemNodes(false);
+      if (!audioCompare.paused) audioCompare.pause();
+      audioPiano.preservesPitch = true;
+      audioPiano.playbackRate = getSpeed();
+      activeAudioMode = "piano";
+      await audioPiano.play();
+    }
+  }
+
+  function pauseActiveTransport() {
+    if (stemPlaying) {
+      stopRaf();
+      stopStemNodes(false);
+      syncStatus.textContent = "跟隨：已暫停";
+    } else if (!audioPiano.paused) {
+      audioPiano.pause();
+    } else if (!audioCompare.paused) {
+      audioCompare.pause();
+    }
+  }
+
+  function seekActiveTransport(targetSec) {
+    const song = getActiveSong();
+    if (!song) return;
+    if (transportSource === "stems" && song.stems) {
+      const clamped = Math.max(0, Math.min(stemDurationSec || 0, targetSec));
+      stemOffsetSec = clamped;
+      updateTransportReadout(clamped, stemDurationSec);
+      syncCursorToTime(clamped, "compare");
+      if (stemPlaying) startStemPlayback(song, clamped);
+    } else if (audioPiano.dataset.src) {
+      const dur = audioPiano.duration || 0;
+      const clamped = Math.max(0, Math.min(dur || targetSec, targetSec));
+      audioPiano.currentTime = clamped;
+      updateTransportReadout(clamped, dur);
+      syncCursorToTime(clamped, "piano");
+    }
+  }
+
+  function isCurrentlyPlaying() {
+    return stemPlaying || !audioPiano.paused || !audioCompare.paused;
+  }
+
+  btnPlay?.addEventListener("click", playActiveTransport);
+  btnPause?.addEventListener("click", pauseActiveTransport);
+  btnStop?.addEventListener("click", () => stopAllPlayback(true));
+  transportSeek?.addEventListener("change", () => {
+    const dur = transportSource === "stems" ? stemDurationSec : (audioPiano.duration || 0);
+    if (dur > 0) seekActiveTransport((Number(transportSeek.value) / 1000) * dur);
   });
-  audioPiano.addEventListener("pause", stopSyncLoop);
-  audioPiano.addEventListener("ended", stopSyncLoop);
+  speedSelect?.addEventListener("change", () => {
+    const spd = getSpeed();
+    audioPiano.playbackRate = spd;
+    audioCompare.playbackRate = spd;
+    if (stemPlaying) {
+      const song = getActiveSong();
+      const cur = getStemCurrentTime();
+      if (song) startStemPlayback(song, cur);
+    }
+  });
+
+  [sliderVocals, sliderPiano, sliderBand].forEach((sl) => sl?.addEventListener("input", applyStemGains));
+
+  function highlightPresetButtons() {
+    stemPresets?.querySelectorAll("button").forEach((btn) => {
+      const mode = btn.dataset.mode;
+      const isMatch =
+        mode === "piano"
+          ? transportSource === "piano"
+          : transportSource === "stems" &&
+            String(sliderVocals?.value) === btn.dataset.v &&
+            String(sliderPiano?.value) === btn.dataset.p &&
+            String(sliderBand?.value) === btn.dataset.b;
+      btn.classList.toggle("active", isMatch);
+    });
+  }
+  function renderTransportBar(song, isTransposed = false) {
+    const hasStems = Boolean(song?.stems?.urls);
+    if (stemExtractBar) stemExtractBar.classList.toggle("hidden", hasStems || !song);
+    if (bandSliderRow) bandSliderRow.classList.toggle("hidden", !song?.stems?.has_band);
+    if (isTransposed || !hasStems) {
+      if (transportSource === "stems" && !hasStems) transportSource = "piano";
+    }
+    stemPresets?.querySelectorAll('button[data-mode="stems"]').forEach((btn) => {
+      btn.disabled = !hasStems || isTransposed;
+      btn.title = !hasStems
+        ? "請先點右側「補抽練習分軌」"
+        : isTransposed
+        ? "移調版本請使用「合成琴譜」試聽"
+        : "";
+    });
+    if (transportSource === "stems" && hasStems) {
+      stemDurationSec = song.stems.duration_s || stemDurationSec || 0;
+      if (!stemPlaying) updateTransportReadout(stemOffsetSec, stemDurationSec);
+    } else if (!isCurrentlyPlaying()) {
+      updateTransportReadout(audioPiano.currentTime || 0, audioPiano.duration || 0);
+    }
+    applyStemGains();
+    highlightPresetButtons();
+  }
+
+  stemPresets?.querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const song = getActiveSong();
+      if (!song || btn.disabled) return;
+      const mode = btn.dataset.mode;
+      if (mode === "piano") {
+        const wasPlaying = isCurrentlyPlaying();
+        stopStemNodes(false);
+        transportSource = "piano";
+        highlightPresetButtons();
+        if (wasPlaying) playActiveTransport();
+      } else {
+        if (sliderVocals) sliderVocals.value = btn.dataset.v;
+        if (sliderPiano) sliderPiano.value = btn.dataset.p;
+        if (sliderBand) sliderBand.value = btn.dataset.b;
+        applyStemGains();
+        const switchingFromPiano = transportSource !== "stems";
+        transportSource = "stems";
+        highlightPresetButtons();
+        if (switchingFromPiano && !audioPiano.paused) {
+          audioPiano.pause();
+          startStemPlayback(song, stemOffsetSec);
+        }
+      }
+    });
+  });
+
+  extractStemsBtn?.addEventListener("click", async () => {
+    const song = getActiveSong();
+    if (!song) return;
+    extractStemsBtn.disabled = true;
+    if (stemExtractMsg) {
+      stemExtractMsg.textContent = "已加入佇列，抽取中...";
+      stemExtractMsg.classList.remove("hidden");
+    }
+    try {
+      const resp = await fetch("/api/stems/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ song_id: song.song_id, sep_mode: "piano" }),
+      });
+      const data = await resp.json();
+      if (!resp.ok && stemExtractMsg) {
+        stemExtractMsg.textContent = data.error || `失敗 (HTTP ${resp.status})`;
+      } else {
+        closeDrawers();
+        drawerQueue?.classList.remove("hidden");
+        await pollJobs();
+      }
+    } catch (err) {
+      if (stemExtractMsg) stemExtractMsg.textContent = `連線失敗：${err.message}`;
+    } finally {
+      extractStemsBtn.disabled = false;
+    }
+  });
+
+  // Native verification audio events (inside collapsed verify panel)
+  audioPiano.addEventListener("loadedmetadata", () => {
+    if (transportSource === "piano" && !stemPlaying) {
+      updateTransportReadout(audioPiano.currentTime || 0, audioPiano.duration || 0);
+    }
+  });
+  audioPiano.addEventListener("play", () => {
+    if (stemPlaying) stopStemNodes(false);
+    if (!audioCompare.paused) audioCompare.pause();
+    activeAudioMode = "piano";
+    syncStatus.textContent = "▶ 跟隨合成琴譜";
+    stopRaf();
+    rafId = requestAnimationFrame(transportTick);
+  });
+  audioPiano.addEventListener("pause", () => {
+    if (activeAudioMode === "piano") { stopRaf(); syncStatus.textContent = "跟隨：已暫停"; }
+  });
+  audioPiano.addEventListener("ended", () => {
+    if (activeAudioMode === "piano") stopAllPlayback(true);
+  });
   audioPiano.addEventListener("seeked", () => syncCursorToTime(audioPiano.currentTime || 0, "piano"));
 
   audioCompare.addEventListener("play", () => {
-    if (stemPlaying) stopStemPlayback(true);
+    if (stemPlaying) stopStemNodes(false);
     if (!audioPiano.paused) audioPiano.pause();
-    startSyncLoop("compare");
+    activeAudioMode = "compare";
+    syncStatus.textContent = "▶ 跟隨 compare.wav";
+    stopRaf();
+    rafId = requestAnimationFrame(transportTick);
   });
-  audioCompare.addEventListener("pause", stopSyncLoop);
-  audioCompare.addEventListener("ended", stopSyncLoop);
+  audioCompare.addEventListener("pause", () => {
+    if (activeAudioMode === "compare") { stopRaf(); syncStatus.textContent = "跟隨：已暫停"; }
+  });
+  audioCompare.addEventListener("ended", () => {
+    if (activeAudioMode === "compare") stopAllPlayback(true);
+  });
   audioCompare.addEventListener("seeked", () => syncCursorToTime(audioCompare.currentTime || 0, "compare"));
 
-  cursorResetBtn.addEventListener("click", () => {
-    if (osmd && osmd.cursor && cursorTimeline.length) {
-      osmd.cursor.reset();
-      osmd.cursor.show();
-      currentStep = 0;
-      highlightCurrentNotes();
-      osmdWrap.scrollTop = 0;
-    }
-  });
-
-  zoomSlider.addEventListener("input", () => {
-    zoomVal.textContent = `${zoomSlider.value}%`;
-  });
-  zoomSlider.addEventListener("change", () => {
-    if (!osmd || !currentXmlKey) return;
-    osmd.zoom = Number(zoomSlider.value) / 100.0;
-    try {
-      osmd.render();
-      buildCursorTimeline();
-      const audioEl = activeAudioMode === "compare" ? audioCompare : audioPiano;
-      if (audioEl && audioEl.currentTime > 0) {
-        syncCursorToTime(audioEl.currentTime, activeAudioMode);
+  // Keyboard shortcuts: Space (Play/Pause), Escape (Close modal/drawer or Stop), Arrows (±5s)
+  document.addEventListener("keydown", (e) => {
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+    if (e.code === "Escape") {
+      if (deleteModal && !deleteModal.classList.contains("hidden")) {
+        pendingDeleteId = null;
+        deleteModal.classList.add("hidden");
+      } else if (downloadMenu && !downloadMenu.classList.contains("hidden")) {
+        downloadMenu.classList.add("hidden");
+      } else {
+        stopAllPlayback(true);
       }
-    } catch {
-      /* ignore re-render errors */
+      return;
+    }
+    if (e.code === "Space") {
+      e.preventDefault();
+      if (isCurrentlyPlaying()) pauseActiveTransport();
+      else playActiveTransport();
+    } else if (e.code === "ArrowLeft") {
+      e.preventDefault();
+      const cur = transportSource === "stems" ? getStemCurrentTime() : (audioPiano.currentTime || 0);
+      seekActiveTransport(cur - 5);
+    } else if (e.code === "ArrowRight") {
+      e.preventDefault();
+      const cur = transportSource === "stems" ? getStemCurrentTime() : (audioPiano.currentTime || 0);
+      seekActiveTransport(cur + 5);
     }
   });
 
+  // ---- Preview Mode & Zoom ----
   function applyPreviewMode() {
     const isOsmd = previewMode === "osmd";
     modeOsmdBtn.classList.toggle("active", isOsmd);
@@ -800,14 +986,19 @@
     pdfWrap.classList.toggle("hidden", isOsmd);
     pdfControls.classList.toggle("hidden", isOsmd);
   }
+  modeOsmdBtn.addEventListener("click", () => { previewMode = "osmd"; applyPreviewMode(); });
+  modePdfBtn.addEventListener("click", () => { previewMode = "pdf"; applyPreviewMode(); });
 
-  modeOsmdBtn.addEventListener("click", () => {
-    previewMode = "osmd";
-    applyPreviewMode();
-  });
-  modePdfBtn.addEventListener("click", () => {
-    previewMode = "pdf";
-    applyPreviewMode();
+  zoomSlider.addEventListener("input", () => { zoomVal.textContent = `${zoomSlider.value}%`; });
+  zoomSlider.addEventListener("change", () => {
+    if (!osmd || !currentXmlKey) return;
+    osmd.zoom = Number(zoomSlider.value) / 100.0;
+    try {
+      osmd.render();
+      buildCursorTimeline();
+      const cur = transportSource === "stems" ? getStemCurrentTime() : (audioPiano.currentTime || 0);
+      if (cur > 0) syncCursorToTime(cur, transportSource === "stems" ? "compare" : "piano");
+    } catch { /* ignore */ }
   });
 
   async function loadOsmdScore(xmlUrl, syncMapUrl, cacheKey) {
@@ -819,7 +1010,6 @@
     cursorTimeline = [];
     currentStep = -1;
     syncStatus.textContent = "跟隨：載入中...";
-
     if (!xmlUrl || typeof opensheetmusicdisplay === "undefined") {
       osmdStatus.textContent = xmlUrl ? "OSMD 引擎未載入" : "此版本無 MusicXML 檔案";
       osmdStatus.classList.remove("hidden");
@@ -828,18 +1018,13 @@
     }
     osmdStatus.textContent = "正在渲染互動樂譜...";
     osmdStatus.classList.remove("hidden");
-
     try {
-      const [xmlResp, smResp] = await Promise.all([
-        fetch(xmlUrl),
-        fetch(syncMapUrl),
-      ]);
+      const [xmlResp, smResp] = await Promise.all([fetch(xmlUrl), fetch(syncMapUrl)]);
       if (token !== renderToken) return;
       if (!xmlResp.ok) throw new Error(`MusicXML HTTP ${xmlResp.status}`);
       const xmlText = await xmlResp.text();
       currentSyncMap = smResp.ok ? await smResp.json() : null;
       if (token !== renderToken) return;
-
       osmdContainer.innerHTML = "";
       osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay(osmdContainer, {
         autoResize: true,
@@ -855,7 +1040,7 @@
       osmd.render();
       buildCursorTimeline();
       osmdStatus.classList.add("hidden");
-      syncStatus.textContent = "跟隨：就緒（按下播放）";
+      syncStatus.textContent = "跟隨：就緒";
     } catch (err) {
       if (token !== renderToken) return;
       osmdStatus.textContent = `互動樂譜載入失敗：${err.message}`;
@@ -864,10 +1049,7 @@
     }
   }
 
-  function makeVariantKey(profile, keyMode, fingering) {
-    return `${profile}__${keyMode}__${fingering ? "f1" : "f0"}`;
-  }
-
+  // ---- Variant Generation & Toolbar ----
   function setVariantStatus(msg, isError = false) {
     if (!msg) {
       variantStatus.textContent = "";
@@ -879,23 +1061,14 @@
     variantStatus.style.color = isError ? "#fca5a5" : "#7dd3fc";
     variantStatus.classList.remove("hidden");
   }
-
   async function ensureAndRenderVariant(song) {
     const vkey = makeVariantKey(activeProfile, activeKeyMode, activeFingering);
-    if (vkey === "original__original__f0") {
+    if (vkey === "original__original__f0" || song.variants?.[vkey]) {
       setVariantStatus("");
       renderViewer();
       return;
     }
-    if (song.variants && song.variants[vkey]) {
-      setVariantStatus("");
-      renderViewer();
-      return;
-    }
-    if (variantBusy) {
-      pendingVariantRefresh = true;
-      return;
-    }
+    if (variantBusy) { pendingVariantRefresh = true; return; }
     variantBusy = true;
     pendingVariantRefresh = false;
     setVariantStatus("正在產生簡化譜 / 指法 (約 5–10 秒)...");
@@ -925,28 +1098,26 @@
       variantBusy = false;
       if (pendingVariantRefresh) {
         pendingVariantRefresh = false;
-        const latestSong = songs.find((s) => s.song_id === activeSongId);
+        const latestSong = getActiveSong();
         if (latestSong) ensureAndRenderVariant(latestSong);
       }
     }
   }
 
-  if (profilePills) {
-    profilePills.querySelectorAll(".vp-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const song = songs.find((s) => s.song_id === activeSongId);
-        if (!song || btn.disabled) return;
-        activeProfile = btn.dataset.profile;
-        activeFingering = activeProfile !== "original";
-        activeViewKey = song.has_track_a ? "a_piano" : "variant_solo";
-        renderVariantToolbar(song);
-        ensureAndRenderVariant(song);
-      });
+  profilePills?.querySelectorAll(".vp-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const song = getActiveSong();
+      if (!song || btn.disabled) return;
+      activeProfile = btn.dataset.profile;
+      activeFingering = activeProfile !== "original";
+      activeViewKey = song.has_track_a ? "a_piano" : "variant_solo";
+      renderVariantToolbar(song);
+      ensureAndRenderVariant(song);
     });
-  }
+  });
   document.querySelectorAll(".vk-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const song = songs.find((s) => s.song_id === activeSongId);
+      const song = getActiveSong();
       if (!song) return;
       activeKeyMode = btn.dataset.key;
       if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
@@ -954,22 +1125,17 @@
       ensureAndRenderVariant(song);
     });
   });
-  if (fingeringCheck) {
-    fingeringCheck.addEventListener("change", () => {
-      const song = songs.find((s) => s.song_id === activeSongId);
-      if (!song) return;
-      activeFingering = fingeringCheck.checked;
-      if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
-      ensureAndRenderVariant(song);
-    });
-  }
+  fingeringCheck?.addEventListener("change", () => {
+    const song = getActiveSong();
+    if (!song) return;
+    activeFingering = fingeringCheck.checked;
+    if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
+    ensureAndRenderVariant(song);
+  });
 
   function renderVariantToolbar(song) {
     if (!variantToolbar) return;
-    const show =
-      activeViewKey === "a_piano" ||
-      activeViewKey === "variant_solo" ||
-      (!song.has_track_a && song.has_track_b);
+    const show = activeViewKey === "a_piano" || activeViewKey === "variant_solo" || (!song.has_track_a && song.has_track_b);
     variantToolbar.classList.toggle("hidden", !show);
     if (!show) return;
     const needsA = new Set(["original", "accomp_novice", "accomp_beginner"]);
@@ -990,8 +1156,73 @@
     fingeringCheck.checked = activeFingering;
   }
 
+  function setAudio(el, missingEl, url) {
+    if (url) {
+      if (el.dataset.src !== url) {
+        el.src = url;
+        el.dataset.src = url;
+        el.load();
+      }
+      el.classList.remove("hidden");
+      missingEl.classList.add("hidden");
+    } else {
+      el.pause();
+      el.removeAttribute("src");
+      el.dataset.src = "";
+      el.classList.add("hidden");
+      missingEl.classList.remove("hidden");
+    }
+  }
+
+  function renderDownloadMenu(song, urls, isA, useVariant) {
+    if (!downloadMenu) return;
+    const scoreItems = useVariant
+      ? [
+          ["📄 下載 PDF 琴譜", urls.piano_pdf],
+          ["🎼 下載 MusicXML", urls.piano_musicxml],
+          ["🎹 下載 MIDI", urls.piano_mid],
+          ["📝 校對報告 (proofread.md)", urls.proofread_md],
+        ]
+      : isA
+      ? [
+          ["📄 下載 PDF 琴譜", urls.piano_pdf],
+          ["🎼 下載 MusicXML", urls.piano_musicxml],
+          ["🎹 下載 MIDI (譜)", urls.piano_mid],
+          ["🎹 原始演奏 MIDI", urls.raw_mid],
+          ["📝 校對報告 (proofread.md)", urls.proofread_md],
+        ]
+      : [
+          ["📄 Piano-Vocal PDF", urls.piano_pdf],
+          ["📄 Lead Sheet PDF", urls.leadsheet_pdf],
+          ["🎼 Piano MusicXML", urls.piano_musicxml],
+          ["🎼 Lead Sheet MusicXML", urls.leadsheet_musicxml],
+          ["🎹 下載 MIDI", urls.piano_mid],
+          ["📝 校對報告 (proofread.md)", urls.proofread_md],
+        ];
+    const stems = song?.stems?.urls || {};
+    const audioItems = [
+      ["🎹 去鋼琴伴奏 (no_piano.mp3)", stems.no_piano],
+      ["🎶 去人聲伴奏 (no_vocals.mp3)", stems.no_vocals],
+      ["🎤 純人聲軌 (vocals.mp3)", stems.vocals],
+      ["🔊 合成琴譜 (piano.wav)", urls.piano_wav],
+      ["🎧 左右聲道對照 (compare.wav)", urls.compare_wav],
+    ];
+    const renderGrp = (title, items) => {
+      const valid = items.filter(([, u]) => Boolean(u));
+      if (!valid.length) return "";
+      return `
+        <div class="dl-group">
+          <div class="dl-group-title">${escapeHtml(title)}</div>
+          ${valid.map(([lbl, u]) => `<a class="dl-link" href="${u}?download=1">${escapeHtml(lbl)}</a>`).join("")}
+        </div>`;
+    };
+    downloadMenu.innerHTML =
+      renderGrp("樂譜與 MIDI", scoreItems) + renderGrp("練習音檔", audioItems) ||
+      `<div class="muted small" style="padding:6px 8px">無可下載檔案</div>`;
+  }
+
   function renderViewer() {
-    const song = songs.find((s) => s.song_id === activeSongId);
+    const song = getActiveSong();
     if (!song) {
       viewerEmpty.classList.remove("hidden");
       viewerBody.classList.add("hidden");
@@ -1002,23 +1233,16 @@
     viewTitle.textContent = song.title;
 
     const views = [];
-    if (song.track_a) views.push({ key: "a_piano", label: "Track A 原曲鋼琴 / 簡化譜" });
-    if (!song.track_a && song.track_b) {
-      views.push({ key: "variant_solo", label: "初學者獨奏譜" });
-    }
-    if (song.track_b) views.push({ key: "b_piano", label: "Track B Piano-Vocal" });
-    if (song.track_b && song.track_b.urls.leadsheet_pdf) {
-      views.push({ key: "b_leadsheet", label: "Track B Lead Sheet" });
-    }
+    if (song.track_a) views.push({ key: "a_piano", label: "原曲 / 簡化譜" });
+    if (!song.track_a && song.track_b) views.push({ key: "variant_solo", label: "初學者獨奏譜" });
+    if (song.track_b) views.push({ key: "b_piano", label: "Piano-Vocal" });
+    if (song.track_b?.urls?.leadsheet_pdf) views.push({ key: "b_leadsheet", label: "Lead Sheet" });
     if (!views.some((v) => v.key === activeViewKey)) {
       activeViewKey = song.track_a ? "a_piano" : "b_piano";
     }
 
     viewTabs.innerHTML = views
-      .map(
-        (v) =>
-          `<button type="button" class="tab-btn ${v.key === activeViewKey ? "active" : ""}" data-view="${v.key}">${escapeHtml(v.label)}</button>`
-      )
+      .map((v) => `<button type="button" class="tab-btn ${v.key === activeViewKey ? "active" : ""}" data-view="${v.key}">${escapeHtml(v.label)}</button>`)
       .join("");
     viewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1038,16 +1262,16 @@
     const useVariant =
       (activeViewKey === "a_piano" || activeViewKey === "variant_solo") &&
       vkey !== "original__original__f0" &&
-      song.variants &&
-      song.variants[vkey];
-
+      song.variants?.[vkey];
     const isA = activeViewKey === "a_piano";
     const info = useVariant ? song.variants[vkey] : isA ? song.track_a : song.track_b;
     const urls = info?.urls || {};
-    const syncMapUrl = useVariant
-      ? `/api/sync-map/variants/${encodeURIComponent(song.song_id)}/${encodeURIComponent(vkey)}`
-      : `/api/sync-map/${encodeURIComponent(isA ? "track-a" : "track-b")}/${encodeURIComponent(song.song_id)}`;
-    const cacheKey = useVariant ? `var:${song.song_id}:${vkey}` : `${isA ? "track-a" : "track-b"}:${song.song_id}`;
+    const isTransposed = Boolean(useVariant && info.transpose_semitones);
+    if (isTransposed && transportSource === "stems") {
+      transportSource = "piano";
+    }
+
+    songMetaBrief.textContent = `${info.key} · ${info.meter} · ♩=${info.bpm}${isTransposed ? `（已移調 ${info.transpose_semitones > 0 ? "+" : ""}${info.transpose_semitones}）` : ""}`;
 
     const pills = [
       `<span class="pill">Key: ${escapeHtml(info.key)}</span>`,
@@ -1056,9 +1280,6 @@
       `<span class="pill ${info.roundtrip_ok ? "pill-ok" : "pill-err"}">Round-trip: ${info.roundtrip_ok ? "PASS" : "FAIL"}</span>`,
     ];
     if (useVariant) {
-      if (info.transpose_semitones) {
-        pills.push(`<span class="pill">移調: ${info.transpose_semitones > 0 ? "+" : ""}${info.transpose_semitones} 半音</span>`);
-      }
       pills.push(`<span class="pill">${info.notes_lh} LH / ${info.notes_rh} RH</span>`);
       pills.push(`<span class="pill">${info.fingering ? "指法: ON" : "指法: OFF"}</span>`);
     } else if (isA && info.rms_ratio != null) {
@@ -1072,18 +1293,21 @@
 
     setAudio(audioPiano, audioPianoMissing, urls.piano_wav);
     setAudio(audioCompare, audioCompareMissing, urls.compare_wav);
-    renderStemMixer(song);
-    if (!urls.compare_wav && useVariant && info.compare_skipped) {
-      audioCompareMissing.textContent = "移調版本不產出原曲對照音檔（請試聽 piano.wav）";
-    } else {
-      audioCompareMissing.textContent = "此版本無 compare.wav";
-    }
+    audioCompareMissing.textContent =
+      !urls.compare_wav && useVariant && info.compare_skipped
+        ? "移調版本不產出原曲對照音檔（請試聽 piano.wav）"
+        : "此版本無 compare.wav";
 
-    // Load interactive OSMD MusicXML score
+    renderTransportBar(song, isTransposed);
+    renderDownloadMenu(song, urls, isA, Boolean(useVariant));
+
+    const syncMapUrl = useVariant
+      ? `/api/sync-map/variants/${encodeURIComponent(song.song_id)}/${encodeURIComponent(vkey)}`
+      : `/api/sync-map/${encodeURIComponent(isA ? "track-a" : "track-b")}/${encodeURIComponent(song.song_id)}`;
+    const cacheKey = useVariant ? `var:${song.song_id}:${vkey}` : `${isA ? "track-a" : "track-b"}:${song.song_id}`;
     const xmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
     loadOsmdScore(xmlUrl, syncMapUrl, cacheKey);
 
-    // Also update PDF iframe URL
     const pdfUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_pdf : urls.piano_pdf;
     if (pdfUrl) {
       if (pdfFrame.dataset.src !== pdfUrl) {
@@ -1100,48 +1324,10 @@
       pdfOpenLink.classList.add("hidden");
       pdfLabel.textContent = "無 PDF 檔案";
     }
-
-    const dlItems = useVariant
-      ? [
-          ["⬇ PDF", urls.piano_pdf],
-          ["⬇ MusicXML", urls.piano_musicxml],
-          ["⬇ MIDI", urls.piano_mid],
-          ["⬇ piano.wav", urls.piano_wav],
-          ["⬇ compare.wav", urls.compare_wav],
-          ["⬇ proofread.md", urls.proofread_md],
-        ]
-      : isA
-      ? [
-          ["⬇ PDF", urls.piano_pdf],
-          ["⬇ MusicXML", urls.piano_musicxml],
-          ["⬇ MIDI (譜)", urls.piano_mid],
-          ["⬇ 原始演奏 MIDI", urls.raw_mid],
-          ["⬇ piano.wav", urls.piano_wav],
-          ["⬇ compare.wav", urls.compare_wav],
-          ["⬇ proofread.md", urls.proofread_md],
-        ]
-      : [
-          ["⬇ Piano-Vocal PDF", urls.piano_pdf],
-          ["⬇ Lead Sheet PDF", urls.leadsheet_pdf],
-          ["⬇ Piano MusicXML", urls.piano_musicxml],
-          ["⬇ Lead Sheet MusicXML", urls.leadsheet_musicxml],
-          ["⬇ MIDI", urls.piano_mid],
-          ["⬇ piano.wav", urls.piano_wav],
-          ["⬇ compare.wav", urls.compare_wav],
-          ["⬇ proofread.md", urls.proofread_md],
-        ];
-    downloadBar.innerHTML = dlItems
-      .filter(([, u]) => Boolean(u))
-      .map(
-        ([label, u]) =>
-          `<a class="btn small" href="${u}?download=1">${escapeHtml(label)}</a>`
-      )
-      .join("");
-
     applyPreviewMode();
   }
 
-  refreshBtn.addEventListener("click", loadSongs);
+  refreshBtn?.addEventListener("click", loadSongs);
   loadSongs();
   pollJobs();
 })();

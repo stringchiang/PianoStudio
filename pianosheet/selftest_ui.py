@@ -492,6 +492,56 @@ def _test_8_practice_stems_and_api() -> str:
     return "5 MP3 stems + HTTP 206/download/guards + extract queue + UI mixer PASS"
 
 
+def _test_9_delete_song_and_guards() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        # Create variant dir and uploaded copy
+        v_dir = r_root / "v2-variants" / "demo-song" / "solo_novice__original__f1"
+        v_dir.mkdir(parents=True, exist_ok=True)
+        (v_dir / "report.json").write_text("{}", encoding="utf-8")
+        u_root.mkdir(parents=True, exist_ok=True)
+        (u_root / "demo-song.mp3").write_bytes(b"ID3fake")
+
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+
+        # Verify redesigned UI markup exists
+        html = c.get("/").data
+        for token in (
+            b"drawer-library",
+            b"drawer-upload",
+            b"delete-modal",
+            b"btn-play",
+            b"btn-pause",
+            b"btn-stop",
+            b"download-menu",
+            b"verify-panel",
+            b"sheet-light-btn",
+            b"sheet-dark-btn",
+        ):
+            assert token in html, f"Missing UI token: {token}"
+
+        # Traversal & NUL blocked
+        assert c.delete("/api/songs/..%2Fsecret").status_code in {400, 404}
+        assert c.delete("/api/songs/demo%00song").status_code in {400, 404}
+
+        # Delete existing song -> 200 and cleans all 4 locations
+        r_del = c.delete("/api/songs/demo-song")
+        assert r_del.status_code == 200, r_del.data
+        assert not (r_root / "v2-track-a" / "demo-song").exists()
+        assert not (r_root / "v2-track-b" / "demo-song").exists()
+        assert not (r_root / "v2-variants" / "demo-song").exists()
+        assert not (u_root / "demo-song.mp3").exists()
+        assert c.get("/api/songs").get_json()["songs"] == []
+
+        # Deleting again -> 404
+        assert c.delete("/api/songs/demo-song").status_code == 404
+    return "DELETE song + guards + redesigned UI markup verified"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -502,6 +552,7 @@ def run_self_test() -> int:
         ("6 Variants API & guards", _test_6_variants_api_and_guards),
         ("7 YouTube URL import & queue", _test_7_youtube_url_validation_and_queue),
         ("8 Practice stems & mixer API", _test_8_practice_stems_and_api),
+        ("9 Delete song & redesign markup", _test_9_delete_song_and_guards),
     ]
     passed = 0
     for name, fn in tests:

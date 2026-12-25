@@ -12,6 +12,7 @@ import json
 import mimetypes
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -244,6 +245,40 @@ def _scan_song_stems(song_id: str, results_root: Path) -> dict | None:
         "has_band": bool(meta.get("has_band", "band" in urls)),
         "urls": urls,
     }
+
+
+def delete_song_results(song_id: str, results_root: Path, uploads_root: Path) -> list[str]:
+    """Delete a song's generated results and uploaded copy safely (never touches audio/)."""
+    if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
+        raise ValueError(f"Invalid song_id: {song_id!r}")
+
+    removed: list[str] = []
+    for subdir in ("v2-track-a", "v2-track-b", "v2-variants"):
+        base = (results_root / subdir).resolve()
+        target = (base / song_id).resolve()
+        try:
+            if not target.is_relative_to(base):
+                raise ValueError(f"Unsafe target path: {target}")
+        except AttributeError:
+            if str(base) not in str(target):
+                raise ValueError(f"Unsafe target path: {target}")
+        if target.is_dir():
+            shutil.rmtree(target)
+            removed.append(f"{subdir}/{song_id}")
+
+    u_base = uploads_root.resolve()
+    for ext in ALLOWED_AUDIO_EXTS:
+        cand = (u_base / f"{song_id}{ext}").resolve()
+        try:
+            if not cand.is_relative_to(u_base):
+                raise ValueError(f"Unsafe upload path: {cand}")
+        except AttributeError:
+            if str(u_base) not in str(cand):
+                raise ValueError(f"Unsafe upload path: {cand}")
+        if cand.is_file():
+            cand.unlink()
+            removed.append(f"uploads/{song_id}{ext}")
+    return removed
 
 
 def _existing_urls(track_key: str, song_dir: Path, mapping: dict[str, str]) -> dict[str, str]:
@@ -575,6 +610,14 @@ class JobManager:
         self._queue.put(job_id)
         return dict(job)
 
+    def is_song_active(self, song_id: str) -> bool:
+        with self._lock:
+            return any(
+                self._jobs[jid]["song_id"] == song_id
+                and self._jobs[jid]["status"] in {"queued", "running"}
+                for jid in self._order
+            )
+
     def snapshot(self) -> dict:
         now = time.time()
         with self._lock:
@@ -838,6 +881,26 @@ def create_app(
 
         if method == "GET" and path == "/api/songs":
             return _json_response({"songs": scan_songs(r_root)})
+
+        if method == "DELETE" and path.startswith("/api/songs/"):
+            raw_sid = path[len("/api/songs/") :]
+            if not raw_sid or "/" in raw_sid:
+                return _json_response({"error": "Invalid song_id"}, status=400)
+            song_id = urllib.parse.unquote(raw_sid).strip()
+            if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
+                return _json_response({"error": "Invalid song_id"}, status=400)
+            if jobs.is_song_active(song_id):
+                return _json_response(
+                    {"error": "此曲目正在轉換中，請等待完成後再刪除"},
+                    status=409,
+                )
+            try:
+                removed = delete_song_results(song_id, r_root, u_root)
+            except ValueError as exc:
+                return _json_response({"error": str(exc)}, status=400)
+            if not removed:
+                return _json_response({"error": "找不到該曲目"}, status=404)
+            return _json_response({"deleted": song_id, "removed": removed})
 
         if method == "GET" and path.startswith("/api/sync-map/variants/"):
             rest = path[len("/api/sync-map/variants/") :].split("/")

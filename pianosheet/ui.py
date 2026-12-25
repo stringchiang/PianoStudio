@@ -8,12 +8,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import mimetypes
+import os
 import queue
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -30,6 +33,7 @@ from pianosheet.common import REPO_ROOT
 ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"}
 TRACK_DIR_MAP = {"track-a": "v2-track-a", "track-b": "v2-track-b"}
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
+LYRICS_CJK_STYLE_PATH = Path(__file__).resolve().parent / "lyrics_cjk.mss"
 
 MIME_OVERRIDES = {
     ".pdf": "application/pdf",
@@ -247,13 +251,193 @@ def _scan_song_stems(song_id: str, results_root: Path) -> dict | None:
     }
 
 
+def _is_valid_segment(seg: str) -> bool:
+    return bool(seg) and "\x00" not in seg and "/" not in seg and "\\" not in seg and ".." not in seg
+
+
+def _lyrics_pdf_url(song_id: str, filename: str) -> str:
+    return f"/files/lyrics-pdf/{urllib.parse.quote(song_id)}/{urllib.parse.quote(filename)}"
+
+
+def _safe_lyrics_pdf_path(song_id: str, filename: str, results_root: Path) -> Path | None:
+    if not _is_valid_segment(song_id) or not _is_valid_segment(filename):
+        return None
+    base = (results_root / "v2-lyrics" / song_id / "pdf_cache").resolve()
+    target = (base / filename).resolve()
+    try:
+        if not target.is_relative_to(base):
+            return None
+    except AttributeError:
+        if str(base) not in str(target):
+            return None
+    return target if target.is_file() else None
+
+
+def _prune_old_lyrics_pdfs(pdf_cache_dir: Path, cache_prefix: str, keep_filename: str) -> None:
+    if not pdf_cache_dir.is_dir():
+        return
+    pattern = re.compile(rf"^{re.escape(cache_prefix)}_r\d+_l1\.pdf$")
+    for entry in pdf_cache_dir.iterdir():
+        if entry.is_file() and entry.name != keep_filename and pattern.match(entry.name):
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
+def _read_variant_solo_source(song_id: str, variant_key: str, results_root: Path) -> str | None:
+    rep_path = _safe_variant_path(song_id, variant_key, "report.json", results_root)
+    if rep_path is None:
+        return None
+    try:
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        val = rep.get("solo_source")
+        return str(val) if val else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _read_variant_sync_map(song_id: str, variant_key: str, results_root: Path) -> dict | None:
+    sm_path = _safe_variant_path(song_id, variant_key, "sync_map.json", results_root)
+    if sm_path is None:
+        return None
+    try:
+        return json.loads(sm_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _resolve_xml_view_kind(
+    track_key: str,
+    filename: str,
+    variant_key: str | None = None,
+    solo_source: str | None = None,
+) -> tuple[str | None, str | None]:
+    low = filename.lower()
+    if track_key == "track-b":
+        if low.endswith(".leadsheet.musicxml"):
+            return "b_leadsheet", None
+        if low.endswith(".piano.musicxml"):
+            return "b_piano", None
+    elif track_key == "track-a":
+        if low.endswith(".piano.musicxml"):
+            return "a_piano", None
+    elif track_key == "variants" and variant_key:
+        if variant_key.startswith(("solo_novice__", "solo_beginner__")):
+            return "variant_solo", solo_source
+        if variant_key.startswith(("accomp_", "original__")):
+            return "accomp", None
+    return None, None
+
+
+def _resolve_lyrics_pdf_target(
+    song_id: str,
+    target: str,
+    variant_key: str | None,
+    results_root: Path,
+) -> tuple[Path, str, dict | None, str | None, str] | None:
+    """Resolve (xml_path, view_kind, sync_map, solo_source, cache_prefix) for lyric PDF export."""
+    if target == "b_leadsheet":
+        xml_path = _safe_result_path("track-b", song_id, f"{song_id}.leadsheet.musicxml", results_root)
+        if xml_path is None:
+            return None
+        smap = load_or_synthesize_sync_map("track-b", song_id, results_root)
+        return xml_path, "b_leadsheet", smap, None, "b_leadsheet"
+    if target == "b_piano":
+        xml_path = _safe_result_path("track-b", song_id, f"{song_id}.piano.musicxml", results_root)
+        if xml_path is None:
+            return None
+        smap = load_or_synthesize_sync_map("track-b", song_id, results_root)
+        return xml_path, "b_piano", smap, None, "b_piano"
+    if target == "a_piano":
+        xml_path = _safe_result_path("track-a", song_id, f"{song_id}.piano.musicxml", results_root)
+        if xml_path is None:
+            return None
+        smap = load_or_synthesize_sync_map("track-a", song_id, results_root)
+        return xml_path, "a_piano", smap, None, "a_piano"
+    if target in {"variant", "variant_solo", "accomp"} and variant_key and _is_valid_segment(variant_key):
+        xml_path = _safe_variant_path(song_id, variant_key, f"{song_id}.piano.musicxml", results_root)
+        if xml_path is None:
+            return None
+        solo_source = _read_variant_solo_source(song_id, variant_key, results_root)
+        view_kind, eff_solo = _resolve_xml_view_kind(
+            "variants",
+            xml_path.name,
+            variant_key=variant_key,
+            solo_source=solo_source,
+        )
+        if view_kind is None:
+            view_kind = "variant_solo" if target == "variant_solo" else "accomp"
+            eff_solo = solo_source if view_kind == "variant_solo" else None
+        smap = _read_variant_sync_map(song_id, variant_key, results_root)
+        safe_vkey = re.sub(r"[^A-Za-z0-9_-]+", "_", variant_key)
+        return xml_path, view_kind, smap, eff_solo, f"variant_{safe_vkey}"
+    return None
+
+
+def _serve_musicxml_with_optional_lyrics(
+    req: Request,
+    target: Path,
+    track_key: str,
+    song_id: str,
+    filename: str,
+    results_root: Path,
+    download: bool = False,
+    variant_key: str | None = None,
+) -> Response:
+    if (
+        not download
+        and filename.lower().endswith(".musicxml")
+        and req.args.get("lyrics") == "1"
+    ):
+        from pianosheet.lyrics_align import load_lyrics
+        from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
+
+        try:
+            lyrics_data = load_lyrics(song_id, results_root)
+        except Exception:
+            lyrics_data = None
+        if lyrics_data:
+            solo_source = (
+                _read_variant_solo_source(song_id, variant_key, results_root)
+                if (track_key == "variants" and variant_key)
+                else None
+            )
+            view_kind, eff_solo = _resolve_xml_view_kind(
+                track_key,
+                filename,
+                variant_key=variant_key,
+                solo_source=solo_source,
+            )
+            if view_kind is not None:
+                smap = (
+                    _read_variant_sync_map(song_id, variant_key, results_root)
+                    if (track_key == "variants" and variant_key)
+                    else load_or_synthesize_sync_map(track_key, song_id, results_root)
+                )
+                injected = inject_lyrics_into_musicxml(
+                    target.read_bytes(),
+                    lyrics_data,
+                    view_kind,
+                    sync_map=smap,
+                    solo_source=eff_solo,
+                )
+                return Response(
+                    injected,
+                    status=200,
+                    mimetype="application/xml; charset=utf-8",
+                    headers={"Cache-Control": "no-cache", "Content-Length": str(len(injected))},
+                )
+    return _serve_file(req, target, download=download)
+
+
 def delete_song_results(song_id: str, results_root: Path, uploads_root: Path) -> list[str]:
     """Delete a song's generated results and uploaded copy safely (never touches audio/)."""
     if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
         raise ValueError(f"Invalid song_id: {song_id!r}")
 
     removed: list[str] = []
-    for subdir in ("v2-track-a", "v2-track-b", "v2-variants"):
+    for subdir in ("v2-track-a", "v2-track-b", "v2-variants", "v2-lyrics"):
         base = (results_root / subdir).resolve()
         target = (base / song_id).resolve()
         try:
@@ -406,10 +590,24 @@ def scan_songs(results_root: Path) -> list[dict]:
                 vkey = vdir.name
                 merged[sid]["variants"][vkey] = _build_variant_entry(sid, vkey, rep, vdir)
 
+    from pianosheet.lyrics_align import load_lyrics
+
     for entry in merged.values():
         entry["has_track_a"] = entry["track_a"] is not None
         entry["has_track_b"] = entry["track_b"] is not None
         entry["stems"] = _scan_song_stems(entry["song_id"], results_root)
+        try:
+            lyr = load_lyrics(entry["song_id"], results_root)
+        except Exception:
+            lyr = None
+        if lyr is not None:
+            entry["has_lyrics"] = True
+            entry["lyrics_revision"] = lyr.get("revision")
+            entry["lyrics_grid_source"] = lyr.get("grid_source") or lyr.get("mode")
+        else:
+            entry["has_lyrics"] = False
+            entry["lyrics_revision"] = None
+            entry["lyrics_grid_source"] = None
 
     songs = list(merged.values())
     songs.sort(key=lambda s: (-s["updated_ts"], s["song_id"].lower()))
@@ -489,18 +687,102 @@ class JobManager:
         uploads_root: Path | None = None,
         youtube_downloader: Callable | None = None,
         stems_runner: Callable | None = None,
+        lyrics_aligner: Callable | None = None,
+        lyrics_pdf_renderer: Callable | None = None,
     ) -> None:
         self.results_root = results_root
         self.uploads_root = uploads_root or (results_root / "ui-uploads")
         self.runner = runner or _default_pipeline_runner
         self.youtube_downloader = youtube_downloader
         self.stems_runner = stems_runner
+        self.lyrics_aligner = lyrics_aligner
+        self.lyrics_pdf_renderer = lyrics_pdf_renderer
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._order: list[str] = []
         self._queue: queue.Queue[str] = queue.Queue()
         self._worker = threading.Thread(target=self._loop, daemon=True, name="pianosheet-gpu-worker")
         self._worker.start()
+
+    def enqueue_lyrics_align(
+        self,
+        song_id: str,
+        raw_text: str,
+        source_format: str = "paste",
+        language_hint: str = "auto",
+        device: str = "auto",
+        preserve_locked: bool = True,
+    ) -> dict:
+        job_id = uuid.uuid4().hex[:8]
+        job = {
+            "id": job_id,
+            "source_type": "lyrics_align",
+            "song_id": song_id,
+            "title": song_id,
+            "raw_text": raw_text,
+            "source_format": source_format,
+            "language_hint": language_hint,
+            "device": device,
+            "preserve_locked": preserve_locked,
+            "mode": "lyrics_align",
+            "status": "queued",
+            "stage": "排隊等待歌詞對齊",
+            "logs": [],
+            "error": None,
+            "created_ts": time.time(),
+            "started_ts": None,
+            "finished_ts": None,
+            "elapsed_s": 0.0,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.insert(0, job_id)
+        self._queue.put(job_id)
+        return dict(job)
+
+    def enqueue_lyrics_pdf(
+        self,
+        song_id: str,
+        target: str,
+        variant_key: str | None,
+        xml_path: Path,
+        view_kind: str,
+        sync_map: dict | None,
+        solo_source: str | None,
+        cache_prefix: str,
+        cache_filename: str,
+        revision: int,
+    ) -> dict:
+        job_id = uuid.uuid4().hex[:8]
+        job = {
+            "id": job_id,
+            "source_type": "lyrics_pdf",
+            "song_id": song_id,
+            "title": f"{song_id} ({target})",
+            "target": target,
+            "variant_key": variant_key,
+            "xml_path": str(xml_path),
+            "view_kind": view_kind,
+            "sync_map": sync_map,
+            "solo_source": solo_source,
+            "cache_prefix": cache_prefix,
+            "cache_filename": cache_filename,
+            "revision": revision,
+            "mode": "lyrics_pdf",
+            "status": "queued",
+            "stage": "排隊等待匯出含歌詞 PDF",
+            "logs": [],
+            "error": None,
+            "created_ts": time.time(),
+            "started_ts": None,
+            "finished_ts": None,
+            "elapsed_s": 0.0,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.insert(0, job_id)
+        self._queue.put(job_id)
+        return dict(job)
 
     def enqueue_stems(
         self,
@@ -618,6 +900,15 @@ class JobManager:
                 for jid in self._order
             )
 
+    def is_lyrics_align_active(self, song_id: str) -> bool:
+        with self._lock:
+            return any(
+                self._jobs[jid]["song_id"] == song_id
+                and self._jobs[jid].get("source_type") == "lyrics_align"
+                and self._jobs[jid]["status"] in {"queued", "running"}
+                for jid in self._order
+            )
+
     def snapshot(self) -> dict:
         now = time.time()
         with self._lock:
@@ -651,7 +942,71 @@ class JobManager:
                 self._jobs[job_id]["stage"] = "啟動轉換..."
             t0 = time.perf_counter()
             try:
-                if job.get("source_type") == "stems":
+                if job.get("source_type") == "lyrics_align":
+                    self._log(job_id, f"對齊歌詞（format={job['source_format']}, lang={job['language_hint']}, device={job['device']}）...")
+                    aligner = self.lyrics_aligner
+                    if aligner is None:
+                        from pianosheet.lyrics_align import align_song_lyrics
+
+                        aligner = align_song_lyrics
+                    doc = aligner(
+                        song_id=job["song_id"],
+                        raw_text=job["raw_text"],
+                        results_root=self.results_root,
+                        source_format=job["source_format"],
+                        language_hint=job["language_hint"],
+                        device=job["device"],
+                        log_cb=lambda m: self._log(job_id, m),
+                        preserve_locked=bool(job.get("preserve_locked", True)),
+                    )
+                    self._log(
+                        job_id,
+                        f"歌詞對齊完成：rev={doc.get('revision')} · {len(doc.get('syllables') or [])} syllables",
+                    )
+                elif job.get("source_type") == "lyrics_pdf":
+                    from pianosheet.lyrics_align import load_lyrics
+                    from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
+
+                    self._log(job_id, f"匯出含歌詞 PDF（{job['cache_filename']}）...")
+                    lyrics_data = load_lyrics(job["song_id"], self.results_root)
+                    if not lyrics_data:
+                        raise ValueError(f"找不到 {job['song_id']} 的歌詞資料")
+                    xml_bytes = Path(job["xml_path"]).read_bytes()
+                    injected = inject_lyrics_into_musicxml(
+                        xml_bytes,
+                        lyrics_data,
+                        job["view_kind"],
+                        sync_map=job.get("sync_map"),
+                        solo_source=job.get("solo_source"),
+                    )
+                    pdf_cache_dir = self.results_root / "v2-lyrics" / job["song_id"] / "pdf_cache"
+                    pdf_cache_dir.mkdir(parents=True, exist_ok=True)
+                    final_pdf = pdf_cache_dir / job["cache_filename"]
+                    tmp_pdf = pdf_cache_dir / f".{job['cache_filename']}.tmp.pdf"
+
+                    pdf_renderer = self.lyrics_pdf_renderer
+                    if pdf_renderer is None:
+                        from pianosheet.audio_render import render_pdf
+
+                        pdf_renderer = render_pdf
+
+                    style_p = LYRICS_CJK_STYLE_PATH if LYRICS_CJK_STYLE_PATH.is_file() else None
+                    with tempfile.TemporaryDirectory() as td:
+                        tmp_xml = Path(td) / f"{job['song_id']}.lyrics.musicxml"
+                        tmp_xml.write_bytes(injected)
+                        res = pdf_renderer(tmp_xml, tmp_pdf, timeout_s=300, style_path=style_p)
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        if tmp_pdf.exists():
+                            tmp_pdf.unlink()
+                        raise RuntimeError(f"PDF 匯出失敗：{res.get('error') or res}")
+                    if isinstance(res, dict) and res.get("skipped"):
+                        raise RuntimeError(f"PDF 匯出已跳過：{res['skipped']}")
+                    if not tmp_pdf.is_file():
+                        raise RuntimeError("PDF 匯出失敗：未產生檔案")
+                    os.replace(tmp_pdf, final_pdf)
+                    _prune_old_lyrics_pdfs(pdf_cache_dir, job["cache_prefix"], job["cache_filename"])
+                    self._log(job_id, f"含歌詞 PDF 匯出完成：{final_pdf.name}")
+                elif job.get("source_type") == "stems":
                     self._log(job_id, f"抽取練習分軌（模式={job['sep_mode']}，產生去鋼琴／純人聲／去人聲 MP3）...")
                     sr = self.stems_runner
                     if sr is None:
@@ -825,6 +1180,8 @@ def create_app(
     variant_runner: Callable | None = None,
     youtube_downloader: Callable | None = None,
     stems_runner: Callable | None = None,
+    lyrics_aligner: Callable | None = None,
+    lyrics_pdf_renderer: Callable | None = None,
 ) -> Callable:
     """Create the PianoSheet Studio WSGI application."""
     r_root = (results_root or (REPO_ROOT / "results")).resolve()
@@ -836,8 +1193,11 @@ def create_app(
         uploads_root=u_root,
         youtube_downloader=youtube_downloader,
         stems_runner=stems_runner,
+        lyrics_aligner=lyrics_aligner,
+        lyrics_pdf_renderer=lyrics_pdf_renderer,
     )
     variant_lock = threading.Lock()
+    lyrics_lock = threading.Lock()
     v_runner = variant_runner
 
     def _run_variant(song_id: str, profile: str, key_mode: str, fingering: bool | None, force: bool) -> dict:
@@ -876,7 +1236,13 @@ def create_app(
 
         if method == "GET" and path.startswith("/static/"):
             name = path[len("/static/") :]
-            if name not in {"style.css", "app.js", "piano_roll.js", "opensheetmusicdisplay.min.js"}:
+            if name not in {
+                "style.css",
+                "app.js",
+                "piano_roll.js",
+                "lyrics_ui.js",
+                "opensheetmusicdisplay.min.js",
+            }:
                 return Response("Not found", status=404)
             target = STATIC_DIR / name
             if not target.is_file():
@@ -1103,6 +1469,196 @@ def create_app(
             )
             return _json_response({"jobs": [job]}, status=202)
 
+        if method == "POST" and path == "/api/lyrics/align":
+            try:
+                payload = req.get_json(force=True, silent=False) or {}
+            except Exception:
+                return _json_response({"error": "Invalid JSON body"}, status=400)
+            song_id = str(payload.get("song_id") or "").strip()
+            raw_text = str(payload.get("raw_text") or "")
+            source_format = str(payload.get("source_format") or "paste").strip() or "paste"
+            language_hint = str(payload.get("language_hint") or "auto").strip() or "auto"
+            device = str(payload.get("device") or "auto").strip() or "auto"
+            preserve_locked = bool(payload.get("preserve_locked", True))
+            if not _is_valid_segment(song_id):
+                return _json_response({"error": f"Invalid song_id: {song_id!r}"}, status=400)
+            if not raw_text.strip():
+                return _json_response({"error": "請輸入歌詞內容"}, status=400)
+            job = jobs.enqueue_lyrics_align(
+                song_id=song_id,
+                raw_text=raw_text,
+                source_format=source_format,
+                language_hint=language_hint,
+                device=device,
+                preserve_locked=preserve_locked,
+            )
+            return _json_response({"job": job, "jobs": [job]}, status=202)
+
+        if method == "POST" and path == "/api/lyrics/render-pdf":
+            from pianosheet.lyrics_align import load_lyrics
+
+            try:
+                payload = req.get_json(force=True, silent=False) or {}
+            except Exception:
+                return _json_response({"error": "Invalid JSON body"}, status=400)
+            song_id = str(payload.get("song_id") or "").strip()
+            target = str(payload.get("target") or "").strip()
+            variant_key_raw = payload.get("variant_key")
+            variant_key = str(variant_key_raw).strip() if variant_key_raw is not None else None
+            if variant_key == "":
+                variant_key = None
+            if not _is_valid_segment(song_id):
+                return _json_response({"error": f"Invalid song_id: {song_id!r}"}, status=400)
+            if not target:
+                return _json_response({"error": "Missing target"}, status=400)
+
+            try:
+                lyrics_data = load_lyrics(song_id, r_root)
+            except Exception as exc:
+                return _json_response({"error": str(exc)}, status=500)
+            if not lyrics_data:
+                return _json_response({"error": "找不到該曲目的歌詞資料"}, status=404)
+
+            resolved = _resolve_lyrics_pdf_target(song_id, target, variant_key, r_root)
+            if resolved is None:
+                return _json_response({"error": "找不到對應的 MusicXML 樂譜檔案"}, status=404)
+            xml_path, view_kind, smap, solo_source, cache_prefix = resolved
+            rev = int(lyrics_data.get("revision") or 1)
+            cache_filename = f"{cache_prefix}_r{rev}_l1.pdf"
+            cached_path = _safe_lyrics_pdf_path(song_id, cache_filename, r_root)
+            if cached_path is not None and cached_path.stat().st_size > 0:
+                return _json_response(
+                    {
+                        "ready": True,
+                        "url": _lyrics_pdf_url(song_id, cache_filename),
+                        "filename": cache_filename,
+                        "revision": rev,
+                    },
+                    status=200,
+                )
+
+            job = jobs.enqueue_lyrics_pdf(
+                song_id=song_id,
+                target=target,
+                variant_key=variant_key,
+                xml_path=xml_path,
+                view_kind=view_kind,
+                sync_map=smap,
+                solo_source=solo_source,
+                cache_prefix=cache_prefix,
+                cache_filename=cache_filename,
+                revision=rev,
+            )
+            return _json_response(
+                {
+                    "ready": False,
+                    "job_id": job["id"],
+                    "url": _lyrics_pdf_url(song_id, cache_filename),
+                    "filename": cache_filename,
+                    "revision": rev,
+                },
+                status=202,
+            )
+
+        if path.startswith("/api/lyrics/"):
+            raw_sid = path[len("/api/lyrics/") :]
+            if not raw_sid or "/" in raw_sid:
+                return _json_response({"error": "Invalid song_id"}, status=400)
+            song_id = urllib.parse.unquote(raw_sid).strip()
+            if not _is_valid_segment(song_id):
+                return _json_response({"error": "Invalid song_id"}, status=400)
+
+            from pianosheet.lyrics_align import load_lyrics, recompute_cue_phrases, save_lyrics_atomic
+
+            if method == "GET":
+                try:
+                    data = load_lyrics(song_id, r_root)
+                except Exception as exc:
+                    return _json_response({"error": str(exc)}, status=500)
+                if data is None:
+                    return _json_response({"exists": False})
+                return _json_response(data)
+
+            if method == "PUT":
+                try:
+                    payload = req.get_json(force=True, silent=False) or {}
+                except Exception:
+                    return _json_response({"error": "Invalid JSON body"}, status=400)
+                if "base_revision" not in payload or payload["base_revision"] is None:
+                    return _json_response({"error": "Missing base_revision"}, status=400)
+                try:
+                    base_rev = int(payload["base_revision"])
+                except (TypeError, ValueError):
+                    return _json_response({"error": "Invalid base_revision"}, status=400)
+
+                with lyrics_lock:
+                    if jobs.is_lyrics_align_active(song_id):
+                        return _json_response(
+                            {"error": "歌詞對齊工作進行中，請等待完成後再儲存"},
+                            status=409,
+                        )
+                    try:
+                        current = load_lyrics(song_id, r_root)
+                    except Exception as exc:
+                        return _json_response({"error": str(exc)}, status=500)
+                    if current is None:
+                        return _json_response({"error": "找不到該曲目的歌詞資料"}, status=404)
+                    cur_rev = int(current.get("revision") or 0)
+                    if cur_rev != base_rev:
+                        return _json_response(
+                            {
+                                "error": "歌詞版本已更新，請重新載入後再儲存",
+                                "current_revision": cur_rev,
+                            },
+                            status=409,
+                        )
+                    updated = dict(current)
+                    for k, v in payload.items():
+                        if k in {"base_revision", "revision", "song_id", "version", "cue_phrases", "exists"}:
+                            continue
+                        updated[k] = v
+                    updated["song_id"] = song_id
+                    updated["version"] = int(current.get("version") or 1)
+                    updated["revision"] = cur_rev + 1
+                    updated["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    updated["cue_phrases"] = recompute_cue_phrases(updated)
+                    save_lyrics_atomic(song_id, updated, r_root)
+                return _json_response(updated, status=200)
+
+            if method == "DELETE":
+                with lyrics_lock:
+                    if jobs.is_lyrics_align_active(song_id):
+                        return _json_response(
+                            {"error": "歌詞對齊工作進行中，請等待完成後再刪除"},
+                            status=409,
+                        )
+                    base = (r_root / "v2-lyrics").resolve()
+                    target_dir = (base / song_id).resolve()
+                    try:
+                        if not target_dir.is_relative_to(base):
+                            return _json_response({"error": "Invalid song_id"}, status=400)
+                    except AttributeError:
+                        if str(base) not in str(target_dir):
+                            return _json_response({"error": "Invalid song_id"}, status=400)
+                    if not target_dir.is_dir():
+                        return _json_response({"error": "找不到該曲目的歌詞資料"}, status=404)
+                    shutil.rmtree(target_dir)
+                return _json_response({"deleted": song_id}, status=200)
+
+            return _json_response({"error": "Method not allowed"}, status=405)
+
+        if method == "GET" and path.startswith("/files/lyrics-pdf/"):
+            rest = path[len("/files/lyrics-pdf/") :].split("/")
+            if len(rest) != 2:
+                return Response("Bad file path", status=400)
+            song_id = urllib.parse.unquote(rest[0])
+            filename = urllib.parse.unquote(rest[1])
+            target = _safe_lyrics_pdf_path(song_id, filename, r_root)
+            if target is None:
+                return Response("Not found", status=404)
+            download = req.args.get("download") in {"1", "true"}
+            return _serve_file(req, target, download=download)
+
         if method == "GET" and path.startswith("/files/stems/"):
             rest = path[len("/files/stems/") :].split("/")
             if len(rest) != 2:
@@ -1126,7 +1682,16 @@ def create_app(
             if target is None:
                 return Response("Not found", status=404)
             download = req.args.get("download") in {"1", "true"}
-            return _serve_file(req, target, download=download)
+            return _serve_musicxml_with_optional_lyrics(
+                req,
+                target,
+                track_key="variants",
+                song_id=song_id,
+                filename=filename,
+                results_root=r_root,
+                download=download,
+                variant_key=variant_key,
+            )
 
         if method == "GET" and path.startswith("/files/"):
             rest = path[len("/files/") :].split("/")
@@ -1139,7 +1704,15 @@ def create_app(
             if target is None:
                 return Response("Not found", status=404)
             download = req.args.get("download") in {"1", "true"}
-            return _serve_file(req, target, download=download)
+            return _serve_musicxml_with_optional_lyrics(
+                req,
+                target,
+                track_key=track_key,
+                song_id=song_id,
+                filename=filename,
+                results_root=r_root,
+                download=download,
+            )
 
         return Response("Not found", status=404)
 

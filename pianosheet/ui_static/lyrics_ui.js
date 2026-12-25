@@ -124,13 +124,12 @@
   }
 
   function isMelodyBearingView(viewMeta) {
+    if (getGridSource(currentLyrics) !== "track_b") return false;
     const vk = viewMeta?.viewKey || ctx?.getActiveViewKey?.() || "";
     if (vk === "b_leadsheet" || vk === "b_piano") return true;
     if (vk === "variant_solo") {
-      const song = currentSong || ctx?.getActiveSong?.();
       const vInfo = viewMeta?.variantInfo || ctx?.getVariantInfo?.();
-      if (vInfo?.solo_source === "track_b_vocal") return true;
-      if (song && !song.has_track_a && song.has_track_b) return true;
+      return vInfo?.solo_source === "track_b_vocal";
     }
     return false;
   }
@@ -170,7 +169,7 @@
       drawerStatus.textContent = "尚未對齊歌詞";
     } else {
       const gs = getGridSource(currentLyrics);
-      const gsLabel = gs === "track_b" ? "Track B" : gs === "track_a" ? "Track A" : gs || "未知";
+      const gsLabel = gs === "track_b" ? "Track B" : gs.startsWith("track_a") ? "Track A" : gs || "未知";
       drawerStatus.textContent = `rev ${currentLyrics.revision || 1} · ${gsLabel}${dirty ? " · 未儲存" : ""}`;
     }
 
@@ -203,7 +202,7 @@
       const showUpgrade =
         Boolean(currentSong?.has_track_b) &&
         Boolean(currentLyrics) &&
-        getGridSource(currentLyrics) === "track_a";
+        getGridSource(currentLyrics).startsWith("track_a");
       upgradeBanner.classList.toggle("hidden", !showUpgrade);
     }
   }
@@ -759,16 +758,49 @@
     else closePopover();
   }
 
-  function shiftActiveSyllable(deltaSlot) {
+  function measureIndexForSlotOn(slotOn) {
+    const ms = ctx?.getCurrentSyncMap?.()?.measures;
+    if (!Array.isArray(ms) || !ms.length) return null;
+    const wn = Number(slotOn) / 16.0;
+    for (let i = 0; i < ms.length; i++) {
+      const m = ms[i];
+      const s = Number(m.score_start_wn ?? m.active_start_wn);
+      const e = Number(m.score_end_wn ?? m.active_end_wn);
+      if (Number.isFinite(s) && Number.isFinite(e) && wn >= s - 1e-6 && wn < e - 1e-6) {
+        return Number(m.index ?? i);
+      }
+    }
+    const last = ms[ms.length - 1];
+    return Number(last.index ?? ms.length - 1);
+  }
+
+  async function shiftActiveSyllable(deltaSlot) {
     if (!popoverSyllableId || !currentLyrics || alignBusy) return;
     const viewMeta = { viewKey: ctx?.getActiveViewKey?.(), variantInfo: ctx?.getVariantInfo?.() };
     if (!canShiftInView(viewMeta)) return;
     const sy = getSyllables().find((s) => s.id === popoverSyllableId);
     if (!sy) return;
-    sy.slot_on = Math.max(0, Number(sy.slot_on || 0) + deltaSlot);
+    const prev = {
+      slot_on: sy.slot_on,
+      measure_index: sy.measure_index,
+      edited: sy.edited,
+    };
+    const nextSlot = Math.max(0, Number(sy.slot_on || 0) + deltaSlot);
+    sy.slot_on = nextSlot;
+    const nextMeasure = measureIndexForSlotOn(nextSlot);
+    if (nextMeasure != null && Number.isFinite(nextMeasure)) {
+      sy.measure_index = nextMeasure;
+    }
     sy.edited = true;
     setDirty(true);
-    saveLyricsChanges({ reloadAfter: true });
+    const ok = await saveLyricsChanges({ reloadAfter: true });
+    if (!ok) {
+      sy.slot_on = prev.slot_on;
+      sy.measure_index = prev.measure_index;
+      sy.edited = prev.edited;
+      if (popTitle) popTitle.textContent = `m.${(sy.measure_index ?? 0) + 1}`;
+      setDirty(false);
+    }
   }
 
   function onOsmdRendered(osmdContainer, viewMeta) {
@@ -1231,29 +1263,44 @@
       if (m) playVocalsSnippet(m.audio_start_s, m.audio_end_s);
       else playVocalsSnippet(sy.start_s ?? 0, (sy.end_s ?? (sy.start_s ?? 0) + 2));
     });
-    popLockBtn?.addEventListener("click", () => {
+    popLockBtn?.addEventListener("click", async () => {
       if (alignBusy) return;
       const sy = getSyllables().find((s) => s.id === popoverSyllableId);
       if (!sy) return;
-      sy.locked = !sy.locked;
+      const prevLocked = Boolean(sy.locked);
+      sy.locked = !prevLocked;
       popLockBtn.textContent = sy.locked ? "🔒 已鎖定" : "🔓 鎖定";
       popLockBtn.classList.toggle("active", Boolean(sy.locked));
       setDirty(true);
-      saveLyricsChanges({ reloadAfter: false });
+      const ok = await saveLyricsChanges({ reloadAfter: false });
+      if (!ok) {
+        sy.locked = prevLocked;
+        popLockBtn.textContent = prevLocked ? "🔒 已鎖定" : "🔓 鎖定";
+        popLockBtn.classList.toggle("active", prevLocked);
+        setDirty(false);
+      }
     });
     popLeftBtn?.addEventListener("click", () => shiftActiveSyllable(-1));
     popRightBtn?.addEventListener("click", () => shiftActiveSyllable(1));
-    popExtendBtn?.addEventListener("click", () => {
+    popExtendBtn?.addEventListener("click", async () => {
       if (alignBusy) return;
       const viewMeta = { viewKey: ctx?.getActiveViewKey?.(), variantInfo: ctx?.getVariantInfo?.() };
       if (!canShiftInView(viewMeta)) return;
       const sy = getSyllables().find((s) => s.id === popoverSyllableId);
       if (!sy) return;
-      sy.extend = !sy.extend;
+      const prevExtend = Boolean(sy.extend);
+      const prevEdited = sy.edited;
+      sy.extend = !prevExtend;
       sy.edited = true;
       popExtendBtn.classList.toggle("active", Boolean(sy.extend));
       setDirty(true);
-      saveLyricsChanges({ reloadAfter: true });
+      const ok = await saveLyricsChanges({ reloadAfter: true });
+      if (!ok) {
+        sy.extend = prevExtend;
+        sy.edited = prevEdited;
+        popExtendBtn.classList.toggle("active", prevExtend);
+        setDirty(false);
+      }
     });
     popInput?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {

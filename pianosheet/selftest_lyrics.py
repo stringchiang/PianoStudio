@@ -514,16 +514,21 @@ def _test_6_orchestrator_mock_worker_and_lock_merge() -> str:
         p1 = lyrics_path(tb_id, results_root)
         assert p1.is_file() and load_lyrics(tb_id, results_root) is not None
         assert out1["version"] == 1 and out1["revision"] == 1
-        assert out1["mode"] == "track_b"
+        assert out1["grid_source"] == "track_b"
+        assert out1["raw_text"] == raw_lyrics
         assert len(out1["stanzas"]) == 2
         assert len(out1["cue_phrases"]) == 2
         assert recompute_cue_phrases(out1) == out1["cue_phrases"]
+        for st in out1["stanzas"]:
+            for req in ("audio_start_s", "audio_end_s", "measure_start", "measure_end", "is_unmatched", "confidence", "line_ids"):
+                assert req in st, f"Missing stanza field {req} in {st}"
         for sy in out1["syllables"]:
             for forbidden in ("note_index", "extend_to_slot", "beat_slot"):
                 assert forbidden not in sy, f"Forbidden key {forbidden} in {sy}"
-            for req in ("start_s", "end_s", "slot_on", "extend", "measure_index"):
+            for req in ("start_s", "end_s", "slot_on", "extend", "measure_index", "edited"):
                 assert req in sy, f"Missing {req} in {sy}"
             assert isinstance(sy["extend"], bool), sy
+            assert sy["edited"] is False, sy
 
         # 3. Stanza-level lock preserved across re-align (revision == 2)
         out1["stanzas"][0]["locked"] = True
@@ -564,6 +569,84 @@ def _test_6_orchestrator_mock_worker_and_lock_merge() -> str:
         st1_syl_after = next(s for s in out3["syllables"] if s["stanza_id"] == second_st_id)
         assert abs(st1_syl_after["start_s"] - pinned_st1_start) < 1e-6, (st1_syl_after, pinned_st1_start)
 
+        # 5. Auto-repeat + UNMATCHED span preservation and unique IDs across lock merge
+        def _repeat_unmatched_worker(request_payload: dict) -> dict:
+            stanzas_req = request_payload["stanzas"]
+            spans = []
+            aligned_syls = []
+            t = 0.05
+            # Span 0: stanza 0, Span 1: stanza 1, Span 2: stanza 1 (auto-repeat), Span 3: UNMATCHED
+            plan = [
+                (0, 0, False, False),
+                (1, 1, False, False),
+                (2, 1, True, False),
+                (3, None, False, True),
+            ]
+            for span_idx, st_idx, is_rep, is_unm in plan:
+                st_start = t
+                if st_idx is not None:
+                    st = stanzas_req[st_idx]
+                    for ln in st["lines"]:
+                        for tok in ln["tokens"]:
+                            aligned_syls.append(
+                                {
+                                    "span_idx": span_idx,
+                                    "stanza_idx": st["source_idx"],
+                                    "line_id": ln["id"],
+                                    "text": tok["surface"],
+                                    "align_token": tok["align_token"],
+                                    "syllabic": tok["syllabic"],
+                                    "lang": tok["lang"],
+                                    "start_s": round(t, 4),
+                                    "end_s": round(t + 0.3, 4),
+                                    "confidence": 0.9,
+                                }
+                            )
+                            t += 0.35
+                else:
+                    t += 0.5
+                spans.append(
+                    {
+                        "span_idx": span_idx,
+                        "stanza_idx": st_idx,
+                        "seg_start": span_idx,
+                        "seg_end": span_idx + 1,
+                        "start_s": round(st_start, 4),
+                        "end_s": round(t - 0.05, 4),
+                        "score": 0.1 if is_unm else 0.9,
+                        "is_auto_repeat": is_rep,
+                        "is_unmatched": is_unm,
+                    }
+                )
+            return {"device_used": "cpu", "spans": spans, "syllables": aligned_syls}
+
+        out_rep = align_song_lyrics(
+            tb_id,
+            raw_lyrics,
+            results_root,
+            worker_cmd_override=_repeat_unmatched_worker,
+            preserve_locked=True,
+        )
+        assert len(out_rep["stanzas"]) == 4, out_rep["stanzas"]
+        assert out_rep["stanzas"][2]["is_auto_repeat"] is True, out_rep["stanzas"][2]
+        assert out_rep["stanzas"][3]["is_unmatched"] is True and out_rep["stanzas"][3]["source_idx"] is None, out_rep["stanzas"][3]
+        st_ids = [st["id"] for st in out_rep["stanzas"]]
+        ln_ids = [ln["id"] for ln in out_rep["lines"]]
+        sy_ids = [sy["id"] for sy in out_rep["syllables"]]
+        assert len(st_ids) == len(set(st_ids)), f"Duplicate stanza IDs: {st_ids}"
+        assert len(ln_ids) == len(set(ln_ids)), f"Duplicate line IDs: {ln_ids}"
+        assert len(sy_ids) == len(set(sy_ids)), f"Duplicate syllable IDs: {sy_ids}"
+        assert len(out_rep["syllables"]) == 6, f"Expected 6 syllables (2+2+2+0), got {len(out_rep['syllables'])}"
+        # Verify line_ids reference valid lines and syllable_ids reference valid syllables
+        ln_id_set = set(ln_ids)
+        sy_id_set = set(sy_ids)
+        for st in out_rep["stanzas"]:
+            for lid in st["line_ids"]:
+                assert lid in ln_id_set, (st["id"], lid)
+        for ln in out_rep["lines"]:
+            for sid in ln["syllable_ids"]:
+                assert sid in sy_id_set, (ln["id"], sid)
+
         # --- Track A VAD fallback fixture ---
         ta_id = "song_ta"
         ta_stems = results_root / "v2-track-a" / ta_id / "stems"
@@ -580,7 +663,7 @@ def _test_6_orchestrator_mock_worker_and_lock_merge() -> str:
             worker_cmd_override=_make_mock_worker(0.0),
         )
         assert out_ta["version"] == 1 and out_ta["revision"] == 1
-        assert out_ta["mode"] == "track_a_vad"
+        assert out_ta["grid_source"] == "track_a_vad"
         assert len(out_ta["syllables"]) == 4
         for sy in out_ta["syllables"]:
             for forbidden in ("note_index", "extend_to_slot", "beat_slot"):

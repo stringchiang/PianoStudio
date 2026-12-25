@@ -228,6 +228,7 @@ def _align_span_syllables(
     span_lp: np.ndarray,
     span_start_frame: int,
     frame_dur_s: float,
+    span_idx: int,
     stanza_idx: int,
     stanza: dict,
     char_to_id: dict[str, int],
@@ -254,6 +255,7 @@ def _align_span_syllables(
             out_fb.append(
                 {
                     **meta,
+                    "span_idx": span_idx,
                     "stanza_idx": stanza_idx,
                     "start_s": round(s_s, 4),
                     "end_s": round(e_s, 4),
@@ -274,6 +276,7 @@ def _align_span_syllables(
         return [
             {
                 **meta,
+                "span_idx": span_idx,
                 "stanza_idx": stanza_idx,
                 "start_s": round(span_start_s + idx * step, 4),
                 "end_s": round(span_start_s + (idx + 1) * step, 4),
@@ -291,6 +294,7 @@ def _align_span_syllables(
         syllables.append(
             {
                 **meta,
+                "span_idx": span_idx,
                 "stanza_idx": stanza_idx,
                 "start_s": round(st_f * frame_dur_s, 4),
                 "end_s": round(max(st_f + 1, en_f) * frame_dur_s, 4),
@@ -327,6 +331,12 @@ def run_worker_request(request: dict) -> dict:
 
     n_seg = len(segments)
     n_st = len(stanzas)
+    stanzas_by_source: dict[int, dict] = {}
+    source_idx_list: list[int] = []
+    for i, st in enumerate(stanzas):
+        src_idx = int(st.get("source_idx", i))
+        stanzas_by_source[src_idx] = st
+        source_idx_list.append(src_idx)
     stanza_targets = [_build_stanza_char_targets(st, char_to_id)[0] for st in stanzas]
 
     seg_scores = np.full((n_seg, n_st), -10.0, dtype=np.float64)
@@ -350,20 +360,23 @@ def run_worker_request(request: dict) -> dict:
 
     out_spans: list[dict] = []
     out_syllables: list[dict] = []
-    for sp in discovered:
+    for span_idx, sp in enumerate(discovered):
         seg_a = int(sp["seg_start"])
         seg_b = int(sp["seg_end"])
         start_f = segments[seg_a][0]
         end_f = segments[seg_b - 1][1]
-        st_idx = sp["stanza_idx"]
+        raw_st_idx = sp["stanza_idx"]
+        src_st_idx = source_idx_list[int(raw_st_idx)] if raw_st_idx is not None else None
         out_spans.append(
             {
                 **sp,
+                "span_idx": span_idx,
+                "stanza_idx": src_st_idx,
                 "start_s": round(start_f * frame_dur_s, 4),
                 "end_s": round(end_f * frame_dur_s, 4),
             }
         )
-        if st_idx is None:
+        if src_st_idx is None:
             continue
         span_lp = emissions[start_f:end_f]
         out_syllables.extend(
@@ -371,8 +384,9 @@ def run_worker_request(request: dict) -> dict:
                 span_lp=span_lp,
                 span_start_frame=start_f,
                 frame_dur_s=frame_dur_s,
-                stanza_idx=int(st_idx),
-                stanza=stanzas[int(st_idx)],
+                span_idx=span_idx,
+                stanza_idx=src_st_idx,
+                stanza=stanzas_by_source[src_st_idx],
                 char_to_id=char_to_id,
                 torch_mod=torch,
                 forced_align_fn=forced_align,

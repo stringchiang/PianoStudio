@@ -15,7 +15,6 @@ Single injection path shared by OSMD viewer rendering and MuseScore PDF exports:
 """
 from __future__ import annotations
 
-import math
 import xml.etree.ElementTree as ET
 
 from pianosheet.common import SLOTS_PER_BEAT
@@ -426,6 +425,40 @@ def _inject_cue_directions(
             measure_el.insert(insert_pos + offset, dir_el)
 
 
+def _is_cjk_char(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x30FF  # Hiragana / Katakana
+        or 0x3400 <= cp <= 0x4DBF  # CJK Ext A
+        or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
+        or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
+        or 0xF900 <= cp <= 0xFAFF  # CJK Compatibility Ideographs
+    )
+
+
+def _join_syllable_texts(sy_list: list[dict]) -> str:
+    parts: list[str] = []
+    for i, sy in enumerate(sy_list):
+        txt = str(sy.get("text", ""))
+        if not txt:
+            continue
+        if i > 0 and parts:
+            prev_sy = sy_list[i - 1]
+            prev_txt = parts[-1]
+            prev_syllabic = str(prev_sy.get("syllabic", "")).lower()
+            no_space = (
+                prev_syllabic in {"begin", "middle"}
+                or prev_txt.endswith("-")
+                or (_is_cjk_char(prev_txt[-1]) and _is_cjk_char(txt[0]))
+            )
+            if not no_space:
+                parts.append(" ")
+        parts.append(txt)
+    return "".join(parts).strip()
+
+
 def _derive_cues_from_syllables(lyrics_data: dict) -> list[dict]:
     cues = list(lyrics_data.get("cue_phrases") or [])
     if cues:
@@ -443,7 +476,7 @@ def _derive_cues_from_syllables(lyrics_data: dict) -> list[dict]:
                 "slot_on": int(sy_list[0].get("slot_on", 0)),
                 "start_s": float(sy_list[0].get("start_s", 0.0)),
                 "end_s": float(sy_list[-1].get("end_s", 0.0)),
-                "text": " ".join(str(s.get("text", "")) for s in sy_list).strip(),
+                "text": _join_syllable_texts(sy_list),
             }
         )
     return out
@@ -472,7 +505,7 @@ def inject_lyrics_into_musicxml(
 
     _strip_existing_lyrics_and_cues(root)
 
-    grid_source = str(lyrics_data.get("grid_source") or lyrics_data.get("mode") or "track_b")
+    grid_source = str(lyrics_data.get("grid_source") or lyrics_data.get("mode") or "track_a_vad")
     use_lyric_tags = (
         grid_source == "track_b"
         and (

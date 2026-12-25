@@ -841,7 +841,6 @@ audio { width: 100%; height: 32px; }
 .osmd-lyric-editable:hover { fill: #0284c7 !important; text-decoration: underline; }
 .osmd-lyric-node.lyric-low-conf {
   fill: #d97706 !important;
-  background: rgba(251, 191, 36, 0.18);
 }
 .osmd-lyric-node.lyric-active {
   fill: #0284c7 !important;

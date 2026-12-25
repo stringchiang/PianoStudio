@@ -1415,7 +1415,7 @@
   }
 
   function pdfTargetForView(viewKey, isA, useVariant) {
-    if (useVariant) return "variant_piano";
+    if (useVariant) return "variant";
     if (viewKey === "b_leadsheet") return "b_leadsheet";
     if (isA) return "a_piano";
     return "b_piano";
@@ -1424,8 +1424,9 @@
   function triggerAsyncPdfDownload(song, target, variantKey) {
     window.LyricsUI?.requestPdfWithLyrics?.(song, target, variantKey, {
       onReady: (url) => {
+        const sep = url.includes("?") ? "&" : "?";
         const a = document.createElement("a");
-        a.href = `${url}?download=1`;
+        a.href = `${url}${sep}download=1`;
         a.download = "";
         document.body.appendChild(a);
         a.click();
@@ -1440,7 +1441,7 @@
     const useLyricsPdf = Boolean(showLyrics && song?.has_lyrics);
     const scoreItems = useVariant
       ? [
-          ["📄 下載 PDF 琴譜", urls.piano_pdf, "variant_piano", variantKey],
+          ["📄 下載 PDF 琴譜", urls.piano_pdf, "variant", variantKey],
           ["🎼 下載 MusicXML", appendLyricsQuery(urls.piano_musicxml)],
           ["🎹 下載 MIDI", urls.piano_mid],
           ["📝 校對報告 (proofread.md)", urls.proofread_md],

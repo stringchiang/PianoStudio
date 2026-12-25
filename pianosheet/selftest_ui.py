@@ -749,14 +749,42 @@ def _test_9_lyrics_api_concurrency_and_cleanup() -> str:
                 break
             time.sleep(0.05)
 
-        # 5. MusicXML ?lyrics=0 is byte-identical; ?lyrics=1 contains <lyric>
+        # 5. MusicXML ?lyrics=0 is byte-identical; ?lyrics=1 contains <lyric> (both inline and download=1)
         r_xml0 = c.get("/files/track-b/demo-song/demo-song.leadsheet.musicxml?lyrics=0")
         assert r_xml0.status_code == 200
         assert r_xml0.data == base_leadsheet_xml, "base XML was modified on ?lyrics=0"
 
+        r_xml0_dl = c.get("/files/track-b/demo-song/demo-song.leadsheet.musicxml?lyrics=0&download=1")
+        assert r_xml0_dl.status_code == 200
+        assert r_xml0_dl.data == base_leadsheet_xml, "base XML was modified on ?lyrics=0&download=1"
+
         r_xml1 = c.get("/files/track-b/demo-song/demo-song.leadsheet.musicxml?lyrics=1")
         assert r_xml1.status_code == 200
         assert b"<lyric" in r_xml1.data, r_xml1.data
+
+        r_xml1_dl = c.get("/files/track-b/demo-song/demo-song.leadsheet.musicxml?lyrics=1&download=1")
+        assert r_xml1_dl.status_code == 200
+        assert b"<lyric" in r_xml1_dl.data, r_xml1_dl.data
+        assert "attachment" in (r_xml1_dl.headers.get("Content-Disposition") or ""), r_xml1_dl.headers
+
+        # 5b. Variant PDF render accepts both "variant" and "variant_piano"
+        v_key = "solo_novice__original__f1"
+        v_dir = r_root / "v2-variants" / "demo-song" / v_key
+        v_dir.mkdir(parents=True, exist_ok=True)
+        (v_dir / "demo-song.piano.musicxml").write_bytes(base_leadsheet_xml)
+        (v_dir / "report.json").write_text(json.dumps({"solo_source": "track_b_vocal"}), encoding="utf-8")
+        for vt in ("variant", "variant_piano"):
+            r_vp = c.post(
+                "/api/lyrics/render-pdf",
+                json={"song_id": "demo-song", "target": vt, "variant_key": v_key},
+            )
+            assert r_vp.status_code in {200, 202}, (vt, r_vp.status_code, r_vp.data)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                jobs = c.get("/api/jobs").get_json()["jobs"]
+                if not any(j["status"] in {"queued", "running"} for j in jobs):
+                    break
+                time.sleep(0.05)
 
         # 6. Async PDF render: 202 uncached -> done -> 200 cached + traversal guard
         r_pdf1 = c.post(

@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 from datetime import datetime, timezone
 import json
 import mimetypes
@@ -273,12 +274,15 @@ def _safe_lyrics_pdf_path(song_id: str, filename: str, results_root: Path) -> Pa
     return target if target.is_file() else None
 
 
-def _prune_old_lyrics_pdfs(pdf_cache_dir: Path, cache_prefix: str, keep_filename: str) -> None:
+def _prune_old_lyrics_pdfs(pdf_cache_dir: Path, cache_prefix: str, keep_rev: int) -> None:
     if not pdf_cache_dir.is_dir():
         return
-    pattern = re.compile(rf"^{re.escape(cache_prefix)}_r\d+_l1\.pdf$")
+    pattern = re.compile(rf"^{re.escape(cache_prefix)}_r(\d+)_l1\.pdf$")
     for entry in pdf_cache_dir.iterdir():
-        if entry.is_file() and entry.name != keep_filename and pattern.match(entry.name):
+        if not entry.is_file():
+            continue
+        m = pattern.match(entry.name)
+        if m and int(m.group(1)) < keep_rev:
             try:
                 entry.unlink()
             except OSError:
@@ -355,7 +359,7 @@ def _resolve_lyrics_pdf_target(
             return None
         smap = load_or_synthesize_sync_map("track-a", song_id, results_root)
         return xml_path, "a_piano", smap, None, "a_piano"
-    if target in {"variant", "variant_solo", "accomp"} and variant_key and _is_valid_segment(variant_key):
+    if target in {"variant", "variant_piano", "variant_solo", "accomp"} and variant_key and _is_valid_segment(variant_key):
         xml_path = _safe_variant_path(song_id, variant_key, f"{song_id}.piano.musicxml", results_root)
         if xml_path is None:
             return None
@@ -375,6 +379,12 @@ def _resolve_lyrics_pdf_target(
     return None
 
 
+def _content_disposition_attachment(filename: str) -> str:
+    ascii_fallback = filename.encode("ascii", "replace").decode("ascii").replace('"', "_")
+    utf8_quoted = urllib.parse.quote(filename, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_quoted}"
+
+
 def _serve_musicxml_with_optional_lyrics(
     req: Request,
     target: Path,
@@ -385,11 +395,7 @@ def _serve_musicxml_with_optional_lyrics(
     download: bool = False,
     variant_key: str | None = None,
 ) -> Response:
-    if (
-        not download
-        and filename.lower().endswith(".musicxml")
-        and req.args.get("lyrics") == "1"
-    ):
+    if filename.lower().endswith(".musicxml") and req.args.get("lyrics") == "1":
         from pianosheet.lyrics_align import load_lyrics
         from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
 
@@ -422,11 +428,14 @@ def _serve_musicxml_with_optional_lyrics(
                     sync_map=smap,
                     solo_source=eff_solo,
                 )
+                headers = {"Cache-Control": "no-cache", "Content-Length": str(len(injected))}
+                if download:
+                    headers["Content-Disposition"] = _content_disposition_attachment(filename)
                 return Response(
                     injected,
                     status=200,
                     mimetype="application/xml; charset=utf-8",
-                    headers={"Cache-Control": "no-cache", "Content-Length": str(len(injected))},
+                    headers=headers,
                 )
     return _serve_file(req, target, download=download)
 
@@ -752,6 +761,7 @@ class JobManager:
         cache_prefix: str,
         cache_filename: str,
         revision: int,
+        lyrics_data: dict,
     ) -> dict:
         job_id = uuid.uuid4().hex[:8]
         job = {
@@ -763,11 +773,12 @@ class JobManager:
             "variant_key": variant_key,
             "xml_path": str(xml_path),
             "view_kind": view_kind,
-            "sync_map": sync_map,
+            "sync_map": copy.deepcopy(sync_map),
             "solo_source": solo_source,
             "cache_prefix": cache_prefix,
             "cache_filename": cache_filename,
             "revision": revision,
+            "lyrics_data": copy.deepcopy(lyrics_data),
             "mode": "lyrics_pdf",
             "status": "queued",
             "stage": "排隊等待匯出含歌詞 PDF",
@@ -964,13 +975,12 @@ class JobManager:
                         f"歌詞對齊完成：rev={doc.get('revision')} · {len(doc.get('syllables') or [])} syllables",
                     )
                 elif job.get("source_type") == "lyrics_pdf":
-                    from pianosheet.lyrics_align import load_lyrics
                     from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
 
                     self._log(job_id, f"匯出含歌詞 PDF（{job['cache_filename']}）...")
-                    lyrics_data = load_lyrics(job["song_id"], self.results_root)
+                    lyrics_data = job.get("lyrics_data")
                     if not lyrics_data:
-                        raise ValueError(f"找不到 {job['song_id']} 的歌詞資料")
+                        raise ValueError(f"找不到 {job['song_id']} 的歌詞快照資料")
                     xml_bytes = Path(job["xml_path"]).read_bytes()
                     injected = inject_lyrics_into_musicxml(
                         xml_bytes,
@@ -982,7 +992,8 @@ class JobManager:
                     pdf_cache_dir = self.results_root / "v2-lyrics" / job["song_id"] / "pdf_cache"
                     pdf_cache_dir.mkdir(parents=True, exist_ok=True)
                     final_pdf = pdf_cache_dir / job["cache_filename"]
-                    tmp_pdf = pdf_cache_dir / f".{job['cache_filename']}.tmp.pdf"
+                    tmp_pdf = pdf_cache_dir / f".{job['cache_filename']}.{job_id}.tmp.pdf"
+                    moved = False
 
                     pdf_renderer = self.lyrics_pdf_renderer
                     if pdf_renderer is None:
@@ -991,20 +1002,26 @@ class JobManager:
                         pdf_renderer = render_pdf
 
                     style_p = LYRICS_CJK_STYLE_PATH if LYRICS_CJK_STYLE_PATH.is_file() else None
-                    with tempfile.TemporaryDirectory() as td:
-                        tmp_xml = Path(td) / f"{job['song_id']}.lyrics.musicxml"
-                        tmp_xml.write_bytes(injected)
-                        res = pdf_renderer(tmp_xml, tmp_pdf, timeout_s=300, style_path=style_p)
-                    if isinstance(res, dict) and res.get("ok") is False:
-                        if tmp_pdf.exists():
-                            tmp_pdf.unlink()
-                        raise RuntimeError(f"PDF 匯出失敗：{res.get('error') or res}")
-                    if isinstance(res, dict) and res.get("skipped"):
-                        raise RuntimeError(f"PDF 匯出已跳過：{res['skipped']}")
-                    if not tmp_pdf.is_file():
-                        raise RuntimeError("PDF 匯出失敗：未產生檔案")
-                    os.replace(tmp_pdf, final_pdf)
-                    _prune_old_lyrics_pdfs(pdf_cache_dir, job["cache_prefix"], job["cache_filename"])
+                    try:
+                        with tempfile.TemporaryDirectory() as td:
+                            tmp_xml = Path(td) / f"{job['song_id']}.lyrics.musicxml"
+                            tmp_xml.write_bytes(injected)
+                            res = pdf_renderer(tmp_xml, tmp_pdf, timeout_s=300, style_path=style_p)
+                        if isinstance(res, dict) and res.get("ok") is False:
+                            raise RuntimeError(f"PDF 匯出失敗：{res.get('error') or res}")
+                        if isinstance(res, dict) and res.get("skipped"):
+                            raise RuntimeError(f"PDF 匯出已跳過：{res['skipped']}")
+                        if not tmp_pdf.is_file():
+                            raise RuntimeError("PDF 匯出失敗：未產生檔案")
+                        os.replace(tmp_pdf, final_pdf)
+                        moved = True
+                    finally:
+                        if not moved and tmp_pdf.exists():
+                            try:
+                                tmp_pdf.unlink()
+                            except OSError:
+                                pass
+                    _prune_old_lyrics_pdfs(pdf_cache_dir, job["cache_prefix"], int(job.get("revision") or 1))
                     self._log(job_id, f"含歌詞 PDF 匯出完成：{final_pdf.name}")
                 elif job.get("source_type") == "stems":
                     self._log(job_id, f"抽取練習分軌（模式={job['sep_mode']}，產生去鋼琴／純人聲／去人聲 MP3）...")
@@ -1197,7 +1214,6 @@ def create_app(
         lyrics_pdf_renderer=lyrics_pdf_renderer,
     )
     variant_lock = threading.Lock()
-    lyrics_lock = threading.Lock()
     v_runner = variant_runner
 
     def _run_variant(song_id: str, profile: str, key_mode: str, fingering: bool | None, force: bool) -> dict:
@@ -1470,6 +1486,8 @@ def create_app(
             return _json_response({"jobs": [job]}, status=202)
 
         if method == "POST" and path == "/api/lyrics/align":
+            from pianosheet.lyrics_align import _get_song_lock
+
             try:
                 payload = req.get_json(force=True, silent=False) or {}
             except Exception:
@@ -1484,14 +1502,20 @@ def create_app(
                 return _json_response({"error": f"Invalid song_id: {song_id!r}"}, status=400)
             if not raw_text.strip():
                 return _json_response({"error": "請輸入歌詞內容"}, status=400)
-            job = jobs.enqueue_lyrics_align(
-                song_id=song_id,
-                raw_text=raw_text,
-                source_format=source_format,
-                language_hint=language_hint,
-                device=device,
-                preserve_locked=preserve_locked,
-            )
+            with _get_song_lock(song_id):
+                if jobs.is_lyrics_align_active(song_id):
+                    return _json_response(
+                        {"error": "此曲目已有歌詞對齊工作進行中，請等待完成後再提交"},
+                        status=409,
+                    )
+                job = jobs.enqueue_lyrics_align(
+                    song_id=song_id,
+                    raw_text=raw_text,
+                    source_format=source_format,
+                    language_hint=language_hint,
+                    device=device,
+                    preserve_locked=preserve_locked,
+                )
             return _json_response({"job": job, "jobs": [job]}, status=202)
 
         if method == "POST" and path == "/api/lyrics/render-pdf":
@@ -1548,6 +1572,7 @@ def create_app(
                 cache_prefix=cache_prefix,
                 cache_filename=cache_filename,
                 revision=rev,
+                lyrics_data=lyrics_data,
             )
             return _json_response(
                 {
@@ -1568,7 +1593,7 @@ def create_app(
             if not _is_valid_segment(song_id):
                 return _json_response({"error": "Invalid song_id"}, status=400)
 
-            from pianosheet.lyrics_align import load_lyrics, recompute_cue_phrases, save_lyrics_atomic
+            from pianosheet.lyrics_align import _get_song_lock, load_lyrics, recompute_cue_phrases, save_lyrics_atomic
 
             if method == "GET":
                 try:
@@ -1591,7 +1616,7 @@ def create_app(
                 except (TypeError, ValueError):
                     return _json_response({"error": "Invalid base_revision"}, status=400)
 
-                with lyrics_lock:
+                with _get_song_lock(song_id):
                     if jobs.is_lyrics_align_active(song_id):
                         return _json_response(
                             {"error": "歌詞對齊工作進行中，請等待完成後再儲存"},
@@ -1626,7 +1651,7 @@ def create_app(
                 return _json_response(updated, status=200)
 
             if method == "DELETE":
-                with lyrics_lock:
+                with _get_song_lock(song_id):
                     if jobs.is_lyrics_align_active(song_id):
                         return _json_response(
                             {"error": "歌詞對齊工作進行中，請等待完成後再刪除"},

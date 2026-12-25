@@ -57,12 +57,29 @@ def load_lyrics(song_id: str, results_root: Path) -> dict | None:
 
 
 def save_lyrics_atomic(song_id: str, data: dict, results_root: Path) -> dict:
-    """Atomically persist `lyrics.json` via `*.tmp` + `os.replace`."""
+    """Atomically persist `lyrics.json` via a unique temp file + `os.replace`."""
     path = lyrics_path(song_id, results_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(json.dumps(data, ensure_ascii=False, indent=2))
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return data
 
 
@@ -86,12 +103,86 @@ def _frozen_stanza_ids(data: dict) -> set[str]:
     return frozen
 
 
+def _next_unique_id(prefix: str, used: set[str], counter: dict[str, int]) -> str:
+    idx = counter.get(prefix, 0)
+    while True:
+        cand = f"{prefix}{idx}"
+        idx += 1
+        if cand not in used:
+            counter[prefix] = idx
+            used.add(cand)
+            return cand
+
+
+def _rekey_stanza_bundle(
+    stanza: dict,
+    lines: list[dict],
+    syls: list[dict],
+    used_st_ids: set[str],
+    used_ln_ids: set[str],
+    used_sy_ids: set[str],
+    counters: dict[str, int],
+) -> tuple[dict, list[dict], list[dict]]:
+    new_st = dict(stanza)
+    old_st_id = str(new_st.get("id", ""))
+    st_id = old_st_id
+    if not st_id or st_id in used_st_ids:
+        st_id = _next_unique_id("st_", used_st_ids, counters)
+    else:
+        used_st_ids.add(st_id)
+    new_st["id"] = st_id
+
+    ln_id_map: dict[str, str] = {}
+    out_lines: list[dict] = []
+    for ln in lines:
+        nln = dict(ln)
+        old_lid = str(nln.get("id", ""))
+        lid = old_lid
+        if not lid or lid in used_ln_ids:
+            lid = _next_unique_id("ln_", used_ln_ids, counters)
+        else:
+            used_ln_ids.add(lid)
+        if old_lid:
+            ln_id_map[old_lid] = lid
+        nln["id"] = lid
+        nln["stanza_id"] = st_id
+        out_lines.append(nln)
+
+    sy_ids_by_line: dict[str, list[str]] = {}
+    out_syls: list[dict] = []
+    for sy in syls:
+        nsy = dict(sy)
+        old_sy_id = str(nsy.get("id", ""))
+        sy_id = old_sy_id
+        if not sy_id or sy_id in used_sy_ids:
+            sy_id = _next_unique_id("sy_", used_sy_ids, counters)
+        else:
+            used_sy_ids.add(sy_id)
+        old_lid = str(nsy.get("line_id", ""))
+        mapped_lid = ln_id_map.get(old_lid, old_lid)
+        nsy["id"] = sy_id
+        nsy["stanza_id"] = st_id
+        nsy["line_id"] = mapped_lid
+        sy_ids_by_line.setdefault(mapped_lid, []).append(sy_id)
+        out_syls.append(nsy)
+
+    for nln in out_lines:
+        lid = str(nln["id"])
+        nln["syllable_ids"] = sy_ids_by_line.get(lid, [])
+
+    if "line_ids" in new_st or out_lines:
+        new_st["line_ids"] = [str(nln["id"]) for nln in out_lines]
+
+    return new_st, out_lines, out_syls
+
+
 def merge_locked_stanzas(old_data: dict | None, new_data: dict) -> dict:
     """Freeze any stanza with `locked=True` or containing any syllable with `locked=True`.
 
     Preserves the old stanza, its lines, and its syllables verbatim in place of the
-    corresponding new stanza (matched by `id`, or `(source_idx, occurrence)`), while
-    updating unlocked stanzas and recomputing `cue_phrases`.
+    corresponding new stanza (matched by `id`, or `source_idx`), while updating
+    unlocked stanzas, guaranteeing unique IDs across all merged stanzas/lines/syllables,
+    and recomputing `cue_phrases`.
     """
     if not old_data:
         merged = dict(new_data)
@@ -130,6 +221,22 @@ def merge_locked_stanzas(old_data: dict | None, new_data: dict) -> dict:
         if str(st.get("id", "")) in frozen_ids and st.get("source_idx") is not None:
             frozen_by_source.setdefault(int(st["source_idx"]), []).append(dict(st))
 
+    # Reserve ALL IDs belonging to frozen stanzas first so unlocked bundles never collide.
+    used_st_ids: set[str] = {str(st["id"]) for st in frozen_st_by_id.values() if st.get("id")}
+    used_ln_ids: set[str] = {
+        str(ln["id"])
+        for lns in old_lines_by_st.values()
+        for ln in lns
+        if ln.get("id")
+    }
+    used_sy_ids: set[str] = {
+        str(sy["id"])
+        for sys_ in old_syls_by_st.values()
+        for sy in sys_
+        if sy.get("id")
+    }
+    counters: dict[str, int] = {}
+
     new_stanzas = list(new_data.get("stanzas", ()))
     new_lines = list(new_data.get("lines", ()))
     new_syls = [_strip_forbidden_fields(s) for s in new_data.get("syllables", ())]
@@ -167,9 +274,18 @@ def merge_locked_stanzas(old_data: dict | None, new_data: dict) -> dict:
             out_lines.extend(old_lines_by_st.get(rid, ()))
             out_syls.extend(old_syls_by_st.get(rid, ()))
         else:
-            out_stanzas.append(dict(nst))
-            out_lines.extend(new_lines_by_st.get(nid, ()))
-            out_syls.extend(new_syls_by_st.get(nid, ()))
+            rekeyed_st, rekeyed_lns, rekeyed_syls = _rekey_stanza_bundle(
+                nst,
+                new_lines_by_st.get(nid, []),
+                new_syls_by_st.get(nid, []),
+                used_st_ids,
+                used_ln_ids,
+                used_sy_ids,
+                counters,
+            )
+            out_stanzas.append(rekeyed_st)
+            out_lines.extend(rekeyed_lns)
+            out_syls.extend(rekeyed_syls)
 
     # Keep any remaining frozen stanzas that had no counterpart in the new alignment
     for st in old_stanzas:
@@ -237,6 +353,18 @@ def _fallback_measures(bpm: float, max_end_s: float) -> list[MeasureInfo]:
     ]
 
 
+def _measure_index_for_time(t_s: float | None, measures: list[MeasureInfo]) -> int | None:
+    if t_s is None or not measures:
+        return None
+    t = float(t_s)
+    for m in measures:
+        if m.start_s - 1e-6 <= t <= m.end_s + 1e-6:
+            return int(m.index)
+    if t < measures[0].start_s:
+        return int(measures[0].index)
+    return int(measures[-1].index)
+
+
 def _load_alignment_grid(
     song_id: str,
     sources: dict,
@@ -251,6 +379,30 @@ def _load_alignment_grid(
             title=sources.get("title"),
         )
         return "track_b", bp.vocal_notes, bp.measures, float(bp.bpm)
+
+    # Track-A-only: wire build_measures_for_track_a when audio/notes are available
+    audio_path: Path | None = sources.get("audio_path")
+    stage0_json: Path | None = sources.get("stage0_json")
+    ta_dir: Path | None = sources.get("ta_dir")
+    if audio_path is not None and audio_path.is_file():
+        if stage0_json is None and ta_dir is not None:
+            cand_s0 = ta_dir / "stage0.json"
+            if cand_s0.is_file():
+                stage0_json = cand_s0
+        try:
+            from pianosheet.piano_quantize import build_measures_for_track_a
+
+            measures, bpm, *_rest = build_measures_for_track_a(
+                song_id=song_id,
+                audio_path=audio_path,
+                raw_notes=[],
+                ss2_dir=None,
+                stage0_json=stage0_json,
+            )
+            if measures:
+                return "track_a_vad", [], measures, float(bpm)
+        except Exception:
+            pass
 
     bpm = 120.0
     ta_report: Path | None = sources.get("ta_report")
@@ -384,43 +536,134 @@ def align_song_lyrics(
         if not measures or measures[-1].end_s < max_end:
             measures = _fallback_measures(bpm, max_end_s=max_end + 10.0)
 
-    # Assign canonical IDs to stanzas, lines, and syllables
-    stanza_id_by_source: dict[int, str] = {}
+    parsed_by_source = {st.source_idx: st for st in parsed_stanzas}
+
+    # Group raw syllables by span_idx (with backward-compat fallback when span_idx is omitted)
+    raw_syls_by_span: dict[int, list[dict]] = {}
+    has_span_idx = any(rs.get("span_idx") is not None for rs in raw_syllables)
+    if has_span_idx:
+        for rs in raw_syllables:
+            if rs.get("span_idx") is not None:
+                raw_syls_by_span.setdefault(int(rs["span_idx"]), []).append(rs)
+
+    # Iterate over raw_spans in chronological order so auto-repeats and UNMATCHED spans
+    # each get unique st_<pos>, ln_<pos>_<l>, and sy_<i> IDs.
     stanzas_out: list[dict] = []
-    for pos, st in enumerate(parsed_stanzas):
+    lines_out: list[dict] = []
+    syls_for_dp: list[dict] = []
+    sy_counter = 0
+
+    if raw_spans:
+        span_iter = [
+            (int(sp.get("span_idx", pos)), sp) for pos, sp in enumerate(raw_spans)
+        ]
+    else:
+        span_iter = [
+            (
+                pos,
+                {
+                    "span_idx": pos,
+                    "stanza_idx": st.source_idx,
+                    "is_auto_repeat": False,
+                    "is_unmatched": False,
+                },
+            )
+            for pos, st in enumerate(parsed_stanzas)
+        ]
+
+    for pos, (sp_key, span_info) in enumerate(span_iter):
         st_id = f"st_{pos}"
-        stanza_id_by_source[st.source_idx] = st_id
-        span_info = next((sp for sp in raw_spans if sp.get("stanza_idx") == st.source_idx), None)
+        raw_st_idx = span_info.get("stanza_idx")
+        is_unmatched = bool(span_info.get("is_unmatched", False)) or raw_st_idx is None
+        src_idx = int(raw_st_idx) if raw_st_idx is not None else None
+        st = parsed_by_source.get(src_idx) if src_idx is not None else None
+        if st is None and not is_unmatched:
+            is_unmatched = True
+
+        audio_start_s = float(span_info["start_s"]) if span_info.get("start_s") is not None else None
+        audio_end_s = float(span_info["end_s"]) if span_info.get("end_s") is not None else None
+
+        if has_span_idx:
+            span_syls = raw_syls_by_span.get(sp_key, [])
+        elif src_idx is not None and not is_unmatched:
+            span_syls = [
+                rs for rs in raw_syllables if rs.get("stanza_idx") is not None and int(rs["stanza_idx"]) == src_idx
+            ]
+        else:
+            span_syls = []
+
+        if audio_start_s is None and span_syls:
+            audio_start_s = float(span_syls[0].get("start_s", 0.0))
+        if audio_end_s is None and span_syls:
+            audio_end_s = float(span_syls[-1].get("end_s", 0.0))
+
+        # Remap worker line IDs to unique per-span occurrence line IDs
+        line_id_remap: dict[str, str] = {}
+        span_line_ids: list[str] = []
+        if st is not None and not is_unmatched:
+            for l_idx, old_lid in enumerate(line_order_by_st.get(st.source_idx, ())):
+                new_lid = f"ln_{pos}_{l_idx}"
+                line_id_remap[old_lid] = new_lid
+                span_line_ids.append(new_lid)
+                lines_out.append(
+                    {
+                        "id": new_lid,
+                        "stanza_id": st_id,
+                        "text": line_text_by_id.get(old_lid, ""),
+                        "syllable_ids": [],
+                    }
+                )
+
+        span_confs: list[float] = []
+        for rs in span_syls:
+            conf = float(rs.get("confidence", 0.9))
+            span_confs.append(conf)
+            old_lid = str(rs.get("line_id", ""))
+            mapped_lid = line_id_remap.get(old_lid, old_lid)
+            syls_for_dp.append(
+                {
+                    "id": f"sy_{sy_counter}",
+                    "stanza_id": st_id,
+                    "line_id": mapped_lid,
+                    "text": str(rs.get("text", "")),
+                    "align_token": str(rs.get("align_token", "")),
+                    "syllabic": str(rs.get("syllabic", "single")),
+                    "lang": str(rs.get("lang", "en")),
+                    "start_s": float(rs.get("start_s", 0.0)),
+                    "end_s": float(rs.get("end_s", 0.0)),
+                    "confidence": conf,
+                    "edited": False,
+                    "locked": False,
+                }
+            )
+            sy_counter += 1
+
+        if span_info.get("score") is not None and not span_confs:
+            raw_score = float(span_info["score"])
+            st_conf = round(max(0.0, min(1.0, raw_score)), 4)
+        elif span_confs:
+            st_conf = round(sum(span_confs) / len(span_confs), 4)
+        else:
+            st_conf = 0.0 if is_unmatched else None
+
+        m_start = _measure_index_for_time(audio_start_s, measures)
+        m_end = _measure_index_for_time(audio_end_s, measures)
+
         stanzas_out.append(
             {
                 "id": st_id,
-                "source_idx": st.source_idx,
-                "label": st.label,
-                "explicit_repeat": bool(st.explicit_repeat),
-                "is_auto_repeat": bool(span_info.get("is_auto_repeat", False)) if span_info else False,
+                "source_idx": src_idx,
+                "label": (st.label if st is not None else "Unmatched"),
+                "explicit_repeat": bool(st.explicit_repeat) if st is not None else False,
+                "is_auto_repeat": bool(span_info.get("is_auto_repeat", False)),
+                "is_unmatched": is_unmatched,
                 "locked": False,
-                "start_s": float(span_info["start_s"]) if span_info and "start_s" in span_info else None,
-                "end_s": float(span_info["end_s"]) if span_info and "end_s" in span_info else None,
-            }
-        )
-
-    syls_for_dp: list[dict] = []
-    for i, rs in enumerate(raw_syllables):
-        src_idx = int(rs.get("stanza_idx", 0))
-        st_id = stanza_id_by_source.get(src_idx, f"st_{src_idx}")
-        syls_for_dp.append(
-            {
-                "id": f"sy_{i}",
-                "stanza_id": st_id,
-                "line_id": str(rs.get("line_id", "")),
-                "text": str(rs.get("text", "")),
-                "align_token": str(rs.get("align_token", "")),
-                "syllabic": str(rs.get("syllabic", "single")),
-                "lang": str(rs.get("lang", "en")),
-                "start_s": float(rs.get("start_s", 0.0)),
-                "end_s": float(rs.get("end_s", 0.0)),
-                "confidence": float(rs.get("confidence", 0.9)),
-                "locked": False,
+                "audio_start_s": audio_start_s,
+                "audio_end_s": audio_end_s,
+                "measure_start": m_start,
+                "measure_end": m_end,
+                "confidence": st_conf,
+                "line_ids": span_line_ids,
             }
         )
 
@@ -433,24 +676,15 @@ def align_song_lyrics(
     for sy in aligned_syllables:
         syl_ids_by_line.setdefault(str(sy.get("line_id", "")), []).append(str(sy["id"]))
 
-    lines_out: list[dict] = []
-    for st in parsed_stanzas:
-        st_id = stanza_id_by_source[st.source_idx]
-        for lid in line_order_by_st.get(st.source_idx, ()):
-            lines_out.append(
-                {
-                    "id": lid,
-                    "stanza_id": st_id,
-                    "text": line_text_by_id.get(lid, ""),
-                    "syllable_ids": syl_ids_by_line.get(lid, []),
-                }
-            )
+    for ln in lines_out:
+        ln["syllable_ids"] = syl_ids_by_line.get(str(ln["id"]), [])
 
     new_doc: dict = {
         "version": 1,
         "revision": 1,
         "song_id": song_id,
-        "mode": mode,
+        "grid_source": mode,
+        "raw_text": raw_text,
         "source_format": source_format,
         "language_hint": language_hint,
         "device_used": str(worker_out.get("device_used", device)),
@@ -503,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"Aligned {len(doc['syllables'])} syllables across {len(doc['stanzas'])} stanzas "
-        f"(mode={doc['mode']}, rev={doc['revision']}, device={doc['device_used']})."
+        f"(grid_source={doc.get('grid_source') or doc.get('mode')}, rev={doc['revision']}, device={doc['device_used']})."
     )
     return 0
 

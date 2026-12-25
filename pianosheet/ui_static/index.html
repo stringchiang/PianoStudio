@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PianoSheet Studio</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">🎹</span>
+      <div>
+        <h1>PianoSheet Studio</h1>
+        <p class="subtitle">音訊轉鋼琴譜 · 雙軌 (Track A 原曲還原 / Track B 總譜伴奏)</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="queue-badge" class="badge badge-idle">佇列：閒置</span>
+      <button id="refresh-btn" class="btn btn-ghost" type="button">↻ 重新整理成品庫</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left panel: Upload + Queue -->
+    <aside class="sidebar">
+      <section class="card">
+        <h2>1. 上傳音檔並轉譜</h2>
+        <form id="convert-form">
+          <div id="drop-zone" class="drop-zone">
+            <input id="file-input" type="file" name="files" multiple
+                   accept=".mp3,.wav,.flac,.ogg,.oga,.m4a,.aac,.opus,.wma" hidden />
+            <div class="drop-icon">🎵</div>
+            <div class="drop-text">拖曳多首音檔到這裡，或<strong>點選檔案</strong></div>
+            <div class="drop-hint">支援 MP3 / WAV / FLAC / OGG / M4A / AAC / OPUS / WMA</div>
+          </div>
+          <ul id="selected-files" class="file-list"></ul>
+
+          <label class="field">
+            <span>譜面標題（選填，單檔時套用）</span>
+            <input id="title-input" type="text" placeholder="留白則自動使用檔名" />
+          </label>
+
+          <fieldset class="field">
+            <legend>輸出模式</legend>
+            <div class="radio-group">
+              <label class="radio-pill">
+                <input type="radio" name="mode" value="both" checked />
+                <span>雙軌全出 (B + A)</span>
+              </label>
+              <label class="radio-pill">
+                <input type="radio" name="mode" value="track_b" />
+                <span>Track B 總譜</span>
+              </label>
+              <label class="radio-pill">
+                <input type="radio" name="mode" value="track_a" />
+                <span>Track A 鋼琴</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="field-row">
+            <label class="field">
+              <span>Track A 分離方式</span>
+              <select id="sep-mode">
+                <option value="piano" selected>混音抽鋼琴 (BS-RoFormer)</option>
+                <option value="instrumental">去人聲伴奏 (抒情歌)</option>
+                <option value="none">純鋼琴獨奏 (不分離)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Track B 人聲八度</span>
+              <select id="vocal-octave">
+                <option value="auto" selected>自動降八度 (auto)</option>
+                <option value="0">保持原八度 (0)</option>
+                <option value="-12">強制降八度 (-12)</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="checkbox-field">
+            <input id="force-check" type="checkbox" />
+            <span>強制重算（略過既有分離/轉錄快取）</span>
+          </label>
+
+          <div id="form-error" class="form-error hidden"></div>
+          <button id="submit-btn" class="btn btn-primary" type="submit">🚀 加入轉換佇列</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>轉換佇列與即時進度</h2>
+        <div id="jobs-container" class="jobs-list">
+          <div class="empty-hint">目前沒有轉換任務</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right panel: Library + Viewer -->
+    <section class="workspace">
+      <section class="card library-card">
+        <div class="card-head">
+          <h2>2. 成品庫</h2>
+          <span id="song-count" class="muted">0 首</span>
+        </div>
+        <div id="song-strip" class="song-strip">
+          <div class="empty-hint">載入中...</div>
+        </div>
+      </section>
+
+      <section id="viewer-card" class="card viewer-card">
+        <div id="viewer-empty" class="empty-hint large">請從上方成品庫選擇一首歌曲，或上傳新音檔開始轉譜。</div>
+        <div id="viewer-body" class="hidden">
+          <div class="viewer-head">
+            <div>
+              <h2 id="view-title">—</h2>
+              <div id="meta-pills" class="pills"></div>
+            </div>
+            <div id="view-tabs" class="tabs"></div>
+          </div>
+
+          <div class="audio-grid">
+            <div class="audio-box">
+              <div class="audio-title">🎹 純鋼琴譜試聽 <span class="muted">(piano.wav)</span></div>
+              <audio id="audio-piano" controls preload="metadata"></audio>
+              <div id="audio-piano-missing" class="muted small hidden">此版本無 piano.wav</div>
+            </div>
+            <div class="audio-box">
+              <div class="audio-title">🎧 左右聲道同步對照 <span class="muted">(compare.wav · 左耳原曲 / 右耳譜)</span></div>
+              <audio id="audio-compare" controls preload="metadata"></audio>
+              <div id="audio-compare-missing" class="muted small hidden">此版本無 compare.wav</div>
+            </div>
+          </div>
+
+          <div id="download-bar" class="download-bar"></div>
+
+          <div class="pdf-toolbar">
+            <span id="pdf-label" class="muted">PDF 樂譜預覽</span>
+            <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
+          </div>
+          <div class="pdf-wrap">
+            <iframe id="pdf-frame" title="PDF 樂譜預覽"></iframe>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

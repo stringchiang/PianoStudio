@@ -1,0 +1,544 @@
+"""PianoSheet Studio — Local zero-dependency Web UI (powered by werkzeug).
+
+Usage:
+    python -m pianosheet.ui
+    python -m pianosheet.ui --port 7860 --no-browser
+    python -m pianosheet.ui --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import queue
+import re
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+from pathlib import Path
+from typing import Callable
+
+from werkzeug.serving import make_server
+from werkzeug.wrappers import Request, Response
+
+from pianosheet.common import REPO_ROOT
+
+ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"}
+TRACK_DIR_MAP = {"track-a": "v2-track-a", "track-b": "v2-track-b"}
+STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
+
+MIME_OVERRIDES = {
+    ".pdf": "application/pdf",
+    ".wav": "audio/wav",
+    ".musicxml": "application/xml; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".mid": "audio/midi",
+    ".midi": "audio/midi",
+    ".md": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+}
+
+_RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+_UNSAFE_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def sanitize_song_id(filename: str) -> str:
+    """Convert an arbitrary upload filename into a safe cross-platform song_id stem."""
+    stem = Path(filename).stem.strip()
+    stem = _UNSAFE_CHARS_RE.sub("_", stem)
+    stem = re.sub(r"[\s_]+", "_", stem).strip("._- ")
+    return stem[:80] if stem else "song"
+
+
+def _file_url(track_key: str, song_id: str, filename: str) -> str:
+    return (
+        f"/files/{urllib.parse.quote(track_key)}/"
+        f"{urllib.parse.quote(song_id)}/"
+        f"{urllib.parse.quote(filename)}"
+    )
+
+
+def _safe_result_path(track_key: str, song_id: str, filename: str, results_root: Path) -> Path | None:
+    sub = TRACK_DIR_MAP.get(track_key)
+    if not sub:
+        return None
+    if not song_id or not filename or "/" in song_id or "\\" in song_id or ".." in song_id:
+        return None
+    if "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    base = (results_root / sub).resolve()
+    target = (base / song_id / filename).resolve()
+    try:
+        if not target.is_relative_to(base):
+            return None
+    except AttributeError:
+        if str(base) not in str(target):
+            return None
+    return target if target.is_file() else None
+
+
+def _guess_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in MIME_OVERRIDES:
+        return MIME_OVERRIDES[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+def _serve_file(req: Request, path: Path, download: bool = False) -> Response:
+    size = path.stat().st_size
+    mime = _guess_mime(path)
+    headers = {"Accept-Ranges": "bytes"}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{path.name}"'
+
+    range_header = req.headers.get("Range")
+    if range_header and not download:
+        m = _RANGE_RE.match(range_header.strip())
+        if m:
+            s_raw, e_raw = m.group(1), m.group(2)
+            start = int(s_raw) if s_raw else 0
+            end = int(e_raw) if e_raw else size - 1
+            if not s_raw and e_raw:
+                start = max(0, size - int(e_raw))
+                end = size - 1
+            end = min(end, size - 1)
+            if 0 <= start <= end < size:
+                length = end - start + 1
+                with path.open("rb") as f:
+                    f.seek(start)
+                    chunk = f.read(length)
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                headers["Content-Length"] = str(length)
+                return Response(chunk, status=206, mimetype=mime, headers=headers)
+            headers["Content-Range"] = f"bytes */{size}"
+            return Response(status=416, headers=headers)
+
+    data = path.read_bytes()
+    headers["Content-Length"] = str(len(data))
+    return Response(data, status=200, mimetype=mime, headers=headers)
+
+
+def _json_response(payload: dict, status: int = 200) -> Response:
+    return Response(
+        json.dumps(payload, ensure_ascii=False),
+        status=status,
+        mimetype="application/json; charset=utf-8",
+    )
+
+
+def _existing_urls(track_key: str, song_dir: Path, mapping: dict[str, str]) -> dict[str, str]:
+    sid = song_dir.name
+    out: dict[str, str] = {}
+    for key, fname in mapping.items():
+        if (song_dir / fname).is_file():
+            out[key] = _file_url(track_key, sid, fname)
+    return out
+
+
+def scan_songs(results_root: Path) -> list[dict]:
+    """Scan results/v2-track-a and results/v2-track-b and merge entries by song_id."""
+    merged: dict[str, dict] = {}
+
+    for track_key, subdir in TRACK_DIR_MAP.items():
+        base = results_root / subdir
+        if not base.is_dir():
+            continue
+        for song_dir in sorted(p for p in base.iterdir() if p.is_dir()):
+            rep_path = song_dir / "report.json"
+            if not rep_path.is_file():
+                continue
+            try:
+                rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            sid = song_dir.name
+            mtime = rep_path.stat().st_mtime
+            entry = merged.setdefault(
+                sid,
+                {
+                    "song_id": sid,
+                    "title": rep.get("title") or sid,
+                    "updated_ts": mtime,
+                    "track_a": None,
+                    "track_b": None,
+                },
+            )
+            if mtime > entry["updated_ts"]:
+                entry["updated_ts"] = mtime
+            if rep.get("title") and entry["title"] == sid:
+                entry["title"] = rep["title"]
+
+            if track_key == "track-a":
+                urls = _existing_urls(
+                    "track-a",
+                    song_dir,
+                    {
+                        "piano_pdf": f"{sid}.piano.pdf",
+                        "piano_wav": f"{sid}.piano.wav",
+                        "compare_wav": f"{sid}.compare.wav",
+                        "piano_musicxml": f"{sid}.piano.musicxml",
+                        "piano_mid": f"{sid}.piano.mid",
+                        "raw_mid": "raw_transkun.mid",
+                        "proofread_md": "proofread.md",
+                    },
+                )
+                entry["track_a"] = {
+                    "key": rep.get("key"),
+                    "bpm": rep.get("bpm"),
+                    "meter": rep.get("meter"),
+                    "violations_count": len(rep.get("violations", [])),
+                    "roundtrip_ok": bool(rep.get("roundtrip", {}).get("piano", {}).get("ok")),
+                    "rms_ratio": rep.get("separation", {}).get("rms_ratio"),
+                    "sep_mode": rep.get("separation", {}).get("mode"),
+                    "grid_source": rep.get("grid_source"),
+                    "notes_lh": rep.get("hand_split", {}).get("lh_notes"),
+                    "notes_rh": rep.get("hand_split", {}).get("rh_notes"),
+                    "pdf_pages": rep.get("outputs", {}).get("piano_pdf", {}).get("pages"),
+                    "urls": urls,
+                }
+            else:
+                urls = _existing_urls(
+                    "track-b",
+                    song_dir,
+                    {
+                        "leadsheet_pdf": f"{sid}.leadsheet.pdf",
+                        "piano_pdf": f"{sid}.piano.pdf",
+                        "piano_wav": f"{sid}.piano.wav",
+                        "compare_wav": f"{sid}.compare.wav",
+                        "leadsheet_musicxml": f"{sid}.leadsheet.musicxml",
+                        "leadsheet_mid": f"{sid}.leadsheet.mid",
+                        "piano_musicxml": f"{sid}.piano.musicxml",
+                        "piano_mid": f"{sid}.piano.mid",
+                        "proofread_md": "proofread.md",
+                    },
+                )
+                rt_b = rep.get("roundtrip", {})
+                entry["track_b"] = {
+                    "key": rep.get("key"),
+                    "bpm": rep.get("bpm"),
+                    "meter": rep.get("meter"),
+                    "violations_count": len(rep.get("violations", [])),
+                    "roundtrip_ok": bool(
+                        rt_b.get("leadsheet", {}).get("ok") and rt_b.get("piano", {}).get("ok")
+                    ),
+                    "vocal_octave_shift": rep.get("vocal_octave_shift", 0),
+                    "n_slash_chords": rep.get("n_slash_chords", 0),
+                    "sections": rep.get("sections", []),
+                    "pdf_pages": rep.get("outputs", {}).get("piano_pdf", {}).get("pages"),
+                    "leadsheet_pages": rep.get("outputs", {}).get("leadsheet_pdf", {}).get("pages"),
+                    "urls": urls,
+                }
+
+    songs = list(merged.values())
+    songs.sort(key=lambda s: (-s["updated_ts"], s["song_id"].lower()))
+    return songs
+
+
+def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[str], None]) -> None:
+    """Real GPU execution of Track B / Track A (single-worker serialized)."""
+    from pianosheet import track_a, track_b
+
+    song_id = job["song_id"]
+    title = job["title"] or None
+    audio_path = Path(job["audio_path"])
+    mode = job["mode"]
+    sep_mode = job["sep_mode"]
+    vocal_octave = job["vocal_octave"]
+    force = bool(job["force"])
+
+    ss2_dir = results_root / "v2-track-b" / song_id / "ss2"
+    out_b = results_root / "v2-track-b"
+    out_a = results_root / "v2-track-a"
+
+    if mode in {"both", "track_b"}:
+        log_cb("執行 Track B（SheetSage2 → Lead Sheet / Piano-Vocal PDF + WAV）...")
+        rep_b = track_b.process_song(
+            song_id=song_id,
+            title=title,
+            audio_path=audio_path,
+            ss2_dir=ss2_dir,
+            out_dir=out_b,
+            vocal_octave_shift=vocal_octave,
+            no_pdf=False,
+            no_wav=False,
+        )
+        log_cb(
+            f"Track B 完成：{rep_b['key']} · {rep_b['meter']} · BPM {rep_b['bpm']} · "
+            f"viol={len(rep_b['violations'])}"
+        )
+
+    if mode in {"both", "track_a"}:
+        use_ss2 = (
+            ss2_dir
+            if (ss2_dir / "events.json").is_file() and (ss2_dir / "playback.json").is_file()
+            else None
+        )
+        if mode == "track_a" and sep_mode == "none":
+            use_ss2 = None
+        src_note = "複用 SheetSage2 拍網/調性/和弦" if use_ss2 else "使用 Beat This! + K-S 調性估計"
+        log_cb(f"執行 Track A（分離={sep_mode} → Transkun V2 → DP 兩手分譜，{src_note}）...")
+        rep_a = track_a.process_song(
+            song_id=song_id,
+            title=f"{title or song_id} — Piano" if mode == "both" else title,
+            audio_path=audio_path,
+            sep_mode=sep_mode,
+            ss2_dir=use_ss2,
+            stage0_json=None,
+            out_dir=out_a,
+            min_velocity=20,
+            device="cuda",
+            no_pdf=False,
+            no_wav=False,
+            force=force,
+        )
+        log_cb(
+            f"Track A 完成：{rep_a['key']} · {rep_a['meter']} · BPM {rep_a['bpm']} · "
+            f"rms_ratio={rep_a['separation'].get('rms_ratio')} · viol={len(rep_a['violations'])}"
+        )
+
+
+class JobManager:
+    """Thread-safe single-worker FIFO queue protecting RTX 5070 Ti VRAM from parallel jobs."""
+
+    def __init__(self, results_root: Path, runner: Callable | None = None) -> None:
+        self.results_root = results_root
+        self.runner = runner or _default_pipeline_runner
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict] = {}
+        self._order: list[str] = []
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._worker = threading.Thread(target=self._loop, daemon=True, name="pianosheet-gpu-worker")
+        self._worker.start()
+
+    def enqueue(
+        self,
+        song_id: str,
+        title: str,
+        audio_path: Path,
+        mode: str,
+        sep_mode: str,
+        vocal_octave: str,
+        force: bool,
+    ) -> dict:
+        job_id = uuid.uuid4().hex[:8]
+        job = {
+            "id": job_id,
+            "song_id": song_id,
+            "title": title,
+            "audio_path": str(audio_path),
+            "filename": audio_path.name,
+            "mode": mode,
+            "sep_mode": sep_mode,
+            "vocal_octave": vocal_octave,
+            "force": force,
+            "status": "queued",
+            "stage": "排隊等待中",
+            "logs": [],
+            "error": None,
+            "created_ts": time.time(),
+            "started_ts": None,
+            "finished_ts": None,
+            "elapsed_s": 0.0,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.insert(0, job_id)
+        self._queue.put(job_id)
+        return dict(job)
+
+    def snapshot(self) -> dict:
+        now = time.time()
+        with self._lock:
+            items = []
+            busy = False
+            for jid in self._order[:30]:
+                j = dict(self._jobs[jid])
+                j["logs"] = list(j["logs"])
+                if j["status"] == "running" and j["started_ts"]:
+                    j["elapsed_s"] = round(now - j["started_ts"], 1)
+                if j["status"] in {"queued", "running"}:
+                    busy = True
+                items.append(j)
+            return {"busy": busy, "jobs": items}
+
+    def _log(self, job_id: str, msg: str) -> None:
+        with self._lock:
+            j = self._jobs[job_id]
+            j["stage"] = msg
+            j["logs"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+            if len(j["logs"]) > 60:
+                j["logs"] = j["logs"][-60:]
+
+    def _loop(self) -> None:
+        while True:
+            job_id = self._queue.get()
+            with self._lock:
+                job = dict(self._jobs[job_id])
+                self._jobs[job_id]["status"] = "running"
+                self._jobs[job_id]["started_ts"] = time.time()
+                self._jobs[job_id]["stage"] = "啟動轉換..."
+            t0 = time.perf_counter()
+            try:
+                self.runner(job, self.results_root, lambda m: self._log(job_id, m))
+            except Exception as exc:
+                err_txt = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    j = self._jobs[job_id]
+                    j["status"] = "error"
+                    j["error"] = err_txt
+                    j["stage"] = "轉換失敗"
+                    j["logs"].append(f"[{time.strftime('%H:%M:%S')}] ERROR: {err_txt}")
+                    j["finished_ts"] = time.time()
+                    j["elapsed_s"] = round(time.perf_counter() - t0, 1)
+            else:
+                with self._lock:
+                    j = self._jobs[job_id]
+                    j["status"] = "done"
+                    j["stage"] = "完成"
+                    j["finished_ts"] = time.time()
+                    j["elapsed_s"] = round(time.perf_counter() - t0, 1)
+            finally:
+                self._queue.task_done()
+
+
+def create_app(
+    results_root: Path | None = None,
+    uploads_root: Path | None = None,
+    runner: Callable | None = None,
+) -> Callable:
+    """Create the PianoSheet Studio WSGI application."""
+    r_root = (results_root or (REPO_ROOT / "results")).resolve()
+    u_root = (uploads_root or (r_root / "ui-uploads")).resolve()
+    u_root.mkdir(parents=True, exist_ok=True)
+    jobs = JobManager(results_root=r_root, runner=runner)
+
+    @Request.application
+    def app(req: Request) -> Response:
+        path = req.path
+        method = req.method
+
+        if method == "GET" and path == "/":
+            index_file = STATIC_DIR / "index.html"
+            return Response(index_file.read_bytes(), mimetype="text/html; charset=utf-8")
+
+        if method == "GET" and path.startswith("/static/"):
+            name = path[len("/static/") :]
+            if name not in {"style.css", "app.js"}:
+                return Response("Not found", status=404)
+            target = STATIC_DIR / name
+            if not target.is_file():
+                return Response("Not found", status=404)
+            return Response(target.read_bytes(), mimetype=_guess_mime(target))
+
+        if method == "GET" and path == "/api/songs":
+            return _json_response({"songs": scan_songs(r_root)})
+
+        if method == "GET" and path == "/api/jobs":
+            return _json_response(jobs.snapshot())
+
+        if method == "POST" and path == "/api/convert":
+            uploaded = [f for f in req.files.getlist("files") if f and f.filename]
+            if not uploaded:
+                return _json_response({"error": "請至少選擇一個音檔"}, status=400)
+
+            mode = (req.form.get("mode") or "both").strip()
+            if mode not in {"both", "track_b", "track_a"}:
+                return _json_response({"error": f"不支援的模式：{mode}"}, status=400)
+
+            sep_mode = (req.form.get("sep_mode") or "piano").strip()
+            if sep_mode not in {"piano", "instrumental", "none"}:
+                return _json_response({"error": f"不支援的分離方式：{sep_mode}"}, status=400)
+
+            vocal_octave = (req.form.get("vocal_octave") or "auto").strip()
+            if vocal_octave not in {"auto", "0", "-12"}:
+                return _json_response({"error": f"不支援的八度選項：{vocal_octave}"}, status=400)
+
+            force = (req.form.get("force") or "").lower() in {"1", "true", "yes", "on"}
+            custom_title = (req.form.get("title") or "").strip()
+
+            saved_jobs: list[dict] = []
+            for f in uploaded:
+                ext = Path(f.filename).suffix.lower()
+                if ext not in ALLOWED_AUDIO_EXTS:
+                    return _json_response(
+                        {
+                            "error": f"不支援的檔案格式：{f.filename}（支援：{', '.join(sorted(ALLOWED_AUDIO_EXTS))}）"
+                        },
+                        status=400,
+                    )
+                song_id = sanitize_song_id(f.filename)
+                dest_path = u_root / f"{song_id}{ext}"
+                f.save(str(dest_path))
+                title = custom_title if (len(uploaded) == 1 and custom_title) else Path(f.filename).stem
+                saved_jobs.append(
+                    jobs.enqueue(
+                        song_id=song_id,
+                        title=title,
+                        audio_path=dest_path,
+                        mode=mode,
+                        sep_mode=sep_mode,
+                        vocal_octave=vocal_octave,
+                        force=force,
+                    )
+                )
+            return _json_response({"jobs": saved_jobs}, status=202)
+
+        if method == "GET" and path.startswith("/files/"):
+            rest = path[len("/files/") :].split("/")
+            if len(rest) != 3:
+                return Response("Bad file path", status=400)
+            track_key = urllib.parse.unquote(rest[0])
+            song_id = urllib.parse.unquote(rest[1])
+            filename = urllib.parse.unquote(rest[2])
+            target = _safe_result_path(track_key, song_id, filename, r_root)
+            if target is None:
+                return Response("Not found", status=404)
+            download = req.args.get("download") in {"1", "true"}
+            return _serve_file(req, target, download=download)
+
+        return Response("Not found", status=404)
+
+    return app
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="PianoSheet Studio Local Web UI")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        from pianosheet.selftest_ui import run_self_test
+
+        return run_self_test()
+
+    app = create_app()
+    url = f"http://{args.host}:{args.port}"
+    print(f"🎹 PianoSheet Studio running at {url}")
+    print("   Press Ctrl+C to stop.")
+    if not args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+
+    server = make_server(args.host, args.port, app, threaded=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down PianoSheet Studio.")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())

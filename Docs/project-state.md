@@ -1,6 +1,6 @@
 # PianoSheet 專案狀態(Session 交接記錄)
 
-> 最後更新:2026-12-25(**v2 雙軌架構(Phase 0–2)全數完成:Git 初始化(`877ccd9`)＋設計稿(`Docs/design-v2-dual-track.md`)＋共用乾淨雕刻層/MuseScore 4 PDF & 雙 WAV 審計＋Track B(SheetSage2,5/5 首、self-test 6/6)＋Track A(`BS-Roformer-SW.ckpt` + `Transkun V2` + DP 兩手分譜 + `homophonize_per_hand`,隔離 `.venv-track-a`,4/4 首、self-test 5/5、PDF 視覺複驗通過、round-trip 全綠);下一站:使用者戴耳機試聽 `.compare.wav` 驗貨與微調**)
+> 最後更新:2026-12-25(**v2 雙軌架構＋本機 Web UI 全數完成:Git 初始化(`877ccd9`)＋共用雕刻層/雙 WAV 審計＋Track B(`6d8aa79`,5/5 首、self-test 6/6)＋Track A(`a199529`,隔離 `.venv-track-a`,4/4 首、self-test 5/5)＋PianoSheet Studio 本機 UI(`start_ui.bat` / `python -m pianosheet.ui`,零新增套件,self-test 4/4＋live HTTP smoke PASS)**)
 > 專案目標、驗收記錄、路線图見 [README](../README.md)(權威文件);本檔只記「接手一個新 session 需要知道的事」。
 
 ## 現位置

@@ -5,6 +5,10 @@
 > - **Track B(Lead Sheet + 段落感知 Piano-Vocal)**:SheetSage2 骨幹 → 自動八度校正 + 段落/轉位低音感知伴奏 → 5/5 首(Adele / Rihanna / RWC P041, P062, P079)self-test **6/6**、`violations=0`、round-trip 全過、PDF 視覺複驗通過 + `piano.wav` / 同步 `compare.wav`。
 >
 > ```powershell
+> # 推薦: 啟動本機 Web UI (雙擊 start_ui.bat 或執行下指令，自動開啟瀏覽器)
+> .\start_ui.bat
+> # .\.venv\Scripts\python.exe -m pianosheet.ui
+>
 > # Track A: 原曲鋼琴還原 (獨奏 / 混音)
 > .\.venv\Scripts\python.exe -m pianosheet.track_a --batch-default --out-dir results\v2-track-a
 > .\.venv\Scripts\python.exe -m pianosheet.track_a --audio audio\你的歌.mp3 --sep-mode piano

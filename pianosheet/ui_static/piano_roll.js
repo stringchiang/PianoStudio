@@ -523,14 +523,15 @@
         for (const { nt, kr } of list) {
           const rawBottom = hitY - ((nt.wnStart - wnNow) / lookaheadWn) * wfH;
           const rawTop = hitY - ((nt.wnEnd - wnNow) / lookaheadWn) * wfH;
-          const yBottom = Math.min(hitY, rawBottom);
-          let yTop = Math.max(0, rawTop);
-          let barH = yBottom - yTop;
-          if (barH <= 1) continue;
-          if (barH > 6) {
+          const rawH = rawBottom - rawTop;
+          if (rawBottom <= 0 || rawTop >= hitY || rawH <= 1) continue;
+          let yTop = Math.max(-8, rawTop);
+          const yBottom = Math.min(hitY + 12, rawBottom);
+          if (rawH > 6) {
             yTop += 2;
-            barH -= 2;
           }
+          const barH = yBottom - yTop;
+          if (barH <= 1) continue;
           const pad = kr.isBlack ? 0.5 : 1.0;
           const bx = kr.x + pad;
           const bw = Math.max(3, kr.w - pad * 2);
@@ -545,7 +546,7 @@
           ctx.lineWidth = 0.8;
           ctx.stroke();
 
-          // Note label (solfege / note name / fingering) inside falling bar
+          // Note label (solfege / note name / fingering) sinks naturally with the bar bottom
           let barText = "";
           if (this.barLabelMode === "solfege") {
             barText = SOLFEGE_BAR_LABELS[kr.pc] || "";
@@ -554,26 +555,34 @@
           } else if (this.barLabelMode === "fingering" && nt.fingering) {
             barText = String(nt.fingering);
           }
-          if (barText && barH >= 14 && bw >= (barText.length > 1 ? 12 : 10)) {
+          if (barText && rawH >= 14 && bw >= (barText.length > 1 ? 12 : 10)) {
             const fontSize =
               barText.length > 1
                 ? Math.max(8, Math.min(11, Math.floor(bw * 0.52)))
                 : Math.max(9, Math.min(13, Math.floor(bw * 0.65)));
-            ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "bottom";
-            const ty = Math.min(hitY - 4, yBottom - 3);
-            ctx.lineWidth = 3;
-            ctx.strokeStyle = "rgba(10, 12, 18, 0.88)";
-            ctx.strokeText(barText, bx + bw / 2, ty);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillText(barText, bx + bw / 2, ty);
+            const ty = rawBottom - 3;
+            if (ty > 0 && ty - fontSize < hitY) {
+              ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+              ctx.textAlign = "center";
+              ctx.textBaseline = "bottom";
+              ctx.lineWidth = 3;
+              ctx.strokeStyle = "rgba(10, 12, 18, 0.88)";
+              ctx.strokeText(barText, bx + bw / 2, ty);
+              ctx.fillStyle = "#ffffff";
+              ctx.fillText(barText, bx + bw / 2, ty);
+            }
           }
         }
       };
 
+      // Clip waterfall so bars and labels sink naturally behind the keyboard felt line
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, w, hitY);
+      ctx.clip();
       drawBars(whiteBars);
       drawBars(blackBars);
+      ctx.restore();
 
       // 3. Red felt strip along keyboard top edge
       const feltGrad = ctx.createLinearGradient(0, hitY - 2, 0, hitY + 2);

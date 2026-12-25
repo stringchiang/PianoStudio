@@ -16,22 +16,28 @@
 
 * { box-sizing: border-box; }
 
+html { height: 100%; }
+
 body {
   margin: 0;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   font-family: "Segoe UI", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
   background: var(--bg);
   color: var(--text);
   line-height: 1.45;
 }
 
-/* Sticky Topbar & Collapsible Drawers */
+/* Topbar & Floating Overlay Drawers */
 .topbar {
-  position: sticky;
-  top: 0;
+  position: relative;
+  flex: 0 0 auto;
   z-index: 30;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
-  padding: 10px 20px;
+  padding: 7px 20px;
 }
 .topbar-inner {
   max-width: 1520px;
@@ -49,10 +55,19 @@ body {
 .topbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 .drawer {
-  max-width: 1520px;
-  margin: 10px auto 2px;
-  padding-top: 10px;
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 35;
+  margin: 0;
+  padding: 12px max(20px, calc((100% - 1520px) / 2)) 14px;
+  background: var(--surface-2);
   border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  max-height: 72vh;
+  overflow-y: auto;
 }
 .drawer-head {
   display: flex;
@@ -293,18 +308,31 @@ input[type="text"]:focus, input[type="url"]:focus, select:focus {
 
 /* Main Stage */
 .stage-main {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
   max-width: 1520px;
   margin: 0 auto;
-  padding: 12px 20px 24px;
+  padding: 8px 18px 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
-.viewer-stack { display: flex; flex-direction: column; gap: 10px; }
+.viewer-stack {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow: hidden;
+}
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 12px 15px;
 }
-.compact-card { padding: 10px 14px; }
+.compact-card { flex: 0 0 auto; padding: 8px 14px; }
 
 .viewer-head {
   display: flex;
@@ -377,9 +405,9 @@ input[type="text"]:focus, input[type="url"]:focus, select:focus {
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 14px;
-  margin-top: 8px;
-  padding-top: 8px;
+  gap: 6px 14px;
+  margin-top: 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--border);
   font-size: 12px;
 }
@@ -440,12 +468,10 @@ input[type="text"]:focus, input[type="url"]:focus, select:focus {
 .audio-title { font-size: 12px; font-weight: 600; margin-bottom: 5px; }
 audio { width: 100%; height: 32px; }
 
-/* Sticky Unified Transport Card */
+/* Unified Transport Card */
 .transport-card {
-  position: sticky;
-  top: 56px;
-  z-index: 20;
-  padding: 9px 14px;
+  flex: 0 0 auto;
+  padding: 7px 14px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
 }
 .transport-row {
@@ -475,9 +501,9 @@ audio { width: 100%; height: 32px; }
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 8px;
-  padding-top: 8px;
+  gap: 6px 8px;
+  margin-top: 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--border);
 }
 .transport-mode-actions { display: flex; align-items: center; gap: 8px; }
@@ -499,11 +525,12 @@ audio { width: 100%; height: 32px; }
 
 /* Sheet Controls & Stage */
 .preview-mode-bar {
+  flex: 0 0 auto;
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 6px 12px;
   padding: 0 2px;
   font-size: 12px;
 }
@@ -533,11 +560,12 @@ audio { width: 100%; height: 32px; }
 .zoom-ctl input[type="range"] { width: 90px; accent-color: var(--primary); }
 
 .stage-workspace {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   width: 100%;
-  height: calc(100vh - 275px);
-  min-height: 560px;
+  overflow: hidden;
 }
 .sheet-pane {
   position: relative;
@@ -580,8 +608,8 @@ audio { width: 100%; height: 32px; }
   height: 100%;
 }
 
-.stage-workspace.layout-split .sheet-pane { flex: 0 0 var(--split-top, 50%); min-height: 160px; }
-.stage-workspace.layout-split .piano-pane { flex: 1 1 0; min-height: 180px; }
+.stage-workspace.layout-split .sheet-pane { flex: 0 0 var(--split-top, 50%); min-height: 110px; }
+.stage-workspace.layout-split .piano-pane { flex: 1 1 0; min-height: 120px; }
 
 .stage-workspace.layout-sheet .sheet-pane { flex: 1 1 100%; min-height: 0; }
 .stage-workspace.layout-sheet .stage-splitter,
@@ -687,3 +715,10 @@ audio { width: 100%; height: 32px; }
 .empty-hint { color: var(--muted); font-size: 13px; padding: 8px 0; }
 .empty-hint.large { padding: 56px 16px; text-align: center; }
 .hidden { display: none !important; }
+
+/* Graceful fallback for very short viewports */
+@media (max-height: 540px) {
+  body { height: auto; overflow-y: auto; }
+  .stage-main, .viewer-stack { overflow: visible; }
+  .stage-workspace { flex: none; height: 420px; }
+}

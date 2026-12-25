@@ -346,8 +346,8 @@
       this.keyRects = {};
       if (this.cssWidth <= 0 || this.cssHeight <= 0) return;
 
-      this.kbH = Math.round(Math.max(88, Math.min(156, this.cssHeight * 0.30)));
-      this.kbH = Math.min(this.kbH, Math.max(48, this.cssHeight - 40));
+      this.kbH = Math.round(Math.max(66, Math.min(150, this.cssHeight * 0.32)));
+      this.kbH = Math.min(this.kbH, Math.max(48, this.cssHeight - 50));
       this.waterfallH = Math.max(40, this.cssHeight - this.kbH);
       this.hitY = this.waterfallH;
 

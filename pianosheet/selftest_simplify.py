@@ -75,9 +75,77 @@ def _test_1_playability_and_fingering_xml() -> str:
     return "parameterized RH/LH limits + <fingering> above/below + round-trip PASS"
 
 
+def _test_2_dp_fingering_scale_and_chords() -> str:
+    from pianosheet.fingering import assign_fingerings
+
+    # C-major ascending scale (8 notes)
+    scale_midis = [60, 62, 64, 65, 67, 69, 71, 72]
+    scale_rh = [ScoreNote(i * 2, i * 2 + 2, m, "RH", 80) for i, m in enumerate(scale_midis)]
+    out_rh = assign_fingerings(scale_rh)
+    f_rh = [n.fingering for n in out_rh]
+    assert all(f in {1, 2, 3, 4, 5} for f in f_rh), f_rh
+    # Ascending scale should span smoothly from thumb/low finger up to high finger
+    assert f_rh[0] in {1, 2} and f_rh[-1] in {4, 5}, f_rh
+    # No consecutive identical fingers on distinct pitches
+    assert all(f_rh[i] != f_rh[i + 1] for i in range(len(f_rh) - 1)), f_rh
+
+    # 3-note triads: RH C-E-G -> (1, 3, 5), LH C-E-G -> (5, 3, 1)
+    triad_rh = [
+        ScoreNote(0, 8, 60, "RH", 80),
+        ScoreNote(0, 8, 64, "RH", 80),
+        ScoreNote(0, 8, 67, "RH", 80),
+    ]
+    out_tr = sorted(assign_fingerings(triad_rh), key=lambda n: n.midi)
+    assert [n.fingering for n in out_tr] == [1, 3, 5], [n.fingering for n in out_tr]
+
+    triad_lh = [
+        ScoreNote(0, 8, 48, "LH", 80),
+        ScoreNote(0, 8, 52, "LH", 80),
+        ScoreNote(0, 8, 55, "LH", 80),
+    ]
+    out_tl = sorted(assign_fingerings(triad_lh), key=lambda n: n.midi)
+    assert [n.fingering for n in out_tl] == [5, 3, 1], [n.fingering for n in out_tl]
+
+    # Vocal notes untouched
+    voc = [ScoreNote(0, 4, 67, "Vocal", 80)]
+    assert assign_fingerings(voc)[0].fingering is None
+    return f"scale={f_rh}, RH triad=(1,3,5), LH triad=(5,3,1)"
+
+
+def _test_3_fingering_2voice_no_collision() -> str:
+    from pianosheet.fingering import assign_fingerings
+
+    # Exact g-dragon-untitled m36 beat 4 texture in RH:
+    # v1: F#4(66) + B4(71) held 12..16
+    # v2: D#4(63) 12..13 -> E4(64) 13..14 -> D#4(63) 14..15 -> C#4(61) 15..18
+    notes = [
+        ScoreNote(12, 16, 66, "RH", 90, voice=1),
+        ScoreNote(12, 16, 71, "RH", 100, voice=1),
+        ScoreNote(12, 13, 63, "RH", 85, voice=2),
+        ScoreNote(13, 14, 64, "RH", 80, voice=2),
+        ScoreNote(14, 15, 63, "RH", 78, voice=2),
+        ScoreNote(15, 18, 61, "RH", 82, voice=2),
+    ]
+    out = assign_fingerings(notes)
+    assert all(n.fingering in {1, 2, 3, 4, 5} for n in out), out
+    # Every simultaneously sounding pair in RH must have distinct fingerings
+    for i in range(len(out)):
+        for j in range(i + 1, len(out)):
+            a, b = out[i], out[j]
+            if a.slot_on < b.slot_off and b.slot_on < a.slot_off:
+                assert a.fingering != b.fingering, f"Finger collision: {a} vs {b}"
+                if a.midi < b.midi:
+                    assert a.fingering < b.fingering, f"Crossed RH fingers: {a} vs {b}"
+                elif b.midi < a.midi:
+                    assert b.fingering < a.fingering, f"Crossed RH fingers: {a} vs {b}"
+    return "2-voice RH m36 texture has zero finger collisions & proper order"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Playability limits & fingering XML", _test_1_playability_and_fingering_xml),
+        ("2 DP fingering scale & chords", _test_2_dp_fingering_scale_and_chords),
+        ("3 DP fingering 2-voice no collision", _test_3_fingering_2voice_no_collision),
     ]
     passed = 0
     for name, fn in tests:

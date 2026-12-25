@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
-from pianosheet.common import MeasureInfo, ScoreNote
+from pianosheet.common import MeasureInfo, PianoSheetError, ScoreNote
 from pianosheet.lyrics_dp import (
     align_syllables_to_notes_dp,
     build_cue_phrases,
@@ -378,6 +381,214 @@ def _test_5_monotonic_note_dp_melisma_and_overflow() -> str:
     return "1-to-1 onset, melisma extend=True, 3-for-2 overflow isolation, cue_phrases PASS"
 
 
+def _test_6_orchestrator_mock_worker_and_lock_merge() -> str:
+    from pianosheet.lyrics_align import (
+        align_song_lyrics,
+        load_lyrics,
+        lyrics_path,
+        recompute_cue_phrases,
+        save_lyrics_atomic,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="ps_lyrics_test_") as tmp_str:
+        results_root = Path(tmp_str)
+
+        # --- Track B fixture ---
+        tb_id = "song_tb"
+        ss2_dir = results_root / "v2-track-b" / tb_id / "ss2"
+        ss2_dir.mkdir(parents=True, exist_ok=True)
+        tb_stems = results_root / "v2-track-b" / tb_id / "stems"
+        tb_stems.mkdir(parents=True, exist_ok=True)
+        (tb_stems / "vocals.mp3").write_bytes(b"ID3DUMMY")
+
+        events = {
+            "events": [
+                {
+                    "time": 0.0,
+                    "values": {
+                        "meter": "4/4",
+                        "key": "C major",
+                        "melody": [
+                            {"end_time": 0.5, "pitch": 60, "track": 0},
+                            {"end_time": 1.0, "pitch": 62, "track": 0},
+                        ],
+                    },
+                },
+                {
+                    "time": 0.5,
+                    "values": {
+                        "melody": [
+                            {"end_time": 1.0, "pitch": 62, "track": 0},
+                        ]
+                    },
+                },
+                {
+                    "time": 2.0,
+                    "values": {
+                        "melody": [
+                            {"end_time": 2.5, "pitch": 64, "track": 0},
+                        ]
+                    },
+                },
+                {
+                    "time": 2.5,
+                    "values": {
+                        "melody": [
+                            {"end_time": 3.0, "pitch": 65, "track": 0},
+                        ]
+                    },
+                },
+            ]
+        }
+        playback = {
+            "measures": [
+                {"index": 0, "start": 0.0, "end": 2.0, "score_start": 0.0, "score_end": 1.0},
+                {"index": 1, "start": 2.0, "end": 4.0, "score_start": 1.0, "score_end": 2.0},
+            ]
+        }
+        (ss2_dir / "events.json").write_text(json.dumps(events), encoding="utf-8")
+        (ss2_dir / "playback.json").write_text(json.dumps(playback), encoding="utf-8")
+
+        raw_lyrics = "[Verse]\nHello world\n\n[Chorus]\nStay here"
+
+        def _make_mock_worker(shift_s: float = 0.0):
+            def _worker(request_payload: dict) -> dict:
+                assert Path(request_payload["vocals_path"]).is_file()
+                stanzas_req = request_payload["stanzas"]
+                spans = []
+                aligned_syls = []
+                t = 0.05 + shift_s
+                for st_idx, st in enumerate(stanzas_req):
+                    st_start = t
+                    for ln in st["lines"]:
+                        for tok in ln["tokens"]:
+                            aligned_syls.append(
+                                {
+                                    "stanza_idx": st_idx,
+                                    "line_id": ln["id"],
+                                    "text": tok["surface"],
+                                    "align_token": tok["align_token"],
+                                    "syllabic": tok["syllabic"],
+                                    "lang": tok["lang"],
+                                    "start_s": round(t, 4),
+                                    "end_s": round(t + 0.4, 4),
+                                    "confidence": 0.92,
+                                }
+                            )
+                            t += 0.5
+                    spans.append(
+                        {
+                            "stanza_idx": st_idx,
+                            "seg_start": st_idx,
+                            "seg_end": st_idx + 1,
+                            "start_s": round(st_start, 4),
+                            "end_s": round(t - 0.1, 4),
+                            "score": 0.9,
+                            "is_auto_repeat": False,
+                            "is_unmatched": False,
+                        }
+                    )
+                    t += 1.0
+                return {
+                    "device_used": "cpu",
+                    "spans": spans,
+                    "syllables": aligned_syls,
+                }
+
+            return _worker
+
+        # 1. Missing .venv-lyrics raises actionable PianoSheetError
+        try:
+            align_song_lyrics(tb_id, raw_lyrics, results_root, worker_cmd_override=None)
+            raise AssertionError("Expected PianoSheetError when .venv-lyrics is missing")
+        except PianoSheetError as exc:
+            assert "tools/setup_lyrics_venv.ps1" in str(exc), f"Unexpected message: {exc}"
+
+        # 2. First Track-B alignment -> version=1, revision=1
+        out1 = align_song_lyrics(
+            tb_id,
+            raw_lyrics,
+            results_root,
+            worker_cmd_override=_make_mock_worker(0.0),
+        )
+        p1 = lyrics_path(tb_id, results_root)
+        assert p1.is_file() and load_lyrics(tb_id, results_root) is not None
+        assert out1["version"] == 1 and out1["revision"] == 1
+        assert out1["mode"] == "track_b"
+        assert len(out1["stanzas"]) == 2
+        assert len(out1["cue_phrases"]) == 2
+        assert recompute_cue_phrases(out1) == out1["cue_phrases"]
+        for sy in out1["syllables"]:
+            for forbidden in ("note_index", "extend_to_slot", "beat_slot"):
+                assert forbidden not in sy, f"Forbidden key {forbidden} in {sy}"
+            for req in ("start_s", "end_s", "slot_on", "extend", "measure_index"):
+                assert req in sy, f"Missing {req} in {sy}"
+            assert isinstance(sy["extend"], bool), sy
+
+        # 3. Stanza-level lock preserved across re-align (revision == 2)
+        out1["stanzas"][0]["locked"] = True
+        first_st_id = out1["stanzas"][0]["id"]
+        orig_first_start = next(s["start_s"] for s in out1["syllables"] if s["stanza_id"] == first_st_id)
+        save_lyrics_atomic(tb_id, out1, results_root)
+
+        out2 = align_song_lyrics(
+            tb_id,
+            raw_lyrics,
+            results_root,
+            worker_cmd_override=_make_mock_worker(0.25),
+            preserve_locked=True,
+        )
+        assert out2["revision"] == 2
+        st0_after = next(st for st in out2["stanzas"] if st["id"] == first_st_id)
+        assert st0_after["locked"] is True
+        st0_syl_start = next(s["start_s"] for s in out2["syllables"] if s["stanza_id"] == first_st_id)
+        assert abs(st0_syl_start - orig_first_start) < 1e-6, (st0_syl_start, orig_first_start)
+        second_st_id = out2["stanzas"][1]["id"]
+        st1_syl_start = next(s["start_s"] for s in out2["syllables"] if s["stanza_id"] == second_st_id)
+        assert st1_syl_start > 2.1, f"Expected unlocked stanza 1 to shift, got {st1_syl_start}"
+
+        # 4. Single syllable-level lock freezes its entire stanza (revision == 3)
+        st1_first_syl = next(s for s in out2["syllables"] if s["stanza_id"] == second_st_id)
+        st1_first_syl["locked"] = True
+        pinned_st1_start = st1_first_syl["start_s"]
+        save_lyrics_atomic(tb_id, out2, results_root)
+
+        out3 = align_song_lyrics(
+            tb_id,
+            raw_lyrics,
+            results_root,
+            worker_cmd_override=_make_mock_worker(0.50),
+            preserve_locked=True,
+        )
+        assert out3["revision"] == 3
+        st1_syl_after = next(s for s in out3["syllables"] if s["stanza_id"] == second_st_id)
+        assert abs(st1_syl_after["start_s"] - pinned_st1_start) < 1e-6, (st1_syl_after, pinned_st1_start)
+
+        # --- Track A VAD fallback fixture ---
+        ta_id = "song_ta"
+        ta_stems = results_root / "v2-track-a" / ta_id / "stems"
+        ta_stems.mkdir(parents=True, exist_ok=True)
+        (ta_stems / "vocals.mp3").write_bytes(b"ID3DUMMY")
+        (results_root / "v2-track-a" / ta_id / "report.json").write_text(
+            json.dumps({"title": "TA Test", "bpm": 120.0}),
+            encoding="utf-8",
+        )
+        out_ta = align_song_lyrics(
+            ta_id,
+            raw_lyrics,
+            results_root,
+            worker_cmd_override=_make_mock_worker(0.0),
+        )
+        assert out_ta["version"] == 1 and out_ta["revision"] == 1
+        assert out_ta["mode"] == "track_a_vad"
+        assert len(out_ta["syllables"]) == 4
+        for sy in out_ta["syllables"]:
+            for forbidden in ("note_index", "extend_to_slot", "beat_slot"):
+                assert forbidden not in sy, f"Forbidden key {forbidden} in {sy}"
+
+    return "Track-B & Track-A VAD mock worker, schema, stanza/syllable lock merge, missing venv error PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Parser LRC & explicit repeats", _test_1_parser_lrc_and_repeats),
@@ -385,6 +596,7 @@ def run_self_test() -> int:
         ("3 Chunk stitching continuity", _test_3_chunk_stitching_continuity),
         ("4 Semi-Markov repeat & glued segments", _test_4_semi_markov_repeat_and_glued_segments),
         ("5 Monotonic note DP melisma & overflow", _test_5_monotonic_note_dp_melisma_and_overflow),
+        ("6 Orchestrator mock worker & lock merge", _test_6_orchestrator_mock_worker_and_lock_merge),
     ]
     passed = 0
     for name, fn in tests:

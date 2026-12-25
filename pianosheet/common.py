@@ -10,6 +10,7 @@ SS2_VENV_PYTHON = REPO_ROOT / ".venv-sheetsage2" / "Scripts" / "python.exe"
 SS2_SNAPSHOT_DIR = REPO_ROOT / "Datasets" / "sheetsage2" / "SheetSage2"
 TRACK_A_VENV_PYTHON = REPO_ROOT / ".venv-track-a" / "Scripts" / "python.exe"
 TRACK_A_MODELS_DIR = REPO_ROOT / "Datasets" / "track-a-models"
+LYRICS_VENV_PYTHON = REPO_ROOT / ".venv-lyrics" / "Scripts" / "python.exe"
 
 SLOTS_PER_BEAT = 4  # 16th-note grid: 4 slots = 1 quarter-note beat
 VOCAL_OCTAVE_AUTO_THRESHOLD = 71  # Median MIDI > B4 (71) -> shift down 1 octave (-12)

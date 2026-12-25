@@ -1192,10 +1192,10 @@
           ["📝 校對報告 (proofread.md)", urls.proofread_md],
         ]
       : [
-          ["📄 Piano-Vocal PDF", urls.piano_pdf],
-          ["📄 Lead Sheet PDF", urls.leadsheet_pdf],
-          ["🎼 Piano MusicXML", urls.piano_musicxml],
-          ["🎼 Lead Sheet MusicXML", urls.leadsheet_musicxml],
+          ["📄 彈唱總譜 (3行) PDF", urls.piano_pdf],
+          ["📄 主旋律簡譜 PDF", urls.leadsheet_pdf],
+          ["🎼 彈唱總譜 MusicXML", urls.piano_musicxml],
+          ["🎼 主旋律簡譜 MusicXML", urls.leadsheet_musicxml],
           ["🎹 下載 MIDI", urls.piano_mid],
           ["📝 校對報告 (proofread.md)", urls.proofread_md],
         ];
@@ -1233,10 +1233,10 @@
     viewTitle.textContent = song.title;
 
     const views = [];
-    if (song.track_a) views.push({ key: "a_piano", label: "原曲 / 簡化譜" });
-    if (!song.track_a && song.track_b) views.push({ key: "variant_solo", label: "初學者獨奏譜" });
-    if (song.track_b) views.push({ key: "b_piano", label: "Piano-Vocal" });
-    if (song.track_b?.urls?.leadsheet_pdf) views.push({ key: "b_leadsheet", label: "Lead Sheet" });
+    if (song.track_a) views.push({ key: "a_piano", label: "鋼琴譜" });
+    if (!song.track_a && song.track_b) views.push({ key: "variant_solo", label: "獨奏簡化譜" });
+    if (song.track_b) views.push({ key: "b_piano", label: "彈唱總譜 (3行)" });
+    if (song.track_b?.urls?.leadsheet_pdf) views.push({ key: "b_leadsheet", label: "主旋律簡譜" });
     if (!views.some((v) => v.key === activeViewKey)) {
       activeViewKey = song.track_a ? "a_piano" : "b_piano";
     }

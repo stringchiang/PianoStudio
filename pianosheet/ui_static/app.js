@@ -28,6 +28,11 @@
   const songCount = document.getElementById("song-count");
 
   // ---- Viewer Header, Download Menu & Verify Panel ----
+  const songHeaderCard = document.getElementById("song-header-card");
+  const toggleSongHeaderBtn = document.getElementById("toggle-song-header-btn");
+  const collapseSongHeaderBtn = document.getElementById("collapse-song-header-btn");
+  const topbarSongLabel = document.getElementById("topbar-song-label");
+  const toggleSongHeaderArrow = document.getElementById("toggle-song-header-arrow");
   const viewerEmpty = document.getElementById("viewer-empty");
   const viewerBody = document.getElementById("viewer-body");
   const viewTitle = document.getElementById("view-title");
@@ -125,6 +130,7 @@
   let pianoRangeMode = "auto"; // "auto" | "88"
   let pianoBarLabelMode = "solfege"; // "solfege" | "note" | "fingering" | "none"
   let pianoLabelMode = "solfege"; // "solfege" | "note" | "none"
+  let songHeaderCollapsed = false;
   try {
     const savedTheme = localStorage.getItem("pianosheet_sheet_theme");
     if (savedTheme === "dark" || savedTheme === "light") sheetTheme = savedTheme;
@@ -136,6 +142,7 @@
     if (["solfege", "note", "fingering", "none"].includes(savedBarLabel)) pianoBarLabelMode = savedBarLabel;
     const savedLabel = localStorage.getItem("pianosheet_piano_label");
     if (savedLabel === "solfege" || savedLabel === "note" || savedLabel === "none") pianoLabelMode = savedLabel;
+    songHeaderCollapsed = localStorage.getItem("pianosheet_header_collapsed") === "1";
   } catch {
     /* ignore storage errors */
   }
@@ -233,8 +240,43 @@
       downloadMenu.classList.add("hidden");
     }
   });
-  toggleVerifyBtn?.addEventListener("click", () => verifyPanel?.classList.toggle("hidden"));
-  toggleSlidersBtn?.addEventListener("click", () => stemSlidersPanel?.classList.toggle("hidden"));
+  toggleVerifyBtn?.addEventListener("click", () => {
+    verifyPanel?.classList.toggle("hidden");
+    requestAnimationFrame(() => pianoRoll?.resize());
+  });
+  toggleSlidersBtn?.addEventListener("click", () => {
+    stemSlidersPanel?.classList.toggle("hidden");
+    requestAnimationFrame(() => pianoRoll?.resize());
+  });
+
+  // ---- Collapsible Song Header Card ----
+  function applySongHeaderCollapsed(collapsed, { persist = true } = {}) {
+    songHeaderCollapsed = Boolean(collapsed);
+    songHeaderCard?.classList.toggle("hidden", songHeaderCollapsed);
+    if (songHeaderCollapsed) downloadMenu?.classList.add("hidden");
+    if (toggleSongHeaderBtn) {
+      toggleSongHeaderBtn.classList.toggle("is-collapsed", songHeaderCollapsed);
+      toggleSongHeaderBtn.setAttribute("aria-expanded", songHeaderCollapsed ? "false" : "true");
+      toggleSongHeaderBtn.title = songHeaderCollapsed ? "展開曲目標題與難度列" : "收折曲目標題與難度列";
+    }
+    if (toggleSongHeaderArrow) {
+      toggleSongHeaderArrow.textContent = songHeaderCollapsed ? "▾" : "▴";
+    }
+    if (topbarSongLabel) {
+      const title = getActiveSong()?.title;
+      topbarSongLabel.textContent = songHeaderCollapsed && title ? title : "曲目設定";
+    }
+    if (persist) {
+      try {
+        localStorage.setItem("pianosheet_header_collapsed", songHeaderCollapsed ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+    }
+    requestAnimationFrame(() => pianoRoll?.resize());
+  }
+  toggleSongHeaderBtn?.addEventListener("click", () => applySongHeaderCollapsed(!songHeaderCollapsed));
+  collapseSongHeaderBtn?.addEventListener("click", () => applySongHeaderCollapsed(true));
 
   // ---- Sheet Theme Toggle (Light / Dark) ----
   function applySheetTheme(mode) {
@@ -252,6 +294,7 @@
   sheetLightBtn?.addEventListener("click", () => applySheetTheme("light"));
   sheetDarkBtn?.addEventListener("click", () => applySheetTheme("dark"));
   applySheetTheme(sheetTheme);
+  applySongHeaderCollapsed(songHeaderCollapsed, { persist: false });
 
   // ---- Upload / YouTube Form ----
   function renderPickedFiles() {
@@ -1512,11 +1555,14 @@
     if (!song) {
       viewerEmpty.classList.remove("hidden");
       viewerBody.classList.add("hidden");
+      toggleSongHeaderBtn?.classList.add("hidden");
       return;
     }
     viewerEmpty.classList.add("hidden");
     viewerBody.classList.remove("hidden");
+    toggleSongHeaderBtn?.classList.remove("hidden");
     viewTitle.textContent = song.title;
+    applySongHeaderCollapsed(songHeaderCollapsed, { persist: false });
 
     const views = [];
     if (song.track_a) views.push({ key: "a_piano", label: "鋼琴譜" });

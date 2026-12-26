@@ -18,6 +18,9 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <button id="toggle-song-header-btn" class="btn btn-ghost small hidden" type="button" title="收折或展開曲目標題與難度列" aria-expanded="true">
+          🎛 <span id="topbar-song-label" class="topbar-song-label">曲目設定</span> <span id="toggle-song-header-arrow">▴</span>
+        </button>
         <button id="toggle-library-btn" class="btn btn-ghost small" type="button">
           📚 曲庫 (<span id="song-count">0</span>) ▾
         </button>
@@ -216,7 +219,7 @@
 
     <div id="viewer-body" class="viewer-stack hidden">
       <!-- Compact Song Header + Difficulty/Key/Fingering + Unified Download & Collapsible Verify -->
-      <section class="card compact-card">
+      <section id="song-header-card" class="card compact-card">
         <div class="viewer-head">
           <div class="title-group">
             <h2 id="view-title">—</h2>
@@ -230,6 +233,7 @@
               <div id="download-menu" class="dropdown-menu hidden"></div>
             </div>
             <button id="toggle-verify-btn" type="button" class="btn btn-ghost small">🛠 驗證對照 ▾</button>
+            <button id="collapse-song-header-btn" type="button" class="btn btn-ghost small" title="收折曲目與難度列（釋放畫面高度）">▴ 收折</button>
           </div>
         </div>
 

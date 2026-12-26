@@ -31,11 +31,12 @@ class ParsedToken:
 
 @dataclass
 class ParsedLine:
-    """Single parsed line of lyrics with optional LRC timestamp anchor."""
+    """Single parsed line of lyrics with optional LRC timestamp anchor and translation."""
 
     text: str
     tokens: list[ParsedToken]
     lrc_start_s: float | None = None
+    translation: str | None = None
 
 
 @dataclass
@@ -798,17 +799,144 @@ def tokenize_line_runs(line_text: str, language_hint: str = "auto") -> list[Pars
 
 
 # ---------------------------------------------------------------------------
-# Full Input Parser
+# Bilingual Interleaved Lyrics Detection & Full Input Parser
 # ---------------------------------------------------------------------------
+
+VALID_BILINGUAL_MODES: frozenset[str] = frozenset({"auto", "none", "orig_first", "trans_first"})
+
+
+def _dominant_line_script(text: str) -> str | None:
+    """Classify a lyric line's dominant script: 'ko' | 'ja' | 'zh' | 'en' | None."""
+    n_ko = 0
+    n_kana = 0
+    n_han = 0
+    n_en = 0
+    for ch in text:
+        if _is_hangul(ch):
+            n_ko += 1
+        elif _is_kana(ch):
+            n_kana += 1
+        elif _is_han(ch):
+            n_han += 1
+        elif ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            n_en += 1
+    total = n_ko + n_kana + n_han + n_en
+    if total == 0:
+        return None
+    if n_kana > 0 and (n_kana + n_han) >= max(n_ko, n_en):
+        return "ja"
+    if n_ko > 0 and n_ko >= max(n_han, n_en):
+        return "ko"
+    if n_han > 0 and n_han >= n_en:
+        return "zh"
+    return "en"
+
+
+def _extract_non_structural_lines(raw_text: str) -> list[tuple[str, float | None]]:
+    """Return `(clean_text, lrc_start_s)` for lyric lines (skipping headers/meta/repeats)."""
+    out: list[tuple[str, float | None]] = []
+    for raw_ln in raw_text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if _LRC_META_RE.match(s):
+            continue
+        if _SECTION_HEADER_RE.match(s):
+            continue
+        if _STANDALONE_REPEAT_RE.match(s):
+            continue
+        if _REPEAT_DIRECTIVE_RE.match(s):
+            continue
+        clean, ts = _strip_lrc_timestamps(s)
+        if not clean:
+            continue
+        out.append((clean, ts))
+    return out
+
+
+def detect_bilingual_mode(raw_text: str) -> str:
+    """Detect whether lyrics alternate original/translation lines.
+
+    Returns `'none'`, `'orig_first'`, or `'trans_first'`.
+    """
+    lines = _extract_non_structural_lines(raw_text)
+    n_pairs = len(lines) // 2
+    if n_pairs < 2:
+        return "none"
+
+    pairs = [(lines[2 * i], lines[2 * i + 1]) for i in range(n_pairs)]
+
+    # Fast check: LRC duplicate timestamps on consecutive lines -> orig_first
+    same_ts_pairs = sum(
+        1
+        for (_, ts_a), (_, ts_b) in pairs
+        if ts_a is not None and ts_b is not None and abs(ts_a - ts_b) <= 0.05
+    )
+    lrc_pairs = sum(
+        1 for (_, ts_a), (_, ts_b) in pairs if ts_a is not None and ts_b is not None
+    )
+    if lrc_pairs >= 2 and (same_ts_pairs / lrc_pairs) >= 0.60:
+        return "orig_first"
+
+    scripts_a = [_dominant_line_script(a[0]) for a, _ in pairs]
+    scripts_b = [_dominant_line_script(b[0]) for _, b in pairs]
+    valid_pairs = [
+        (sa, sb) for sa, sb in zip(scripts_a, scripts_b) if sa is not None and sb is not None
+    ]
+    if len(valid_pairs) < 2:
+        return "none"
+
+    diff_count = sum(1 for sa, sb in valid_pairs if sa != sb)
+    if (diff_count / len(valid_pairs)) < 0.75:
+        return "none"
+
+    # One side must be strongly consistent (single translation script)
+    def _consistency(seq: list[str]) -> tuple[str, float]:
+        counts: dict[str, int] = {}
+        for x in seq:
+            counts[x] = counts.get(x, 0) + 1
+        top_lang, top_n = max(counts.items(), key=lambda kv: kv[1])
+        return top_lang, top_n / len(seq)
+
+    top_a, cons_a = _consistency([sa for sa, _ in valid_pairs])
+    top_b, cons_b = _consistency([sb for _, sb in valid_pairs])
+    if max(cons_a, cons_b) < 0.75:
+        return "none"
+
+    # For bilingual pairs involving English vs CJK/Korean:
+    # - Korean / Japanese paired with Chinese -> Chinese is the translation
+    # - English paired with Chinese -> English is usually original, Chinese is translation
+    if top_a == "zh" and top_b in {"en", "ko", "ja"} and cons_b >= 0.75:
+        return "trans_first"
+    return "orig_first"
+
+
+def _split_double_blank_sections(raw_text: str) -> list[str]:
+    norm = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    return [chunk for chunk in re.split(r"\n(?:[ \t]*\n){2,}", norm) if chunk.strip()]
+
 
 def parse_lyrics_input(
     raw_text: str,
     source_format: str = "paste",
     language_hint: str = "auto",
+    bilingual_mode: str = "auto",
 ) -> list[ParsedStanza]:
-    """Parse pasted text, `.txt`, or `.lrc` into structured `ParsedStanza` objects."""
+    """Parse pasted text, `.txt`, or `.lrc` into structured `ParsedStanza` objects.
+
+    Supports `bilingual_mode`: `"auto" | "none" | "orig_first" | "trans_first"`.
+    When bilingual, only the original line is tokenized for alignment while the
+    translation is stored on `ParsedLine.translation`.
+    """
     if not raw_text or not raw_text.strip():
         return []
+
+    req_bi = (bilingual_mode or "auto").strip().lower()
+    if req_bi not in VALID_BILINGUAL_MODES:
+        raise ValueError(
+            f"Unsupported bilingual_mode {bilingual_mode!r}; expected one of {sorted(VALID_BILINGUAL_MODES)}"
+        )
+    effective_bi = detect_bilingual_mode(raw_text) if req_bi == "auto" else req_bi
 
     strip_meta = True  # Always safely strip [ar:] / [ti:] / [al:] / [by:] / [offset:]
     blocks, had_blank_or_header = _expand_stanzas_structured(
@@ -816,7 +944,92 @@ def parse_lyrics_input(
         strip_lrc_meta=strip_meta,
     )
 
-    # Fallback: if there are zero blank lines and zero section headers, split into 4-line chunks
+    if effective_bi in {"orig_first", "trans_first"}:
+        # Pair lines inside each block into (orig_text, orig_ts, trans_text)
+        has_explicit_headers = any(bool(lbl) for lbl, _, _ in blocks)
+        paired_blocks: list[tuple[str, list[tuple[str, float | None, str | None]], bool]] = []
+        for label, raw_lines, is_rep in blocks:
+            clean_items: list[tuple[str, float | None]] = []
+            for rl in raw_lines:
+                c_txt, ts = _strip_lrc_timestamps(rl)
+                if c_txt:
+                    clean_items.append((c_txt, ts))
+            paired: list[tuple[str, float | None, str | None]] = []
+            for i in range(0, len(clean_items), 2):
+                if i + 1 < len(clean_items):
+                    a_txt, a_ts = clean_items[i]
+                    b_txt, b_ts = clean_items[i + 1]
+                    if effective_bi == "orig_first":
+                        paired.append((a_txt, a_ts if a_ts is not None else b_ts, b_txt))
+                    else:
+                        paired.append((b_txt, b_ts if b_ts is not None else a_ts, a_txt))
+                else:
+                    solo_txt, solo_ts = clean_items[i]
+                    paired.append((solo_txt, solo_ts, None))
+            if paired:
+                paired_blocks.append((label, paired, is_rep))
+
+        # Handle blank-line-between-every-pair formatting (e.g. Korean+Chinese pasted lyrics)
+        one_line_blocks = sum(1 for _, pls, _ in paired_blocks if len(pls) <= 1)
+        if not has_explicit_headers and len(paired_blocks) >= 2 and (one_line_blocks / len(paired_blocks)) >= 0.8:
+            # First try double blank lines if present
+            dbl_chunks = _split_double_blank_sections(raw_text)
+            if len(dbl_chunks) >= 2:
+                regrouped: list[tuple[str, list[tuple[str, float | None, str | None]], bool]] = []
+                for chunk in dbl_chunks:
+                    c_items = _extract_non_structural_lines(chunk)
+                    c_paired: list[tuple[str, float | None, str | None]] = []
+                    for i in range(0, len(c_items), 2):
+                        if i + 1 < len(c_items):
+                            a_txt, a_ts = c_items[i]
+                            b_txt, b_ts = c_items[i + 1]
+                            if effective_bi == "orig_first":
+                                c_paired.append((a_txt, a_ts if a_ts is not None else b_ts, b_txt))
+                            else:
+                                c_paired.append((b_txt, b_ts if b_ts is not None else a_ts, a_txt))
+                        else:
+                            c_paired.append((c_items[i][0], c_items[i][1], None))
+                    if c_paired:
+                        regrouped.append(("", c_paired, False))
+                if regrouped:
+                    paired_blocks = regrouped
+            else:
+                flat = [p for _, pls, _ in paired_blocks for p in pls]
+                paired_blocks = [
+                    ("", flat[i : i + 4], False) for i in range(0, len(flat), 4)
+                ]
+        elif not had_blank_or_header and len(paired_blocks) == 1 and not paired_blocks[0][0]:
+            flat = paired_blocks[0][1]
+            paired_blocks = [
+                ("", flat[i : i + 4], False) for i in range(0, len(flat), 4)
+            ]
+
+        stanzas_bi: list[ParsedStanza] = []
+        for label, paired_lines, is_rep in paired_blocks:
+            parsed_lines_bi: list[ParsedLine] = []
+            stanza_lrc_start: float | None = None
+            for orig_txt, ts, trans_txt in paired_lines:
+                if ts is not None and stanza_lrc_start is None:
+                    stanza_lrc_start = ts
+                tokens = tokenize_line_runs(orig_txt, language_hint=language_hint)
+                parsed_lines_bi.append(
+                    ParsedLine(text=orig_txt, tokens=tokens, lrc_start_s=ts, translation=trans_txt)
+                )
+            if not parsed_lines_bi:
+                continue
+            idx = len(stanzas_bi)
+            stanzas_bi.append(
+                ParsedStanza(
+                    source_idx=idx,
+                    label=label if label else f"Stanza {idx + 1}",
+                    lines=parsed_lines_bi,
+                    lrc_start_s=stanza_lrc_start,
+                    explicit_repeat=is_rep,
+                )
+            )
+        return stanzas_bi
+
+    # Monolingual path
     if not had_blank_or_header and len(blocks) == 1 and not blocks[0][0]:
         _, all_lines, _ = blocks[0]
         blocks = [

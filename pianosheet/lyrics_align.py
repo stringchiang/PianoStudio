@@ -457,6 +457,7 @@ def align_song_lyrics(
     log_cb: Callable[[str], None] | None = None,
     worker_cmd_override: Callable | None = None,
     preserve_locked: bool = True,
+    bilingual_mode: str = "auto",
 ) -> dict:
     """Align multilingual lyrics onto a song's vocal track and save `lyrics.json` atomically."""
     if worker_cmd_override is None and not LYRICS_VENV_PYTHON.is_file():
@@ -469,6 +470,7 @@ def align_song_lyrics(
         raw_text,
         source_format=source_format,
         language_hint=language_hint,
+        bilingual_mode=bilingual_mode,
     )
     if not parsed_stanzas:
         raise PianoSheetError("No alignable lyrics lines found in input.")
@@ -479,6 +481,7 @@ def align_song_lyrics(
 
     req_stanzas: list[dict] = []
     line_text_by_id: dict[str, str] = {}
+    line_trans_by_id: dict[str, str | None] = {}
     line_order_by_st: dict[int, list[str]] = {}
     for st in parsed_stanzas:
         req_lines: list[dict] = []
@@ -487,6 +490,7 @@ def align_song_lyrics(
             lid = f"ln_{st.source_idx}_{l_idx}"
             lids.append(lid)
             line_text_by_id[lid] = ln.text
+            line_trans_by_id[lid] = ln.translation
             req_lines.append(
                 {
                     "id": lid,
@@ -610,6 +614,7 @@ def align_song_lyrics(
                         "id": new_lid,
                         "stanza_id": st_id,
                         "text": line_text_by_id.get(old_lid, ""),
+                        "translation": line_trans_by_id.get(old_lid),
                         "syllable_ids": [],
                     }
                 )
@@ -687,6 +692,7 @@ def align_song_lyrics(
         "raw_text": raw_text,
         "source_format": source_format,
         "language_hint": language_hint,
+        "bilingual_mode": bilingual_mode,
         "device_used": str(worker_out.get("device_used", device)),
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "stanzas": stanzas_out,
@@ -720,6 +726,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results-root", default=str(REPO_ROOT / "results"), help="Results directory")
     parser.add_argument("--format", default="paste", choices=["paste", "lrc", "txt"], dest="source_format")
     parser.add_argument("--lang", default="auto", dest="language_hint")
+    parser.add_argument(
+        "--bilingual-mode",
+        default="auto",
+        choices=["auto", "none", "orig_first", "trans_first"],
+        dest="bilingual_mode",
+    )
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     parser.add_argument("--no-preserve-locked", action="store_true")
     args = parser.parse_args(argv)
@@ -733,6 +745,7 @@ def main(argv: list[str] | None = None) -> int:
         language_hint=args.language_hint,
         device=args.device,
         preserve_locked=not args.no_preserve_locked,
+        bilingual_mode=args.bilingual_mode,
         log_cb=print,
     )
     print(

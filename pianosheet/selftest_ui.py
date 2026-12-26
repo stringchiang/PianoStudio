@@ -608,6 +608,7 @@ def _test_9_lyrics_api_concurrency_and_cleanup() -> str:
             device="auto",
             log_cb=None,
             preserve_locked=True,
+            bilingual_mode="auto",
         ):
             from pianosheet.lyrics_align import save_lyrics_atomic
 
@@ -868,6 +869,7 @@ def _test_12_lyrics_ui_wiring() -> str:
             b"toggle-lyrics-panel-btn",
             b"lyrics-drawer",
             b"lyric-popover",
+            b"lyrics-bilingual-select",
         ):
             assert token in html, f"Missing lyrics UI token: {token}"
 

@@ -1161,6 +1161,108 @@ def _test_9_per_measure_cue_layout_and_worker_helpers() -> str:
     return "per-measure cues (1/bar, 8.5pt italic, line-break /) & worker helpers OK"
 
 
+def _test_10_bilingual_interleaved_lyrics() -> str:
+    import json
+    import tempfile
+    from pathlib import Path
+    from pianosheet.lyrics_align import align_song_lyrics
+    from pianosheet.lyrics_parse import detect_bilingual_mode, parse_lyrics_input
+    from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
+
+    # 1. Exact user sample: Korean + Traditional Chinese with blank line between each pair
+    ko_zh_sample = (
+        "여전히 널 느낄 수 있지만\n"
+        "我依然能感受得到你的一切 但\n\n"
+        "꺼진 불꽃처럼 타들어가버린\n"
+        "就像熄滅的煙火般 燃燒殆盡\n\n"
+        "우리 사랑 모두 다 너무 아프지만\n"
+        "我們的愛雖然全是如此傷痛 但\n"
+    )
+    assert detect_bilingual_mode(ko_zh_sample) == "orig_first"
+    parsed = parse_lyrics_input(ko_zh_sample, bilingual_mode="auto")
+    assert len(parsed) == 1, f"Expected 1 regrouped stanza, got {len(parsed)}"
+    assert len(parsed[0].lines) == 3, f"Expected 3 Korean lines, got {len(parsed[0].lines)}"
+    assert parsed[0].lines[0].text == "여전히 널 느낄 수 있지만"
+    assert parsed[0].lines[0].translation == "我依然能感受得到你的一切 但"
+    assert parsed[0].lines[1].translation == "就像熄滅的煙火般 燃燒殆盡"
+    assert parsed[0].lines[2].translation == "我們的愛雖然全是如此傷痛 但"
+    for ln in parsed[0].lines:
+        assert all(tok.lang == "ko" for tok in ln.tokens), f"Non-Korean token leaked: {ln.tokens}"
+        assert all(not (0x4E00 <= ord(ch) <= 0x9FFF) for tok in ln.tokens for ch in tok.surface)
+
+    # 2. trans_first (Chinese line above Korean line)
+    zh_ko_sample = (
+        "我依然能感受得到你的一切 但\n"
+        "여전히 널 느낄 수 있지만\n\n"
+        "就像熄滅的煙火般 燃燒殆盡\n"
+        "꺼진 불꽃처럼 타들어가버린\n"
+    )
+    parsed_tf = parse_lyrics_input(zh_ko_sample, bilingual_mode="trans_first")
+    assert len(parsed_tf) == 1 and len(parsed_tf[0].lines) == 2
+    assert parsed_tf[0].lines[0].text == "여전히 널 느낄 수 있지만"
+    assert parsed_tf[0].lines[0].translation == "我依然能感受得到你的一切 但"
+
+    # 3. Japanese + Chinese, English + Chinese, and monolingual negative checks
+    ja_zh = "世界を見る\n看著世界\n\n君を忘れない\n不會忘記你\n"
+    assert detect_bilingual_mode(ja_zh) == "orig_first"
+    en_zh = "I heard that you're settled down\n我聽說你安定下來了\n\nNever mind I'll find someone like you\n沒關係我會找到像你一樣的人\n"
+    assert detect_bilingual_mode(en_zh) == "orig_first"
+    mono_en = "I heard that you're settled down\nThat you found a girl\nAnd you're married now\nI heard that your dreams came true\n"
+    assert detect_bilingual_mode(mono_en) == "none"
+
+    # 4. End-to-end align_song_lyrics preserves translation in lyrics.json while keeping MusicXML clean
+    with tempfile.TemporaryDirectory(prefix="ps_bi_lyrics_") as td:
+        rr = Path(td)
+        song_id = "ko_demo"
+        ta_dir = rr / "v2-track-a" / song_id
+        stems_dir = ta_dir / "stems"
+        stems_dir.mkdir(parents=True)
+        (stems_dir / "vocals.mp3").write_bytes(b"fake")
+        (ta_dir / "report.json").write_text(json.dumps({"bpm": 120, "meter": "4/4"}), encoding="utf-8")
+
+        def _mock_worker(req: dict) -> dict:
+            syls = []
+            t = 0.2
+            for st in req["stanzas"]:
+                for ln in st["lines"]:
+                    for tok in ln["tokens"]:
+                        syls.append(
+                            {
+                                "span_idx": 0,
+                                "stanza_idx": st["source_idx"],
+                                "line_id": ln["id"],
+                                "text": tok["surface"],
+                                "align_token": tok["align_token"],
+                                "syllabic": tok["syllabic"],
+                                "lang": tok["lang"],
+                                "start_s": round(t, 4),
+                                "end_s": round(t + 0.15, 4),
+                                "confidence": 0.9,
+                            }
+                        )
+                        t += 0.2
+            return {
+                "device_used": "cpu",
+                "spans": [{"span_idx": 0, "stanza_idx": 0, "start_s": 0.2, "end_s": t, "score": 0.9, "is_auto_repeat": False, "is_unmatched": False}],
+                "syllables": syls,
+            }
+
+        doc = align_song_lyrics(
+            song_id=song_id,
+            raw_text=ko_zh_sample,
+            results_root=rr,
+            bilingual_mode="auto",
+            worker_cmd_override=_mock_worker,
+        )
+        assert doc["bilingual_mode"] == "auto"
+        assert doc["lines"][0]["translation"] == "我依然能感受得到你的一切 但"
+        xml = b'<?xml version="1.0" encoding="utf-8"?><score-partwise version="4.0"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type><staff>1</staff></note></measure></part></score-partwise>'
+        inj = inject_lyrics_into_musicxml(xml, doc, view_kind="a_piano").decode("utf-8")
+        assert "여" in inj, "Expected Korean lyrics in MusicXML"
+        assert "我依然" not in inj, "Chinese translation must NOT leak into MusicXML"
+    return "KO+ZH / trans_first / JA+ZH / EN+ZH detect, regroup, clean XML, KTV translation PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Parser LRC & explicit repeats", _test_1_parser_lrc_and_repeats),
@@ -1172,6 +1274,7 @@ def run_self_test() -> int:
         ("7 XML slot extraction & injection", _test_7_xml_slot_extraction_and_injection),
         ("8 CJK PDF render (if MuseScore)", _test_8_cjk_pdf_render_if_musescore),
         ("9 Per-measure cue layout & worker helpers", _test_9_per_measure_cue_layout_and_worker_helpers),
+        ("10 Bilingual interleaved lyrics", _test_10_bilingual_interleaved_lyrics),
     ]
     passed = 0
     for name, fn in tests:

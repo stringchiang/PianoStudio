@@ -56,6 +56,7 @@
   let dropZone = null;
   let fileInput = null;
   let langSelect = null;
+  let bilingualSelect = null;
   let deviceSelect = null;
   let rawTextarea = null;
   let alignBtn = null;
@@ -502,6 +503,9 @@
     if (langSelect && currentLyrics?.language_hint) {
       langSelect.value = currentLyrics.language_hint;
     }
+    if (bilingualSelect && currentLyrics?.bilingual_mode) {
+      bilingualSelect.value = currentLyrics.bilingual_mode;
+    }
     if (currentSong) {
       currentSong.has_lyrics = Boolean(currentLyrics);
       currentSong.lyrics_revision = currentLyrics?.revision ?? null;
@@ -581,6 +585,7 @@
     }
     const sourceFormat = rawText.includes("[") && /\[\d{1,2}:\d{2}/.test(rawText) ? "lrc" : "paste";
     const languageHint = langSelect?.value || "auto";
+    const bilingualMode = bilingualSelect?.value || "auto";
     const device = deviceSelect?.value || "auto";
     try {
       const resp = await fetch("/api/lyrics/align", {
@@ -591,6 +596,7 @@
           raw_text: rawText,
           source_format: sourceFormat,
           language_hint: languageHint,
+          bilingual_mode: bilingualMode,
           device,
           preserve_locked: preserveLocked,
         }),
@@ -930,6 +936,7 @@
         start_s: startS,
         end_s: endS,
         text: String(ln.text || timed.map((s) => s.text).join("")).trim(),
+        translation: String(ln.translation || "").trim(),
         syllables: timed,
       });
     }
@@ -961,10 +968,17 @@
       }
       ktvLineCur.appendChild(frag);
     }
-    if (nextIdx >= 0 && nextIdx < ktvLines.length) {
+    const curTrans =
+      curIdx >= 0 && curIdx < ktvLines.length ? ktvLines[curIdx].translation || "" : "";
+    if (curTrans) {
+      ktvLineNext.textContent = curTrans;
+      ktvLineNext.classList.add("ktv-line-trans");
+    } else if (nextIdx >= 0 && nextIdx < ktvLines.length) {
       ktvLineNext.textContent = ktvLines[nextIdx].text;
+      ktvLineNext.classList.remove("ktv-line-trans");
     } else {
       ktvLineNext.textContent = "";
+      ktvLineNext.classList.remove("ktv-line-trans");
     }
   }
 
@@ -1188,6 +1202,7 @@
     dropZone = document.getElementById("lyrics-drop-zone");
     fileInput = document.getElementById("lyrics-file-input");
     langSelect = document.getElementById("lyrics-lang-select");
+    bilingualSelect = document.getElementById("lyrics-bilingual-select");
     deviceSelect = document.getElementById("lyrics-device-select");
     rawTextarea = document.getElementById("lyrics-raw-textarea");
     alignBtn = document.getElementById("lyrics-align-btn");

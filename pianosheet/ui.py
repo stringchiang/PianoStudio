@@ -719,6 +719,7 @@ class JobManager:
         raw_text: str,
         source_format: str = "paste",
         language_hint: str = "auto",
+        bilingual_mode: str = "auto",
         device: str = "auto",
         preserve_locked: bool = True,
     ) -> dict:
@@ -731,6 +732,7 @@ class JobManager:
             "raw_text": raw_text,
             "source_format": source_format,
             "language_hint": language_hint,
+            "bilingual_mode": bilingual_mode,
             "device": device,
             "preserve_locked": preserve_locked,
             "mode": "lyrics_align",
@@ -969,6 +971,7 @@ class JobManager:
                         device=job["device"],
                         log_cb=lambda m: self._log(job_id, m),
                         preserve_locked=bool(job.get("preserve_locked", True)),
+                        bilingual_mode=str(job.get("bilingual_mode") or "auto"),
                     )
                     self._log(
                         job_id,
@@ -1496,6 +1499,9 @@ def create_app(
             raw_text = str(payload.get("raw_text") or "")
             source_format = str(payload.get("source_format") or "paste").strip() or "paste"
             language_hint = str(payload.get("language_hint") or "auto").strip() or "auto"
+            bilingual_mode = str(payload.get("bilingual_mode") or "auto").strip().lower() or "auto"
+            if bilingual_mode not in {"auto", "none", "orig_first", "trans_first"}:
+                return _json_response({"error": f"不支援的雙語模式：{bilingual_mode}"}, status=400)
             device = str(payload.get("device") or "auto").strip() or "auto"
             preserve_locked = bool(payload.get("preserve_locked", True))
             if not _is_valid_segment(song_id):
@@ -1513,6 +1519,7 @@ def create_app(
                     raw_text=raw_text,
                     source_format=source_format,
                     language_hint=language_hint,
+                    bilingual_mode=bilingual_mode,
                     device=device,
                     preserve_locked=preserve_locked,
                 )

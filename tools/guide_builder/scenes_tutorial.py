@@ -84,7 +84,8 @@ def _t4_display(sc: SceneContext) -> None:
 def _t5_mixer(sc: SceneContext) -> None:
     sc.set_chapter_badge("第 5 章 / 分軌混音與慢速練習")
     _select_song(sc)
-    sc.log_audio_event("source_change", song_id=PRIMARY_DEMO_SONG, track="track-a", source="stems", offset_s=28.0)
+    actual_off = sc.seek_to_seconds(28.0)
+    sc.log_audio_event("source_change", song_id=PRIMARY_DEMO_SONG, track="track-a", source="stems", offset_s=actual_off)
     sc.highlight(".transport-row", "播放控制與速度")
     sc.wait_cue("t5_1")
     sc.page.locator("#speed-select").select_option("0.75")
@@ -93,7 +94,7 @@ def _t5_mixer(sc: SceneContext) -> None:
     sc.page.locator('.vp-btn[data-v="100"][data-p="0"][data-b="100"]').click()
     sc.log_audio_event("preset", source="stems", v=100, p=0, b=100)
     sc.page.locator("#btn-play").click()
-    sc.log_audio_event("play", offset_s=28.0)
+    sc.log_audio_event("play", offset_s=actual_off)
     sc.wait_demo(5.0, cue_id="t5_demo", text="0.75x 去鋼琴慢速示範")
     sc.page.locator("#btn-stop").click()
     sc.log_audio_event("stop")

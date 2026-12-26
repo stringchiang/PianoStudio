@@ -242,6 +242,31 @@ class SceneContext:
     def log_audio_event(self, kind: str, **payload: Any) -> None:
         self.timeline.log_audio_event(kind, t=self.now(), **payload)
 
+    def seek_to_seconds(self, target_s: float) -> float:
+        """Seek the real PianoStudio #transport-seek slider to target_s and return actual seconds."""
+        def _parse_mmss(txt: str) -> float:
+            parts = txt.strip().split(":")
+            if len(parts) == 2:
+                return int(parts[0]) * 60.0 + float(parts[1])
+            return 0.0
+
+        total_s = _parse_mmss(self.page.locator("#transport-total").inner_text())
+        if total_s <= 0.0:
+            return 0.0
+        clamped = max(0.0, min(total_s - 0.5, float(target_s)))
+        slider_val = int(round((clamped / total_s) * 1000.0))
+        self.page.evaluate(
+            """(val) => {
+                const el = document.getElementById('transport-seek');
+                if (!el) return;
+                el.value = String(val);
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }""",
+            slider_val,
+        )
+        self.page.wait_for_timeout(260)
+        return round((slider_val / 1000.0) * total_s, 3)
+
     def wait_cue(self, cue_id: str, extra_s: float = 0.0) -> None:
         cue = self.cues[cue_id]
         start = self.now()

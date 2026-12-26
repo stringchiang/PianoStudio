@@ -176,16 +176,25 @@ def capture_all_screenshots(base_url: str, out_dir: Path) -> dict[str, Path]:
         )
         _close_drawers(page)
 
-        # Inline lyric popover (fallback cleanly to clean sheet screenshot if no clickable span)
+        # Inline lyric popover: switch to Track B Lead Sheet where melody lyrics are editable
+        leadsheet_tab = page.locator('#view-tabs button:has-text("主旋律簡譜")').first
+        if leadsheet_tab.count() > 0 and leadsheet_tab.is_visible():
+            leadsheet_tab.click()
+            page.wait_for_timeout(1600)
+        syll = page.locator(".osmd-lyric-editable").first
         try:
-            syll = page.locator("[data-syll-id], .ps-lyric-clickable").first
-            if syll.count() > 0 and syll.is_visible():
-                syll.click()
-                page.wait_for_timeout(250)
+            syll.wait_for(state="visible", timeout=8000)
+            syll.click()
+            page.wait_for_selector("#lyric-popover:not(.hidden)", timeout=4000)
+            page.wait_for_timeout(250)
         except Exception:
             pass
         paths["11_lyric_popover.png"] = _shot(page, out_dir, "11_lyric_popover.png", ["#lyric-popover"])
         page.evaluate("() => document.getElementById('lyric-popover')?.classList.add('hidden')")
+        piano_tab = page.locator('#view-tabs button:has-text("鋼琴譜")').first
+        if piano_tab.count() > 0 and piano_tab.is_visible():
+            piano_tab.click()
+            page.wait_for_timeout(1000)
 
         # Download menu
         page.locator("#download-menu-btn").click()

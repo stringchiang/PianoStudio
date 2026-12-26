@@ -309,6 +309,28 @@ class TestScenesAndCli(unittest.TestCase):
                 total_s += len(cue.text) / 4.0 + cue.pause_after_s
         self.assertLessEqual(total_s, 275.0, f"Estimated tutorial length too long: {total_s:.1f}s")
 
+    def test_scene_scripts_never_log_unseeked_nonzero_offset(self) -> None:
+        import re
+        from tools.guide_builder import BUILDER_ROOT
+
+        for fname in ("scenes_overview.py", "scenes_tutorial.py"):
+            src = (BUILDER_ROOT / fname).read_text(encoding="utf-8")
+            for m in re.finditer(r'log_audio_event\("play",\s*offset_s=([0-9.]+)\)', src):
+                off = float(m.group(1))
+                self.assertEqual(
+                    off,
+                    0.0,
+                    f"{fname} logs hardcoded play offset_s={off} without using seek_to_seconds()",
+                )
+
+    def test_screenshots_uses_real_lyric_popover_selector(self) -> None:
+        from tools.guide_builder import BUILDER_ROOT
+
+        src = (BUILDER_ROOT / "screenshots.py").read_text(encoding="utf-8")
+        self.assertNotIn("data-syll-id", src)
+        self.assertNotIn("ps-lyric-clickable", src)
+        self.assertIn(".osmd-lyric-editable", src)
+
 
 if __name__ == "__main__":
     unittest.main()

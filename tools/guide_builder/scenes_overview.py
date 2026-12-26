@@ -25,10 +25,10 @@ def _close_drawers(sc: SceneContext) -> None:
 def _s1_intro(sc: SceneContext) -> None:
     sc.set_chapter_badge("01 / 亮點總覽")
     _select_song(sc)
-    sc.log_audio_event("source_change", song_id=PRIMARY_DEMO_SONG, track="track-a", source="stems", offset_s=12.0)
+    sc.log_audio_event("source_change", song_id=PRIMARY_DEMO_SONG, track="track-a", source="stems", offset_s=0.0)
     sc.log_audio_event("preset", source="stems", v=100, p=100, b=100)
     sc.move_and_click("#btn-play", "同步互動跟譜")
-    sc.log_audio_event("play", offset_s=12.0)
+    sc.log_audio_event("play", offset_s=0.0)
     sc.wait_cue("ov1_1")
     sc.wait_cue("ov1_2")
     sc.page.locator("#btn-stop").click()
@@ -75,14 +75,15 @@ def _s4_visuals(sc: SceneContext) -> None:
 def _s5_audio_compare(sc: SceneContext) -> None:
     sc.set_chapter_badge("05 / 聽覺實測對比")
     _select_song(sc)
-    sc.log_audio_event("source_change", song_id=PRIMARY_DEMO_SONG, track="track-a", source="stems", offset_s=36.0)
+    actual_off = sc.seek_to_seconds(36.0)
+    sc.log_audio_event("source_change", song_id=PRIMARY_DEMO_SONG, track="track-a", source="stems", offset_s=actual_off)
     sc.wait_cue("ov5_1")
     # Real stem contrast: 4s full original -> 5s no-piano -> 4s slow 0.75x
     sc.page.locator('.vp-btn[data-v="100"][data-p="100"][data-b="100"]').click()
     sc.set_mode_badge("🔊 原曲全開")
     sc.log_audio_event("preset", source="stems", v=100, p=100, b=100)
     sc.page.locator("#btn-play").click()
-    sc.log_audio_event("play", offset_s=36.0)
+    sc.log_audio_event("play", offset_s=actual_off)
     sc.wait_demo(4.0, cue_id="ov5_demo_full", text="原曲全開試聽")
 
     sc.page.locator('.vp-btn[data-v="100"][data-p="0"][data-b="100"]').click()

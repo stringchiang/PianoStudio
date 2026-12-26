@@ -143,6 +143,8 @@
     const savedLabel = localStorage.getItem("pianosheet_piano_label");
     if (savedLabel === "solfege" || savedLabel === "note" || savedLabel === "none") pianoLabelMode = savedLabel;
     songHeaderCollapsed = localStorage.getItem("pianosheet_header_collapsed") === "1";
+    const savedSongId = localStorage.getItem("pianosheet_last_song_id");
+    if (savedSongId) activeSongId = savedSongId;
   } catch {
     /* ignore storage errors */
   }
@@ -209,6 +211,14 @@
   }
   function getActiveSong() {
     return songs.find((s) => s.song_id === activeSongId) || null;
+  }
+  function persistLastSongId(songId) {
+    try {
+      if (songId) localStorage.setItem("pianosheet_last_song_id", songId);
+      else localStorage.removeItem("pianosheet_last_song_id");
+    } catch {
+      /* ignore */
+    }
   }
   function getSpeed() {
     return Math.max(0.5, Math.min(1.5, Number(speedSelect?.value || 1.0)));
@@ -463,9 +473,11 @@
       songCount.textContent = String(songs.length);
       if (!songs.length) {
         activeSongId = null;
+        persistLastSongId(null);
         drawerUpload?.classList.remove("hidden");
       } else if (!songs.some((s) => s.song_id === activeSongId)) {
         activeSongId = songs[0].song_id;
+        persistLastSongId(activeSongId);
       }
       renderSongStrip();
       renderViewer();
@@ -502,6 +514,7 @@
       btn.addEventListener("click", () => {
         stopAllPlayback(true);
         activeSongId = btn.dataset.id;
+        persistLastSongId(activeSongId);
         activeViewKey = null;
         activeProfile = "original";
         activeKeyMode = "original";

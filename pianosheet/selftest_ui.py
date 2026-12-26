@@ -74,6 +74,7 @@ def _test_1_static_assets() -> str:
         assert b"collapse-song-header-btn" in r_html.data
         assert r_css.status_code == 200 and b"--primary" in r_css.data
         assert r_js.status_code == 200 and b"/api/convert" in r_js.data
+        assert b"pianosheet_last_song_id" in r_js.data
     return "HTML/CSS/JS 200 OK"
 
 

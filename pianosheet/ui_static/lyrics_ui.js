@@ -813,7 +813,15 @@
     if (!sylls.length) return;
 
     const melodyEditable = isMelodyBearingView(viewMeta);
+    // Cue-text views (a_piano / accomp_* / track_a_*) have no <lyric> SVG nodes;
+    // never fall back to scanning chord symbols or rehearsal labels.
+    if (!melodyEditable) return;
+
     // Collect lyric SVG elements rendered by OSMD / VexFlow
+    const CHORD_RE = /^[A-G][#b♯♭]?(m|maj|min|dim|aug|sus|add)?\d*(\/[A-G][#b♯♭]?)?$/;
+    const REHEARSAL_SET = new Set([
+      "intro", "verse", "chorus", "bridge", "outro", "pre-chorus", "post-chorus", "interlude", "solo",
+    ]);
     const candidates = Array.from(
       osmdContainer.querySelectorAll("g.vf-lyrics text, g[class*='lyric'] text")
     );
@@ -821,7 +829,13 @@
       ? candidates
       : Array.from(osmdContainer.querySelectorAll("svg text")).filter((el) => {
           const t = (el.textContent || "").trim();
-          return Boolean(t) && !/^\d+$/.test(t);
+          if (!t || /^\d+$/.test(t)) return false;
+          if (CHORD_RE.test(t)) return false;
+          if (REHEARSAL_SET.has(t.toLowerCase())) return false;
+          if (el.closest?.("g.vf-chordsymbol, g[class*='chord'], g[class*='rehearsal'], g[class*='title']")) {
+            return false;
+          }
+          return true;
         });
 
     let syIdx = 0;

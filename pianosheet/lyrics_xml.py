@@ -396,6 +396,60 @@ def _join_syllable_texts_with_line_breaks(sy_list: list[dict]) -> str:
     return " / ".join(c for c in chunks if c)
 
 
+def _text_display_units(ch: str) -> float:
+    return 1.8 if _is_cjk_char(ch) else 1.0
+
+
+def _wrap_segment_units(seg: str, max_units: float) -> list[str]:
+    seg = seg.strip()
+    if not seg:
+        return []
+    words = seg.split(" ")
+    lines: list[str] = []
+    cur = ""
+    cur_units = 0.0
+    for w in words:
+        if not w:
+            continue
+        w_units = sum(_text_display_units(ch) for ch in w)
+        if w_units > max_units:
+            # Break long CJK or unspaced run at character boundary
+            if cur:
+                lines.append(cur)
+                cur = ""
+                cur_units = 0.0
+            for ch in w:
+                cu = _text_display_units(ch)
+                if cur and cur_units + cu > max_units:
+                    lines.append(cur)
+                    cur = ch
+                    cur_units = cu
+                else:
+                    cur += ch
+                    cur_units += cu
+            continue
+        add_units = w_units + (1.0 if cur else 0.0)
+        if cur and cur_units + add_units > max_units:
+            lines.append(cur)
+            cur = w
+            cur_units = w_units
+        else:
+            cur = f"{cur} {w}".strip() if cur else w
+            cur_units += add_units
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _wrap_cue_text(text: str, max_units: float = 16.0) -> str:
+    """Wrap cue text into short `\n`-separated lines respecting explicit ' / ' breaks."""
+    segments = [p.strip() for p in text.split(" / ") if p.strip()]
+    out_lines: list[str] = []
+    for seg in segments:
+        out_lines.extend(_wrap_segment_units(seg, max_units))
+    return "\n".join(out_lines)
+
+
 def _inject_cue_directions(
     root: ET.Element,
     lyrics_data: dict,
@@ -459,11 +513,11 @@ def _inject_cue_directions(
             _qtag(ns, "words"),
             {
                 "font-family": CJK_FONT_FAMILY,
-                "font-size": "8.5",
+                "font-size": "8",
                 "font-style": "italic",
             },
         )
-        words_el.text = text
+        words_el.text = _wrap_cue_text(text)
         staff_el = ET.SubElement(dir_el, _qtag(ns, "staff"))
         staff_el.text = "1"
         measure_el.insert(insert_pos, dir_el)

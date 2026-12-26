@@ -1091,6 +1091,13 @@
       });
       await osmd.load(xmlText);
       if (token !== renderToken || keySnap !== currentXmlKey) return;
+      if (osmd.EngravingRules) {
+        if (opensheetmusicdisplay.TextAlignmentEnum) {
+          osmd.EngravingRules.UnknownExpressionTextAlignment =
+            opensheetmusicdisplay.TextAlignmentEnum.LeftBottom;
+        }
+        osmd.EngravingRules.UnknownTextHeight = 1.35;
+      }
       osmd.zoom = Number(zoomSlider.value) / 100.0;
       osmd.render();
       buildCursorTimeline();

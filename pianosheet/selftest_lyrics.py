@@ -1078,10 +1078,20 @@ def _test_9_per_measure_cue_layout_and_worker_helpers() -> str:
         _is_plausible_duration,
         _should_release_weak_stanza,
     )
-    from pianosheet.lyrics_xml import CUE_ID_PREFIX, inject_lyrics_into_musicxml
+    from pianosheet.lyrics_xml import CUE_ID_PREFIX, _wrap_cue_text, inject_lyrics_into_musicxml
 
     # 1. Per-measure cue splitting: max 1 <direction id="ps-lyric-cue-..."> per measure,
-    # compact font-size="8.5" font-style="italic", line breaks separated by " / ".
+    # compact font-size="8" font-style="italic", wrapped lines via "\n".
+    wrapped_en = _wrap_cue_text("You nearly gave me a very long heart attack today", max_units=16.0)
+    assert "\n" in wrapped_en, wrapped_en
+    for ln in wrapped_en.splitlines():
+        assert len(ln) <= 16, f"Wrapped EN line too wide: {ln!r}"
+    wrapped_cjk = _wrap_cue_text("我真的好想你在這個下著雨的夜晚", max_units=16.0)
+    assert "\n" in wrapped_cjk, wrapped_cjk
+    for ln in wrapped_cjk.splitlines():
+        units = sum(1.8 if ord(ch) > 127 else 1.0 for ch in ln)
+        assert units <= 16.0 + 1e-6, f"Wrapped CJK line too wide ({units}): {ln!r}"
+
     sample_xml = """<?xml version="1.0" encoding="utf-8"?>
 <score-partwise version="4.0">
   <part-list>
@@ -1131,11 +1141,11 @@ def _test_9_per_measure_cue_layout_and_worker_helpers() -> str:
         assert len(cue_dirs) == 1, f"Measure {m_idx} expected 1 cue direction, got {len(cue_dirs)}"
         words = cue_dirs[0].find("direction-type").find("words")
         assert words is not None
-        assert words.attrib.get("font-size") == "8.5", words.attrib
+        assert words.attrib.get("font-size") == "8", words.attrib
         assert words.attrib.get("font-style") == "italic", words.attrib
     m0_txt = measures[0].find("direction").find("direction-type").find("words").text
     m1_txt = measures[1].find("direction").find("direction-type").find("words").text
-    assert m0_txt == "You gave / me", f"Unexpected m0 cue: {m0_txt!r}"
+    assert m0_txt == "You gave\nme", f"Unexpected m0 cue: {m0_txt!r}"
     assert m1_txt == "love", f"Unexpected m1 cue: {m1_txt!r}"
 
     # 2. Worker helpers: unclaimed vocal gaps, duration sanity, weak stanza release

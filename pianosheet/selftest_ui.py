@@ -880,6 +880,8 @@ def _test_12_lyrics_ui_wiring() -> str:
         assert b"requestPdfWithLyrics" in app_js, "app.js missing async lyrics PDF call"
         assert b"lyrics=" in app_js, "app.js missing ?lyrics= query param wiring"
         assert b"wnToAudioSeconds" in app_js, "app.js missing wnToAudioSeconds helper"
+        assert b"UnknownExpressionTextAlignment" in app_js, "app.js missing OSMD cue alignment rule"
+        assert b"UnknownTextHeight" in app_js, "app.js missing OSMD cue font height rule"
 
         # Assert #piano-karaoke-bar exists inside #piano-pane
         html_str = html.decode("utf-8")

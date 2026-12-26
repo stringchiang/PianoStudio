@@ -273,6 +273,19 @@
   let stemMediaFallback = false;
   let stemMediaToastShown = false;
   let stemFallbackTimer = null;
+  const pianoWa = {
+    buffer: null,
+    bufferUrl: "",
+    source: null,
+    playing: false,
+    offsetSec: 0,
+    startCtxTime: 0,
+    rate: 1.0,
+    duration: 0,
+    seq: 0,
+    fallbackTimer: null,
+    useFallback: false,
+  };
 
   function acquireWakeLock() {
     return wakeLock ? wakeLock.acquire() : Promise.resolve(false);
@@ -281,13 +294,31 @@
     return wakeLock ? wakeLock.release() : Promise.resolve(false);
   }
   function unlockAudioContextSync() {
+    try {
+      if ("audioSession" in navigator && navigator.audioSession) {
+        navigator.audioSession.type = "playback";
+      }
+    } catch {
+      /* ignore */
+    }
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (Ctx) audioCtx = new Ctx();
     }
-    if (audioCtx && audioCtx.state === "suspended") {
+    if (audioCtx && audioCtx.state !== "running") {
       try {
         audioCtx.resume();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (audioCtx) {
+      try {
+        const silentBuf = audioCtx.createBuffer(1, 1, 22050);
+        const src = audioCtx.createBufferSource();
+        src.buffer = silentBuf;
+        src.connect(audioCtx.destination);
+        src.start(0);
       } catch {
         /* ignore */
       }
@@ -336,6 +367,9 @@
   function disposeStemBufferCache(songId) {
     stemCacheGen += 1;
     if (!songId) return;
+    if (songId === activeSongId) {
+      clearPianoWaCache();
+    }
     const cached = stemBufferCache[songId];
     if (!cached) return;
     if (cached.media) {
@@ -1071,6 +1105,91 @@
     const audioSec = mode === "piano" ? wnToAudioSeconds(wn) : t;
     window.LyricsUI?.updateKaraokeTime?.(audioSec);
   }
+  function getPianoWaCurrentTime() {
+    if (!pianoWa.playing) return pianoWa.offsetSec;
+    if (!audioCtx) return pianoWa.offsetSec;
+    return Math.max(
+      0,
+      Math.min(
+        pianoWa.duration || Infinity,
+        pianoWa.offsetSec + (audioCtx.currentTime - pianoWa.startCtxTime) * pianoWa.rate
+      )
+    );
+  }
+  function stopPianoWa(resetOffset = false) {
+    pianoWa.seq += 1;
+    if (pianoWa.fallbackTimer !== null) {
+      clearTimeout(pianoWa.fallbackTimer);
+      pianoWa.fallbackTimer = null;
+    }
+    if (pianoWa.playing) pianoWa.offsetSec = getPianoWaCurrentTime();
+    if (pianoWa.source) {
+      try { pianoWa.source.stop(); } catch { /* ignore */ }
+      try { pianoWa.source.disconnect(); } catch { /* ignore */ }
+      pianoWa.source = null;
+    }
+    pianoWa.playing = false;
+    if (resetOffset) pianoWa.offsetSec = 0;
+  }
+  function clearPianoWaCache() {
+    stopPianoWa(true);
+    pianoWa.buffer = null;
+    pianoWa.bufferUrl = "";
+    pianoWa.duration = 0;
+  }
+  async function startPianoWaPlayback(url, offsetSec, rate) {
+    if (!url) return;
+    stopPianoWa(false);
+    const seq = pianoWa.seq;
+    const ctx = unlockAudioContextSync();
+    if (!ctx) {
+      window.LyricsUI?.showToast?.("此瀏覽器不支援 WebAudio 播放", "error", 5000);
+      return;
+    }
+    try {
+      if (ctx.state !== "running") await ctx.resume();
+      if (seq !== pianoWa.seq) return;
+      let buf = pianoWa.bufferUrl === url ? pianoWa.buffer : null;
+      if (!buf) {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const arr = await resp.arrayBuffer();
+        if (seq !== pianoWa.seq) return;
+        buf = await ctx.decodeAudioData(arr);
+        if (seq !== pianoWa.seq) return;
+        pianoWa.buffer = buf;
+        pianoWa.bufferUrl = url;
+        pianoWa.duration = buf.duration || 0;
+      }
+      if (!audioPiano.paused) audioPiano.pause();
+      if (!audioCompare.paused) audioCompare.pause();
+      stopStemNodes(false);
+      const dur = pianoWa.duration || buf.duration || 0;
+      const off = Math.max(0, Math.min(Math.max(0, dur - 0.05), offsetSec || 0));
+      const effRate = rate || 1.0;
+      const t0 = ctx.currentTime + 0.02;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = effRate;
+      src.connect(ctx.destination);
+      src.start(t0, off);
+      pianoWa.source = src;
+      pianoWa.offsetSec = off;
+      pianoWa.startCtxTime = t0;
+      pianoWa.rate = effRate;
+      pianoWa.duration = dur;
+      pianoWa.playing = true;
+      activeAudioMode = "piano";
+      syncStatus.textContent = "▶ 跟隨合成琴譜";
+      stopRaf();
+      rafId = requestAnimationFrame(transportTick);
+      acquireWakeLock();
+    } catch (err) {
+      if (seq === pianoWa.seq) {
+        window.LyricsUI?.showToast?.(`播放失敗：${err?.message || err}`, "error", 5000);
+      }
+    }
+  }
   function getActiveTimeAndMode() {
     if (activeAudioMode === "compare" && !audioCompare.paused) {
       return { t: audioCompare.currentTime || 0, mode: "compare", playing: true };
@@ -1078,18 +1197,27 @@
     if (transportSource === "stems") {
       return { t: getStemCurrentTime(), mode: "compare", playing: stemPlaying };
     }
+    if (pianoWa.playing || pianoWa.useFallback) {
+      return { t: getPianoWaCurrentTime(), mode: "piano", playing: pianoWa.playing };
+    }
     return { t: audioPiano.currentTime || 0, mode: "piano", playing: !audioPiano.paused };
   }
   function stopAllPlayback(resetToStart = false) {
     stopRaf();
     stopStemNodes(resetToStart);
+    stopPianoWa(resetToStart);
     if (!audioPiano.paused) audioPiano.pause();
     if (!audioCompare.paused) audioCompare.pause();
     releaseWakeLock();
     if (resetToStart) {
       if (audioPiano.currentTime) audioPiano.currentTime = 0;
       if (audioCompare.currentTime) audioCompare.currentTime = 0;
-      const dur = transportSource === "stems" ? stemDurationSec : (audioPiano.duration || 0);
+      const dur =
+        transportSource === "stems"
+          ? stemDurationSec
+          : pianoWa.useFallback
+          ? pianoWa.duration
+          : (audioPiano.duration || pianoWa.duration || 0);
       updateTransportReadout(0, dur);
       resetCursorToStart();
       pianoRoll?.setTime(0, false);
@@ -1111,7 +1239,7 @@
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
     }
-    if (audioCtx.state === "suspended") await audioCtx.resume();
+    if (audioCtx.state !== "running") await audioCtx.resume();
     if (reqSongId !== activeSongId || reqGen !== stemCacheGen) return null;
     stemLoading = true;
     if (stemStatus) stemStatus.textContent = "載入分軌中...";
@@ -1180,7 +1308,7 @@
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
     }
-    if (audioCtx.state === "suspended") await audioCtx.resume();
+    if (audioCtx.state !== "running") await audioCtx.resume();
     const media = {};
     const keys = ["vocals", "piano", "band"].filter((k) => entry.blobUrls?.[k]);
     await Promise.all(
@@ -1256,6 +1384,14 @@
       }
       updateTransportReadout(cur, stemDurationSec);
       syncVisualsToTime(cur, "compare", true);
+    } else if (activeAudioMode === "piano" && pianoWa.playing) {
+      const cur = getPianoWaCurrentTime();
+      if (pianoWa.duration > 0 && cur >= pianoWa.duration - 0.02) {
+        stopAllPlayback(true);
+        return;
+      }
+      updateTransportReadout(cur, pianoWa.duration || 0);
+      syncVisualsToTime(cur, "piano", true);
     } else {
       const el = activeAudioMode === "compare" ? audioCompare : audioPiano;
       if (!el || el.paused || el.ended) { rafId = null; return; }
@@ -1303,7 +1439,7 @@
     if (!audioCompare.paused) audioCompare.pause();
     const bufs = await ensureStemBuffers(song);
     if (!bufs || seq !== stemStartSeq) return;
-    if (audioCtx.state === "suspended") await audioCtx.resume();
+    if (audioCtx.state !== "running") await audioCtx.resume();
     if (seq !== stemStartSeq) return;
     stemDurationSec = bufs.duration;
     stemRate = getSpeed();
@@ -1394,14 +1530,50 @@
     const song = getActiveSong();
     if (!song) return;
     if (transportSource === "stems" && song.stems) {
+      stopPianoWa(false);
       if (!stemPlaying) await startStemPlayback(song, stemOffsetSec);
     } else if (audioPiano.dataset.src) {
+      const url = audioPiano.dataset.src;
       stopStemNodes(false);
       if (!audioCompare.paused) audioCompare.pause();
+      if (pianoWa.useFallback || audioPiano.error) {
+        await startPianoWaPlayback(url, pianoWa.offsetSec, getSpeed());
+        return;
+      }
+      if (pianoWa.fallbackTimer !== null) {
+        clearTimeout(pianoWa.fallbackTimer);
+        pianoWa.fallbackTimer = null;
+      }
       audioPiano.preservesPitch = true;
       audioPiano.playbackRate = getSpeed();
       activeAudioMode = "piano";
-      await audioPiano.play();
+      const startPos = audioPiano.currentTime || 0;
+      try {
+        await audioPiano.play();
+      } catch (_err) {
+        pianoWa.useFallback = true;
+        try { audioPiano.pause(); } catch { /* ignore */ }
+        await startPianoWaPlayback(url, startPos, getSpeed());
+        return;
+      }
+      const checkSeq = pianoWa.seq;
+      pianoWa.fallbackTimer = setTimeout(() => {
+        pianoWa.fallbackTimer = null;
+        if (checkSeq !== pianoWa.seq || activeAudioMode !== "piano" || pianoWa.playing) return;
+        const curAfter = audioPiano.currentTime || 0;
+        if (
+          audioPiano.paused ||
+          checkShouldFallbackStemMedia({
+            playRejected: false,
+            startTime: startPos,
+            currentTimeAfterDelay: curAfter,
+          })
+        ) {
+          pianoWa.useFallback = true;
+          try { audioPiano.pause(); } catch { /* ignore */ }
+          startPianoWaPlayback(url, startPos, getSpeed());
+        }
+      }, 400);
     }
   }
 
@@ -1410,6 +1582,11 @@
       stopRaf();
       stopStemNodes(false);
       pianoRoll?.setTime(timeToWholeNotes(stemOffsetSec, "compare"), false);
+      syncStatus.textContent = "跟隨：已暫停";
+    } else if (pianoWa.playing) {
+      stopRaf();
+      stopPianoWa(false);
+      pianoRoll?.setTime(timeToWholeNotes(pianoWa.offsetSec, "piano"), false);
       syncStatus.textContent = "跟隨：已暫停";
     } else if (!audioPiano.paused) {
       audioPiano.pause();
@@ -1431,26 +1608,42 @@
       syncVisualsToTime(clamped, "compare", stemPlaying);
       if (stemPlaying) startStemPlayback(song, clamped);
     } else if (audioPiano.dataset.src) {
-      const dur = audioPiano.duration || 0;
-      const clamped = Math.max(0, Math.min(dur || targetSec, targetSec));
-      audioPiano.currentTime = clamped;
-      updateTransportReadout(clamped, dur);
-      syncVisualsToTime(clamped, "piano", !audioPiano.paused);
+      if (pianoWa.useFallback || pianoWa.playing) {
+        const dur = pianoWa.duration || audioPiano.duration || 0;
+        const clamped = Math.max(0, Math.min(dur || targetSec, targetSec));
+        pianoWa.offsetSec = clamped;
+        updateTransportReadout(clamped, dur);
+        syncVisualsToTime(clamped, "piano", pianoWa.playing);
+        if (pianoWa.playing) startPianoWaPlayback(audioPiano.dataset.src, clamped, getSpeed());
+      } else {
+        const dur = audioPiano.duration || 0;
+        const clamped = Math.max(0, Math.min(dur || targetSec, targetSec));
+        audioPiano.currentTime = clamped;
+        updateTransportReadout(clamped, dur);
+        syncVisualsToTime(clamped, "piano", !audioPiano.paused);
+      }
     }
   }
 
   function isCurrentlyPlaying() {
-    return stemPlaying || !audioPiano.paused || !audioCompare.paused;
+    return stemPlaying || pianoWa.playing || !audioPiano.paused || !audioCompare.paused;
   }
 
   btnPlay?.addEventListener("click", () => {
     unlockAudioContextSync();
-    playActiveTransport();
+    playActiveTransport().catch((err) => {
+      window.LyricsUI?.showToast?.(`播放失敗：${err?.message || err}`, "error", 5000);
+    });
   });
   btnPause?.addEventListener("click", pauseActiveTransport);
   btnStop?.addEventListener("click", () => stopAllPlayback(true));
   transportSeek?.addEventListener("change", () => {
-    const dur = transportSource === "stems" ? stemDurationSec : (audioPiano.duration || 0);
+    const dur =
+      transportSource === "stems"
+        ? stemDurationSec
+        : (pianoWa.useFallback || pianoWa.playing)
+        ? (pianoWa.duration || audioPiano.duration || 0)
+        : (audioPiano.duration || 0);
     if (dur > 0) seekActiveTransport((Number(transportSeek.value) / 1000) * dur);
   });
   speedSelect?.addEventListener("change", () => {
@@ -1459,7 +1652,9 @@
     audioCompare.preservesPitch = true;
     audioPiano.playbackRate = spd;
     audioCompare.playbackRate = spd;
-    if (stemPlaying) {
+    if (pianoWa.playing && audioPiano.dataset.src) {
+      startPianoWaPlayback(audioPiano.dataset.src, getPianoWaCurrentTime(), spd);
+    } else if (stemPlaying) {
       if (stemMediaActive && Math.abs(spd - 1.0) >= 0.001) {
         stemRate = spd;
         for (const n of Object.values(stemMediaActive)) {
@@ -2040,9 +2235,30 @@
   }
 
   function setAudio(el, missingEl, url) {
+    el.playsInline = true;
+    el.setAttribute("playsinline", "");
+    const clearSources = () => {
+      el.querySelectorAll("source").forEach((s) => s.remove());
+    };
+    if (el === audioPiano && el.dataset.src !== (url || "")) {
+      if (pianoWa.bufferUrl && pianoWa.bufferUrl !== (url || "")) {
+        clearPianoWaCache();
+      } else {
+        stopPianoWa(false);
+      }
+    }
     if (url) {
       if (el.dataset.src !== url) {
-        el.src = url;
+        clearSources();
+        if (typeof url === "string" && url.startsWith("blob:")) {
+          el.removeAttribute("src");
+          const srcEl = document.createElement("source");
+          srcEl.src = url;
+          srcEl.type = "audio/mpeg";
+          el.appendChild(srcEl);
+        } else {
+          el.src = url;
+        }
         el.dataset.src = url;
         el.load();
       }
@@ -2050,6 +2266,7 @@
       missingEl.classList.add("hidden");
     } else {
       el.pause();
+      clearSources();
       el.removeAttribute("src");
       el.dataset.src = "";
       el.classList.add("hidden");

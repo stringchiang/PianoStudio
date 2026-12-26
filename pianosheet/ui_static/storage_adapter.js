@@ -373,7 +373,8 @@
       var promises = uniquePaths.map(function (rel) {
         return _reqToPromise(store.get(_assetKey(songId, rel))).then(function (blob) {
           if (blob instanceof Blob) {
-            var objUrl = root.URL.createObjectURL(blob);
+            var typedBlob = blob.type ? blob : new Blob([blob], { type: _guessMimeType(rel) });
+            var objUrl = root.URL.createObjectURL(typedBlob);
             urlMap[rel] = objUrl;
             created.push(objUrl);
           }

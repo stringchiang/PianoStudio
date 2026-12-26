@@ -1443,6 +1443,9 @@ def _test_17_ipad_stand_polish() -> str:
         assert "acquireWakeLock" in app_js and "releaseWakeLock" in app_js, "app.js missing acquireWakeLock/releaseWakeLock"
         assert "stemMediaFallback" in app_js, "app.js missing stemMediaFallback Safari audio fallback"
         assert "shouldFallbackStemMedia" in app_js, "app.js missing shouldFallbackStemMedia check"
+        assert "audioSession" in app_js, "app.js missing navigator.audioSession playback config"
+        assert 'audioCtx.state !== "running"' in app_js, "app.js missing interrupted AudioContext state check"
+        assert "startPianoWaPlayback" in app_js, "app.js missing WebAudio piano playback fallback"
         assert "已切換相容變速模式（音高可能略微變化）" in app_js, "app.js missing fallback toast message"
         assert "/static/" not in app_js, "Forbidden '/static/' literal in app.js"
 

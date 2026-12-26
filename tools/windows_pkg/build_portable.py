@@ -184,7 +184,12 @@ def _normalize_token_variants(forbidden_tokens: tuple[str, ...]) -> list[str]:
     for tok in forbidden_tokens:
         if not tok:
             continue
-        for cand in (tok, tok.replace("\\", "/"), tok.replace("/", "\\")):
+        for cand in (
+            tok,
+            tok.replace("\\", "/"),
+            tok.replace("/", "\\"),
+            tok.replace("/", "\\").replace("\\", "\\\\"),
+        ):
             low = cand.lower()
             if low not in seen:
                 seen.add(low)
@@ -461,7 +466,7 @@ def _read_roformer_inst_urls() -> dict[str, str]:
         return urls
     try:
         data = json.loads(checks_path.read_text(encoding="utf-8"))
-        dl_section = data.get("roformer_download_list", {})
+        dl_section = data.get("other_network_list", {})
         for _model_label, mapping in dl_section.items():
             if not isinstance(mapping, dict):
                 continue
@@ -1090,6 +1095,18 @@ def run_self_test() -> int:
             assert len(hits) == 1, hits
             return f"caught forward-slash leak: {hits[0]}"
 
+    def test_scan_seed_json_escaped_leak() -> str:
+        with tempfile.TemporaryDirectory() as td:
+            seed_dir = Path(td) / "app" / "seed_data"
+            seed_dir.mkdir(parents=True)
+            (seed_dir / "report.json").write_text(
+                json.dumps({"audio_path": r"D:\Code\PianoSheet\audio\x.mp3"}) + "\n",
+                encoding="utf-8",
+            )
+            hits = scan_for_dev_paths(seed_dir, (r"D:\Code\PianoSheet",))
+            assert len(hits) == 1, hits
+            return f"caught JSON-escaped leak: {hits[0]}"
+
     def test_validate_manifest_ok_and_missing_model() -> str:
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td) / "PianoStudio"
@@ -1158,12 +1175,13 @@ def run_self_test() -> int:
     check("scan_scripts_exe", test_scan_scripts_exe)
     check("scan_clean_and_common_fallback", test_scan_clean_and_common_fallback)
     check("scan_seed_forward_slash_leak", test_scan_seed_forward_slash_leak)
+    check("scan_seed_json_escaped_leak", test_scan_seed_json_escaped_leak)
     check("validate_manifest_ok_and_missing_model", test_validate_manifest_ok_and_missing_model)
     check("validate_manifest_omitted_model", test_validate_manifest_omitted_model)
     check("normalize_seed_report", test_normalize_seed_report)
     check("locate_standalone_python", test_locate_standalone_python)
 
-    print(f"\nbuild_portable self-test: {8 - len(failures)}/8 passed")
+    print(f"\nbuild_portable self-test: {9 - len(failures)}/9 passed")
     return 1 if failures else 0
 
 

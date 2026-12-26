@@ -379,30 +379,68 @@ def _resolve_cue_measure_index(cue: dict, sync_map: dict | None, n_measures: int
     return max(0, min(n_measures - 1, raw_idx))
 
 
+def _join_syllable_texts_with_line_breaks(sy_list: list[dict]) -> str:
+    """Join syllables inside a measure, inserting ' / ' when line_id changes mid-measure."""
+    if not sy_list:
+        return ""
+    line_groups: list[list[dict]] = []
+    cur_lid = None
+    for sy in sy_list:
+        lid = str(sy.get("line_id", ""))
+        if not line_groups or lid != cur_lid:
+            line_groups.append([sy])
+            cur_lid = lid
+        else:
+            line_groups[-1].append(sy)
+    chunks = [_join_syllable_texts(g) for g in line_groups]
+    return " / ".join(c for c in chunks if c)
+
+
 def _inject_cue_directions(
     root: ET.Element,
-    cue_phrases: list[dict],
+    lyrics_data: dict,
     sync_map: dict | None,
     ns: str,
 ) -> None:
     parts = _find_children(root, "part")
-    if not parts or not cue_phrases:
+    if not parts:
         return
     measures = _find_children(parts[0], "measure")
     if not measures:
         return
 
-    cues_by_measure: dict[int, list[dict]] = {}
-    for cue in cue_phrases:
-        text = str(cue.get("text", "")).strip()
-        if not text:
-            continue
-        m_idx = _resolve_cue_measure_index(cue, sync_map, len(measures))
-        cues_by_measure.setdefault(m_idx, []).append(cue)
+    syllables = list(lyrics_data.get("syllables") or [])
+    by_measure_text: dict[int, str] = {}
 
-    for m_idx, cue_list in cues_by_measure.items():
+    if syllables:
+        syls_by_m: dict[int, list[dict]] = {}
+        ordered_syls = sorted(
+            syllables,
+            key=lambda s: (float(s.get("start_s", 0.0)), int(s.get("slot_on", 0))),
+        )
+        for sy in ordered_syls:
+            if not str(sy.get("text", "")).strip():
+                continue
+            m_idx = _resolve_cue_measure_index(sy, sync_map, len(measures))
+            syls_by_m.setdefault(m_idx, []).append(sy)
+        for m_idx, sy_list in syls_by_m.items():
+            txt = _join_syllable_texts_with_line_breaks(sy_list)
+            if txt:
+                by_measure_text[m_idx] = txt
+    else:
+        cues = list(lyrics_data.get("cue_phrases") or [])
+        cues_by_m: dict[int, list[str]] = {}
+        for cue in cues:
+            txt = str(cue.get("text", "")).strip()
+            if not txt:
+                continue
+            m_idx = _resolve_cue_measure_index(cue, sync_map, len(measures))
+            cues_by_m.setdefault(m_idx, []).append(txt)
+        for m_idx, texts in cues_by_m.items():
+            by_measure_text[m_idx] = " / ".join(texts)
+
+    for m_idx, text in sorted(by_measure_text.items()):
         measure_el = measures[m_idx]
-        # Insert after leading <print>/<attributes>/<barline location="left">
         insert_pos = 0
         for idx, child in enumerate(measure_el):
             tag = _local_tag(child.tag)
@@ -411,18 +449,24 @@ def _inject_cue_directions(
             elif tag in {"note", "backup", "forward"}:
                 break
 
-        for offset, cue in enumerate(cue_list):
-            line_id = str(cue.get("line_id") or f"m{m_idx}_{offset}")
-            dir_el = ET.Element(
-                _qtag(ns, "direction"),
-                {"id": f"{CUE_ID_PREFIX}{line_id}", "placement": "above"},
-            )
-            dt_el = ET.SubElement(dir_el, _qtag(ns, "direction-type"))
-            words_el = ET.SubElement(dt_el, _qtag(ns, "words"), {"font-family": CJK_FONT_FAMILY})
-            words_el.text = str(cue.get("text", "")).strip()
-            staff_el = ET.SubElement(dir_el, _qtag(ns, "staff"))
-            staff_el.text = "1"
-            measure_el.insert(insert_pos + offset, dir_el)
+        dir_el = ET.Element(
+            _qtag(ns, "direction"),
+            {"id": f"{CUE_ID_PREFIX}m{m_idx}", "placement": "above"},
+        )
+        dt_el = ET.SubElement(dir_el, _qtag(ns, "direction-type"))
+        words_el = ET.SubElement(
+            dt_el,
+            _qtag(ns, "words"),
+            {
+                "font-family": CJK_FONT_FAMILY,
+                "font-size": "8.5",
+                "font-style": "italic",
+            },
+        )
+        words_el.text = text
+        staff_el = ET.SubElement(dir_el, _qtag(ns, "staff"))
+        staff_el.text = "1"
+        measure_el.insert(insert_pos, dir_el)
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -533,7 +577,6 @@ def inject_lyrics_into_musicxml(
         for syl, slot in pairs:
             _attach_lyric(slot["element"], syl, ns)
     else:
-        cues = _derive_cues_from_syllables(lyrics_data)
-        _inject_cue_directions(root, cues, sync_map=sync_map, ns=ns)
+        _inject_cue_directions(root, lyrics_data, sync_map=sync_map, ns=ns)
 
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)

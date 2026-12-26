@@ -1,9 +1,11 @@
 """Subprocess worker running chunked MMS_FA forced alignment inside `.venv-lyrics`.
 
 Decodes audio via `ffmpeg` + `soundfile` (never `torchaudio.load` on MP3),
-runs `MMS_FA` in 30 s overlapping windows (5 s overlap, discarding 2.5 s inner
-borders) stitched via `stitch_chunk_emissions`, performs Semi-Markov stanza
-discovery, and outputs syllable-level `[start_s, end_s, confidence]` JSON.
+runs `MMS_FA` (with star wildcard) in 30 s overlapping windows (5 s overlap,
+discarding 2.5 s inner borders) stitched via `stitch_chunk_emissions`, and
+performs Two-Pass Star-Wildcard Forced Alignment:
+  - Pass 1: Joint monotone stanza-boundary star alignment across full song.
+  - Pass 2: Iterative omitted-repeat recovery on unclaimed vocal gaps.
 """
 from __future__ import annotations
 
@@ -17,12 +19,19 @@ from pathlib import Path
 
 import numpy as np
 
-from pianosheet.lyrics_dp import discover_stanzas_semi_markov, stitch_chunk_emissions
+from pianosheet.lyrics_dp import stitch_chunk_emissions
 from pianosheet.lyrics_parse import MMS_FA_LABELS
 
 SAMPLE_RATE = 16000
 CHUNK_SECONDS = 30.0
 OVERLAP_SECONDS = 5.0
+
+WEAK_STANZA_CONF = 0.16
+WEAK_STANZA_GAP_S = 15.0
+REPEAT_MIN_CONF = 0.18
+MIN_UNCLAIMED_GAP_S = 8.0
+MIN_UNCLAIMED_ACTIVE_S = 4.0
+MIN_UNMATCHED_GAP_S = 6.0
 
 
 def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -62,9 +71,7 @@ def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = SAMPLE_RATE) -> np
 def _select_device(requested: str, torch_mod) -> str:
     req = (requested or "auto").strip().lower()
     if req == "cuda":
-        if torch_mod.cuda.is_available():
-            return "cuda"
-        return "cpu"
+        return "cuda" if torch_mod.cuda.is_available() else "cpu"
     if req == "cpu":
         return "cpu"
     return "cuda" if torch_mod.cuda.is_available() else "cpu"
@@ -75,12 +82,13 @@ def _compute_chunked_emissions(
     model,
     device: str,
     torch_mod,
+    vocab_size: int = len(MMS_FA_LABELS),
 ) -> tuple[np.ndarray, float]:
     """Run MMS_FA acoustic model in 30 s windows with 5 s overlap and stitch log-probs."""
     n_samples = int(wav.shape[0])
     total_dur_s = n_samples / float(SAMPLE_RATE)
     if n_samples == 0:
-        return np.zeros((0, len(MMS_FA_LABELS)), dtype=np.float32), 0.02
+        return np.zeros((0, vocab_size), dtype=np.float32), 0.02
 
     chunk_samples = int(round(CHUNK_SECONDS * SAMPLE_RATE))
     overlap_samples = int(round(OVERLAP_SECONDS * SAMPLE_RATE))
@@ -96,7 +104,6 @@ def _compute_chunked_emissions(
                 seg = np.pad(seg, (0, 400 - seg.shape[0]))
             tensor = torch_mod.from_numpy(seg).unsqueeze(0).to(device)
             emission, _ = model(tensor)
-            # MMS_FA outputs log-softmax [B, T, C]
             lp = emission[0].detach().to("cpu", dtype=torch_mod.float32).numpy()
             chunks_lp.append(lp)
             if end >= n_samples:
@@ -116,16 +123,10 @@ def _compute_chunked_emissions(
     return stitched, frame_dur_s
 
 
-def _detect_vocal_segments(
-    wav: np.ndarray,
-    n_frames: int,
-    frame_dur_s: float,
-    min_gap_s: float = 0.8,
-    min_seg_s: float = 0.25,
-) -> list[tuple[int, int]]:
-    """Lightweight RMS VAD returning `(start_frame, end_frame)` pairs over emission frames."""
-    if n_frames <= 0:
-        return []
+def _compute_frame_rms(wav: np.ndarray, n_frames: int, frame_dur_s: float) -> np.ndarray:
+    """Compute per-emission-frame RMS energy."""
+    if n_frames <= 0 or wav.size == 0:
+        return np.zeros(max(0, n_frames), dtype=np.float32)
     hop = max(1, int(round(frame_dur_s * SAMPLE_RATE)))
     rms = np.zeros(n_frames, dtype=np.float32)
     for i in range(n_frames):
@@ -134,41 +135,52 @@ def _detect_vocal_segments(
         if e > s:
             block = wav[s:e]
             rms[i] = float(np.sqrt(np.mean(block * block)))
-    peak = float(np.max(rms)) if rms.size else 0.0
+    return rms
+
+
+def _find_unclaimed_vocal_gaps(
+    claimed_spans: list[tuple[int, int]],
+    n_frames: int,
+    frame_rms: np.ndarray,
+    frame_dur_s: float,
+    min_gap_s: float = MIN_UNCLAIMED_GAP_S,
+    min_active_s: float = MIN_UNCLAIMED_ACTIVE_S,
+) -> list[tuple[int, int]]:
+    """Return sorted unclaimed frame intervals with sufficient duration & vocal energy."""
+    if n_frames <= 0:
+        return []
+    peak = float(np.max(frame_rms)) if frame_rms.size else 0.0
     if peak < 1e-4:
-        return [(0, n_frames)]
-
+        return []
     thresh = max(1e-4, peak * 0.08)
-    active = rms >= thresh
 
-    raw_segs: list[tuple[int, int]] = []
-    start: int | None = None
-    for i, flag in enumerate(active):
-        if flag and start is None:
-            start = i
-        elif not flag and start is not None:
-            raw_segs.append((start, i))
-            start = None
-    if start is not None:
-        raw_segs.append((start, n_frames))
-
-    if not raw_segs:
-        return [(0, n_frames)]
-
-    # Merge short gaps
-    min_gap_frames = int(round(min_gap_s / max(1e-4, frame_dur_s)))
-    merged: list[tuple[int, int]] = [raw_segs[0]]
-    for s, e in raw_segs[1:]:
-        ps, pe = merged[-1]
-        if s - pe <= min_gap_frames:
-            merged[-1] = (ps, e)
-        else:
+    # Merge overlapping claimed intervals
+    ordered = sorted((max(0, s), min(n_frames, e)) for s, e in claimed_spans if e > s)
+    merged: list[tuple[int, int]] = []
+    for s, e in ordered:
+        if not merged or s > merged[-1][1]:
             merged.append((s, e))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
 
-    # Drop tiny noise blips
-    min_seg_frames = max(1, int(round(min_seg_s / max(1e-4, frame_dur_s))))
-    kept = [(s, e) for s, e in merged if (e - s) >= min_seg_frames]
-    return kept if kept else [(0, n_frames)]
+    gaps: list[tuple[int, int]] = []
+    cur = 0
+    for s, e in merged:
+        if s > cur:
+            gaps.append((cur, s))
+        cur = max(cur, e)
+    if cur < n_frames:
+        gaps.append((cur, n_frames))
+
+    out: list[tuple[int, int]] = []
+    for ga, gb in gaps:
+        dur_s = (gb - ga) * frame_dur_s
+        if dur_s < min_gap_s:
+            continue
+        active_s = float(np.sum(frame_rms[ga:gb] >= thresh)) * frame_dur_s
+        if active_s >= min_active_s:
+            out.append((ga, gb))
+    return out
 
 
 def _build_stanza_char_targets(
@@ -203,109 +215,88 @@ def _build_stanza_char_targets(
     return targets, token_slices, meta_list
 
 
-def _score_segment_stanza(
-    seg_lp: np.ndarray,
-    targets: list[int],
-    torch_mod,
-    forced_align_fn,
-) -> float:
-    """Return mean per-frame log-prob score for aligning `targets` to `seg_lp`."""
-    if seg_lp.shape[0] == 0 or not targets:
-        return -10.0
-    if seg_lp.shape[0] < len(targets):
-        # Insufficient frames for this stanza in this segment
-        return -10.0 - 0.1 * (len(targets) - seg_lp.shape[0])
-    try:
-        ep = torch_mod.from_numpy(seg_lp).unsqueeze(0)
-        tg = torch_mod.tensor([targets], dtype=torch_mod.int32)
-        _, scores = forced_align_fn(ep, tg, blank=0)
-        return float(scores[0].mean().item())
-    except Exception:
-        return -10.0
-
-
-def _align_span_syllables(
-    span_lp: np.ndarray,
-    span_start_frame: int,
+def _align_single_stanza_in_window(
+    window_lp: np.ndarray,
+    window_start_f: int,
     frame_dur_s: float,
-    span_idx: int,
-    stanza_idx: int,
-    stanza: dict,
-    char_to_id: dict[str, int],
+    targets: list[int],
+    token_slices: list[tuple[int, int]],
+    meta_list: list[dict],
+    star_id: int,
     torch_mod,
     forced_align_fn,
     merge_tokens_fn,
-) -> list[dict]:
-    """Run forced alignment on a matched span and map back to syllable-level timings."""
-    targets, token_slices, meta_list = _build_stanza_char_targets(stanza, char_to_id)
-    if not meta_list:
-        return []
-    n_frames = span_lp.shape[0]
-    span_start_s = span_start_frame * frame_dur_s
-    span_end_s = (span_start_frame + n_frames) * frame_dur_s
+) -> tuple[int, int, float, list[dict]] | None:
+    """Align `[star] + stanza_targets + [star]` inside `window_lp`.
 
-    if n_frames < len(targets):
-        # Graceful proportional fallback when audio span is shorter than target chars
-        dur = max(0.05, span_end_s - span_start_s)
-        step = dur / len(meta_list)
-        out_fb: list[dict] = []
-        for idx, meta in enumerate(meta_list):
-            s_s = span_start_s + idx * step
-            e_s = s_s + step
-            out_fb.append(
-                {
-                    **meta,
-                    "span_idx": span_idx,
-                    "stanza_idx": stanza_idx,
-                    "start_s": round(s_s, 4),
-                    "end_s": round(e_s, 4),
-                    "confidence": 0.35,
-                }
-            )
-        return out_fb
+    Returns `(start_frame, end_frame, mean_conf, syllables)` or `None`.
+    """
+    if not targets or not meta_list:
+        return None
+    full_targets = [star_id] + targets + [star_id]
+    if window_lp.shape[0] < len(full_targets):
+        return None
+    try:
+        ep = torch_mod.from_numpy(window_lp).unsqueeze(0)
+        tg = torch_mod.tensor([full_targets], dtype=torch_mod.int32)
+        labels, scores = forced_align_fn(ep, tg, blank=0)
+        spans = merge_tokens_fn(labels[0], scores[0].exp())
+    except Exception:
+        return None
+    if len(spans) != len(full_targets):
+        return None
 
-    ep = torch_mod.from_numpy(span_lp).unsqueeze(0)
-    tg = torch_mod.tensor([targets], dtype=torch_mod.int32)
-    labels, scores = forced_align_fn(ep, tg, blank=0)
-    token_spans = merge_tokens_fn(labels[0], scores[0].exp())
-
-    if len(token_spans) != len(targets):
-        # Defensive proportional fallback
-        dur = max(0.05, span_end_s - span_start_s)
-        step = dur / len(meta_list)
-        return [
-            {
-                **meta,
-                "span_idx": span_idx,
-                "stanza_idx": stanza_idx,
-                "start_s": round(span_start_s + idx * step, 4),
-                "end_s": round(span_start_s + (idx + 1) * step, 4),
-                "confidence": 0.4,
-            }
-            for idx, meta in enumerate(meta_list)
-        ]
+    body = spans[1:-1]
+    start_f = window_start_f + int(body[0].start)
+    end_f = window_start_f + max(int(body[0].start) + 1, int(body[-1].end))
+    mean_conf = float(np.mean([float(sp.score) for sp in body]))
 
     syllables: list[dict] = []
     for meta, (a, b) in zip(meta_list, token_slices):
-        group = token_spans[a:b]
-        st_f = span_start_frame + int(group[0].start)
-        en_f = span_start_frame + int(group[-1].end)
+        group = body[a:b]
+        st_f = window_start_f + int(group[0].start)
+        en_f = window_start_f + int(group[-1].end)
         conf = float(np.mean([float(sp.score) for sp in group]))
         syllables.append(
             {
                 **meta,
-                "span_idx": span_idx,
-                "stanza_idx": stanza_idx,
                 "start_s": round(st_f * frame_dur_s, 4),
                 "end_s": round(max(st_f + 1, en_f) * frame_dur_s, 4),
                 "confidence": round(max(0.0, min(1.0, conf)), 4),
             }
         )
-    return syllables
+    return start_f, end_f, round(max(0.0, min(1.0, mean_conf)), 4), syllables
+
+
+def _is_plausible_duration(dur_s: float, n_tokens: int, ref_dur_s: float | None = None) -> bool:
+    if dur_s <= 0.0:
+        return False
+    if ref_dur_s is not None and ref_dur_s > 0.5:
+        ratio = dur_s / ref_dur_s
+        return 0.55 <= ratio <= 1.65
+    min_dur = 0.06 * max(1, n_tokens)
+    max_dur = max(45.0, 2.0 * max(1, n_tokens))
+    return min_dur <= dur_s <= max_dur
+
+
+def _should_release_weak_stanza(
+    conf: float,
+    gap_from_prev_s: float,
+    dur_s: float,
+    n_tokens: int,
+    alt_best_conf: float,
+) -> bool:
+    """Release a weak Pass-1 stanza when another stanza fits its window far better."""
+    if conf >= WEAK_STANZA_CONF:
+        return False
+    suspicious = (gap_from_prev_s > WEAK_STANZA_GAP_S) or (dur_s > max(45.0, 2.5 * max(1, n_tokens)))
+    if not suspicious:
+        return False
+    return alt_best_conf >= max(REPEAT_MIN_CONF, conf * 1.4)
 
 
 def run_worker_request(request: dict) -> dict:
-    """Execute full chunked MMS_FA alignment for a parsed lyrics request dict."""
+    """Execute Two-Pass Star-Wildcard chunked MMS_FA alignment."""
     import torch  # type: ignore
     import torchaudio  # type: ignore
     from torchaudio.functional import forced_align, merge_tokens  # type: ignore
@@ -318,81 +309,249 @@ def run_worker_request(request: dict) -> dict:
     wav = _decode_audio_ffmpeg(vocals_path, sample_rate=SAMPLE_RATE)
 
     bundle = torchaudio.pipelines.MMS_FA
-    model = bundle.get_model(with_star=False).to(device)
+    model = bundle.get_model(with_star=True).to(device)
     model.eval()
-    char_to_id = bundle.get_dict(star=None)
+    char_to_id = bundle.get_dict(star="*")
+    star_id = char_to_id["*"]
+    vocab_size = len(char_to_id)
 
-    emissions, frame_dur_s = _compute_chunked_emissions(wav, model, device, torch)
+    emissions, frame_dur_s = _compute_chunked_emissions(
+        wav, model, device, torch, vocab_size=vocab_size
+    )
     n_frames = int(emissions.shape[0])
-    segments = _detect_vocal_segments(wav, n_frames, frame_dur_s)
-
-    if not stanzas or not segments:
+    if not stanzas or n_frames == 0:
         return {"device_used": device, "spans": [], "syllables": []}
 
-    n_seg = len(segments)
-    n_st = len(stanzas)
-    stanzas_by_source: dict[int, dict] = {}
-    source_idx_list: list[int] = []
+    frame_rms = _compute_frame_rms(wav, n_frames, frame_dur_s)
+
+    # Pre-compile per-stanza char targets keyed by positional index
+    stanza_data: list[dict] = []
     for i, st in enumerate(stanzas):
         src_idx = int(st.get("source_idx", i))
-        stanzas_by_source[src_idx] = st
-        source_idx_list.append(src_idx)
-    stanza_targets = [_build_stanza_char_targets(st, char_to_id)[0] for st in stanzas]
+        targets, token_slices, meta_list = _build_stanza_char_targets(st, char_to_id)
+        if not targets or not meta_list:
+            continue
+        stanza_data.append(
+            {
+                "src_idx": src_idx,
+                "stanza": st,
+                "targets": targets,
+                "token_slices": token_slices,
+                "meta_list": meta_list,
+                "n_tokens": len(meta_list),
+            }
+        )
 
-    seg_scores = np.full((n_seg, n_st), -10.0, dtype=np.float64)
-    lrc_bonus = np.zeros((n_seg, n_st), dtype=np.float64)
+    if not stanza_data:
+        return {"device_used": device, "spans": [], "syllables": []}
 
-    for i, (sf, ef) in enumerate(segments):
-        seg_lp = emissions[sf:ef]
-        seg_mid_s = 0.5 * (sf + ef) * frame_dur_s
-        for k in range(n_st):
-            seg_scores[i, k] = _score_segment_stanza(seg_lp, stanza_targets[k], torch, forced_align)
-            lrc_s = stanzas[k].get("lrc_start_s")
-            if lrc_s is not None:
-                dist = abs(seg_mid_s - float(lrc_s))
-                lrc_bonus[i, k] = max(0.0, 0.5 - 0.02 * dist)
+    # --- Pass 1: Joint Monotone Stanza-Boundary Star Alignment ---
+    joint_targets: list[int] = [star_id]
+    stanza_target_slices: list[tuple[int, int]] = []
+    for sd in stanza_data:
+        base = len(joint_targets)
+        joint_targets.extend(sd["targets"])
+        stanza_target_slices.append((base, len(joint_targets)))
+        joint_targets.append(star_id)
 
-    discovered = discover_stanzas_semi_markov(
-        seg_scores,
-        n_stanzas=n_st,
-        lrc_bonus=lrc_bonus,
+    accepted_spans: list[dict] = []
+    ref_durs: dict[int, float] = {}  # src_idx -> confident Pass-1 duration_s
+
+    if n_frames >= len(joint_targets):
+        ep = torch.from_numpy(emissions).unsqueeze(0)
+        tg = torch.tensor([joint_targets], dtype=torch.int32)
+        labels, scores = forced_align(ep, tg, blank=0)
+        all_merged = merge_tokens(labels[0], scores[0].exp())
+
+        if len(all_merged) == len(joint_targets):
+            pass1_candidates: list[dict] = []
+            prev_end_s = 0.0
+            for sd, (sa, sb) in zip(stanza_data, stanza_target_slices):
+                body = all_merged[sa:sb]
+                st_f = int(body[0].start)
+                en_f = max(st_f + 1, int(body[-1].end))
+                conf = float(np.mean([float(sp.score) for sp in body]))
+                st_s = st_f * frame_dur_s
+                en_s = en_f * frame_dur_s
+                gap_s = max(0.0, st_s - prev_end_s)
+                prev_end_s = en_s
+
+                sylls: list[dict] = []
+                for meta, (ta, tb) in zip(sd["meta_list"], sd["token_slices"]):
+                    group = body[ta:tb]
+                    gs_f = int(group[0].start)
+                    ge_f = max(gs_f + 1, int(group[-1].end))
+                    gconf = float(np.mean([float(sp.score) for sp in group]))
+                    sylls.append(
+                        {
+                            **meta,
+                            "start_s": round(gs_f * frame_dur_s, 4),
+                            "end_s": round(ge_f * frame_dur_s, 4),
+                            "confidence": round(max(0.0, min(1.0, gconf)), 4),
+                        }
+                    )
+                pass1_candidates.append(
+                    {
+                        "sd": sd,
+                        "start_f": st_f,
+                        "end_f": en_f,
+                        "dur_s": en_s - st_s,
+                        "gap_from_prev_s": gap_s,
+                        "conf": round(max(0.0, min(1.0, conf)), 4),
+                        "syllables": sylls,
+                    }
+                )
+
+            # Weak / far-jumped stanza guard: release so Pass 2 can place the true repeat
+            for cand in pass1_candidates:
+                sd = cand["sd"]
+                alt_best_conf = 0.0
+                if cand["conf"] < WEAK_STANZA_CONF and (
+                    cand["gap_from_prev_s"] > WEAK_STANZA_GAP_S
+                    or cand["dur_s"] > max(45.0, 2.5 * max(1, sd["n_tokens"]))
+                ):
+                    pad_f = int(round(10.0 / frame_dur_s))
+                    w_a = max(0, cand["start_f"] - pad_f)
+                    w_b = min(n_frames, cand["end_f"] + pad_f)
+                    win_lp = emissions[w_a:w_b]
+                    for other in stanza_data:
+                        if other["src_idx"] == sd["src_idx"]:
+                            continue
+                        res = _align_single_stanza_in_window(
+                            win_lp, w_a, frame_dur_s,
+                            other["targets"], other["token_slices"], other["meta_list"],
+                            star_id, torch, forced_align, merge_tokens,
+                        )
+                        if res is None:
+                            continue
+                        o_sf, o_ef, o_conf, _ = res
+                        o_dur = (o_ef - o_sf) * frame_dur_s
+                        if _is_plausible_duration(o_dur, other["n_tokens"]):
+                            if o_conf > alt_best_conf:
+                                alt_best_conf = o_conf
+
+                if _should_release_weak_stanza(
+                    cand["conf"], cand["gap_from_prev_s"], cand["dur_s"], sd["n_tokens"], alt_best_conf
+                ):
+                    continue
+
+                accepted_spans.append(
+                    {
+                        "src_idx": sd["src_idx"],
+                        "start_f": cand["start_f"],
+                        "end_f": cand["end_f"],
+                        "score": cand["conf"],
+                        "is_auto_repeat": False,
+                        "is_unmatched": False,
+                        "syllables": cand["syllables"],
+                    }
+                )
+                if cand["conf"] >= REPEAT_MIN_CONF:
+                    ref_durs[sd["src_idx"]] = cand["dur_s"]
+
+    # --- Pass 2: Iterative Omitted-Repeat Recovery on Unclaimed Vocal Gaps ---
+    matched_src_idxs = {sp["src_idx"] for sp in accepted_spans if sp["src_idx"] is not None}
+    max_iters = 16
+    for _ in range(max_iters):
+        claimed = [(sp["start_f"], sp["end_f"]) for sp in accepted_spans]
+        gaps = _find_unclaimed_vocal_gaps(claimed, n_frames, frame_rms, frame_dur_s)
+        if not gaps:
+            break
+
+        placed_any = False
+        for ga, gb in gaps:
+            gap_lp = emissions[ga:gb]
+            best_choice: tuple[float, int, int, int, list[dict]] | None = None
+            for sd in stanza_data:
+                res = _align_single_stanza_in_window(
+                    gap_lp, ga, frame_dur_s,
+                    sd["targets"], sd["token_slices"], sd["meta_list"],
+                    star_id, torch, forced_align, merge_tokens,
+                )
+                if res is None:
+                    continue
+                c_sf, c_ef, c_conf, c_sylls = res
+                c_dur = (c_ef - c_sf) * frame_dur_s
+                if c_conf < REPEAT_MIN_CONF:
+                    continue
+                if not _is_plausible_duration(c_dur, sd["n_tokens"], ref_durs.get(sd["src_idx"])):
+                    continue
+                if best_choice is None or c_conf > best_choice[0]:
+                    best_choice = (c_conf, sd["src_idx"], c_sf, c_ef, c_sylls)
+
+            if best_choice is not None:
+                b_conf, b_src, b_sf, b_ef, b_sylls = best_choice
+                is_rep = b_src in matched_src_idxs
+                matched_src_idxs.add(b_src)
+                accepted_spans.append(
+                    {
+                        "src_idx": b_src,
+                        "start_f": b_sf,
+                        "end_f": b_ef,
+                        "score": b_conf,
+                        "is_auto_repeat": is_rep,
+                        "is_unmatched": False,
+                        "syllables": b_sylls,
+                    }
+                )
+                if b_src not in ref_durs:
+                    ref_durs[b_src] = (b_ef - b_sf) * frame_dur_s
+                placed_any = True
+                break  # Recompute gaps after placing one span
+        if not placed_any:
+            break
+
+    # Emit UNMATCHED spans for remaining substantial vocal gaps
+    claimed_final = [(sp["start_f"], sp["end_f"]) for sp in accepted_spans]
+    leftover_gaps = _find_unclaimed_vocal_gaps(
+        claimed_final,
+        n_frames,
+        frame_rms,
+        frame_dur_s,
+        min_gap_s=MIN_UNMATCHED_GAP_S,
+        min_active_s=MIN_UNCLAIMED_ACTIVE_S,
     )
+    for ga, gb in leftover_gaps:
+        accepted_spans.append(
+            {
+                "src_idx": None,
+                "start_f": ga,
+                "end_f": gb,
+                "score": 0.0,
+                "is_auto_repeat": False,
+                "is_unmatched": True,
+                "syllables": [],
+            }
+        )
+
+    # Sort chronologically and assign sequential span_idx
+    accepted_spans.sort(key=lambda sp: (sp["start_f"], sp["end_f"]))
 
     out_spans: list[dict] = []
     out_syllables: list[dict] = []
-    for span_idx, sp in enumerate(discovered):
-        seg_a = int(sp["seg_start"])
-        seg_b = int(sp["seg_end"])
-        start_f = segments[seg_a][0]
-        end_f = segments[seg_b - 1][1]
-        raw_st_idx = sp["stanza_idx"]
-        src_st_idx = source_idx_list[int(raw_st_idx)] if raw_st_idx is not None else None
+    for span_idx, sp in enumerate(accepted_spans):
+        src_idx = sp["src_idx"]
         out_spans.append(
             {
-                **sp,
                 "span_idx": span_idx,
-                "stanza_idx": src_st_idx,
-                "start_s": round(start_f * frame_dur_s, 4),
-                "end_s": round(end_f * frame_dur_s, 4),
+                "stanza_idx": src_idx,
+                "seg_start": sp["start_f"],
+                "seg_end": sp["end_f"],
+                "start_s": round(sp["start_f"] * frame_dur_s, 4),
+                "end_s": round(sp["end_f"] * frame_dur_s, 4),
+                "score": sp["score"],
+                "is_auto_repeat": bool(sp["is_auto_repeat"]),
+                "is_unmatched": bool(sp["is_unmatched"]),
             }
         )
-        if src_st_idx is None:
-            continue
-        span_lp = emissions[start_f:end_f]
-        out_syllables.extend(
-            _align_span_syllables(
-                span_lp=span_lp,
-                span_start_frame=start_f,
-                frame_dur_s=frame_dur_s,
-                span_idx=span_idx,
-                stanza_idx=src_st_idx,
-                stanza=stanzas_by_source[src_st_idx],
-                char_to_id=char_to_id,
-                torch_mod=torch,
-                forced_align_fn=forced_align,
-                merge_tokens_fn=merge_tokens,
+        for syl in sp["syllables"]:
+            out_syllables.append(
+                {
+                    **syl,
+                    "span_idx": span_idx,
+                    "stanza_idx": src_idx,
+                }
             )
-        )
 
     return {
         "device_used": device,
@@ -423,6 +582,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

@@ -498,11 +498,16 @@ def _test_6_orchestrator_mock_worker_and_lock_merge() -> str:
             return _worker
 
         # 1. Missing .venv-lyrics raises actionable PianoSheetError
+        import pianosheet.lyrics_align as la_mod
+        orig_venv = la_mod.LYRICS_VENV_PYTHON
+        la_mod.LYRICS_VENV_PYTHON = results_root / "nonexistent-venv" / "python.exe"
         try:
             align_song_lyrics(tb_id, raw_lyrics, results_root, worker_cmd_override=None)
             raise AssertionError("Expected PianoSheetError when .venv-lyrics is missing")
         except PianoSheetError as exc:
             assert "tools/setup_lyrics_venv.ps1" in str(exc), f"Unexpected message: {exc}"
+        finally:
+            la_mod.LYRICS_VENV_PYTHON = orig_venv
 
         # 2. First Track-B alignment -> version=1, revision=1
         out1 = align_song_lyrics(
@@ -976,14 +981,14 @@ def _test_7_xml_slot_extraction_and_injection() -> str:
             d for d in ta_solo_root.findall(".//direction")
             if d.attrib.get("id", "").startswith("ps-lyric-cue-")
         ]
-        assert len(cue_dirs) == 1 and cue_dirs[0].attrib.get("placement") == "above", cue_dirs
-        assert cue_dirs[0].find(".//words") is not None
+        assert len(cue_dirs) >= 1 and all(d.attrib.get("placement") == "above" for d in cue_dirs), cue_dirs
+        assert all(d.find(".//words") is not None for d in cue_dirs)
 
         vad_data = dict(lyrics_data, grid_source="track_a_vad", mode="track_a_vad")
         vad_bytes = inject_lyrics_into_musicxml(ls_xml.read_bytes(), vad_data, view_kind="b_leadsheet")
         vad_root = ET.fromstring(vad_bytes)
         assert len(vad_root.findall(".//lyric")) == 0, "track_a_vad must NOT emit <lyric>"
-        assert len([d for d in vad_root.findall(".//direction") if d.attrib.get("id", "").startswith("ps-lyric-cue-")]) == 1
+        assert len([d for d in vad_root.findall(".//direction") if d.attrib.get("id", "").startswith("ps-lyric-cue-")]) >= 1
 
         # 5. a_piano: remapped via sync_map start_s -> ZERO <lyric>, cue in correct measure
         sync_map = {
@@ -1065,6 +1070,87 @@ def _test_8_cjk_pdf_render_if_musescore() -> str:
     return f"MuseScore CJK+JP+KR+EN PDF ok size={res['size_bytes']}B pages={res['pages']}"
 
 
+def _test_9_per_measure_cue_layout_and_worker_helpers() -> str:
+    import xml.etree.ElementTree as ET
+    import numpy as np
+    from pianosheet.lyrics_worker import (
+        _find_unclaimed_vocal_gaps,
+        _is_plausible_duration,
+        _should_release_weak_stanza,
+    )
+    from pianosheet.lyrics_xml import CUE_ID_PREFIX, inject_lyrics_into_musicxml
+
+    # 1. Per-measure cue splitting: max 1 <direction id="ps-lyric-cue-..."> per measure,
+    # compact font-size="8.5" font-style="italic", line breaks separated by " / ".
+    sample_xml = """<?xml version="1.0" encoding="utf-8"?>
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><type>whole</type><staff>1</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>16</duration><type>whole</type><staff>1</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+""".encode("utf-8")
+
+    sync_map = {
+        "measures": [
+            {"index": 0, "audio_start_s": 0.0, "audio_end_s": 2.0},
+            {"index": 1, "audio_start_s": 2.0, "audio_end_s": 4.0},
+        ]
+    }
+    lyrics_data = {
+        "grid_source": "track_b",
+        "syllables": [
+            {"id": "s0", "line_id": "l0", "text": "You", "syllabic": "single", "start_s": 0.2, "end_s": 0.6, "measure_index": 0, "slot_on": 0},
+            {"id": "s1", "line_id": "l0", "text": "gave", "syllabic": "single", "start_s": 0.8, "end_s": 1.2, "measure_index": 0, "slot_on": 4},
+            {"id": "s2", "line_id": "l1", "text": "me", "syllabic": "single", "start_s": 1.4, "end_s": 1.8, "measure_index": 0, "slot_on": 8},
+            {"id": "s3", "line_id": "l1", "text": "love", "syllabic": "single", "start_s": 2.5, "end_s": 3.0, "measure_index": 1, "slot_on": 20},
+        ],
+        "cue_phrases": [
+            {"line_id": "l0", "measure_index": 0, "slot_on": 0, "start_s": 0.2, "end_s": 1.2, "text": "You gave"},
+            {"line_id": "l1", "measure_index": 0, "slot_on": 8, "start_s": 1.4, "end_s": 3.0, "text": "me love"},
+        ],
+    }
+    out = inject_lyrics_into_musicxml(sample_xml, lyrics_data, view_kind="a_piano", sync_map=sync_map)
+    root = ET.fromstring(out)
+    measures = list(root.find("part").findall("measure"))
+    assert len(measures) == 2
+    for m_idx, m_el in enumerate(measures):
+        cue_dirs = [d for d in m_el.findall("direction") if d.attrib.get("id", "").startswith(CUE_ID_PREFIX)]
+        assert len(cue_dirs) == 1, f"Measure {m_idx} expected 1 cue direction, got {len(cue_dirs)}"
+        words = cue_dirs[0].find("direction-type").find("words")
+        assert words is not None
+        assert words.attrib.get("font-size") == "8.5", words.attrib
+        assert words.attrib.get("font-style") == "italic", words.attrib
+    m0_txt = measures[0].find("direction").find("direction-type").find("words").text
+    m1_txt = measures[1].find("direction").find("direction-type").find("words").text
+    assert m0_txt == "You gave / me", f"Unexpected m0 cue: {m0_txt!r}"
+    assert m1_txt == "love", f"Unexpected m1 cue: {m1_txt!r}"
+
+    # 2. Worker helpers: unclaimed vocal gaps, duration sanity, weak stanza release
+    rms = np.zeros(2000, dtype=np.float32)  # 40s at 50 Hz
+    rms[100:500] = 0.5   # 2s..10s claimed
+    rms[800:1500] = 0.5  # 16s..30s unclaimed active vocal
+    gaps = _find_unclaimed_vocal_gaps([(100, 500)], 2000, rms, 0.02, min_gap_s=8.0, min_active_s=4.0)
+    assert gaps == [(500, 2000)], f"Unexpected gaps: {gaps}"
+    assert _is_plausible_duration(22.0, 63, ref_dur_s=23.0) is True
+    assert _is_plausible_duration(5.0, 63, ref_dur_s=23.0) is False
+    assert _should_release_weak_stanza(0.09, gap_from_prev_s=20.0, dur_s=20.0, n_tokens=40, alt_best_conf=0.25) is True
+    assert _should_release_weak_stanza(0.35, gap_from_prev_s=20.0, dur_s=20.0, n_tokens=40, alt_best_conf=0.50) is False
+    return "per-measure cues (1/bar, 8.5pt italic, line-break /) & worker helpers OK"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Parser LRC & explicit repeats", _test_1_parser_lrc_and_repeats),
@@ -1075,6 +1161,7 @@ def run_self_test() -> int:
         ("6 Orchestrator mock worker & lock merge", _test_6_orchestrator_mock_worker_and_lock_merge),
         ("7 XML slot extraction & injection", _test_7_xml_slot_extraction_and_injection),
         ("8 CJK PDF render (if MuseScore)", _test_8_cjk_pdf_render_if_musescore),
+        ("9 Per-measure cue layout & worker helpers", _test_9_per_measure_cue_layout_and_worker_helpers),
     ]
     passed = 0
     for name, fn in tests:

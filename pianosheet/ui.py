@@ -39,6 +39,9 @@ LYRICS_CJK_STYLE_PATH = Path(__file__).resolve().parent / "lyrics_cjk.mss"
 MIME_OVERRIDES = {
     ".pdf": "application/pdf",
     ".wav": "audio/wav",
+    ".mp4": "video/mp4",
+    ".vtt": "text/vtt; charset=utf-8",
+    ".srt": "text/plain; charset=utf-8",
     ".musicxml": "application/xml; charset=utf-8",
     ".xml": "application/xml; charset=utf-8",
     ".mid": "audio/midi",
@@ -104,7 +107,12 @@ def _serve_file(req: Request, path: Path, download: bool = False) -> Response:
     mime = _guess_mime(path)
     headers = {"Accept-Ranges": "bytes"}
     if download:
-        headers["Content-Disposition"] = f'attachment; filename="{path.name}"'
+        headers["Content-Disposition"] = _content_disposition_attachment(path.name)
+
+    if req.method == "HEAD":
+        resp = Response(b"", status=200, mimetype=mime, headers=headers, direct_passthrough=True)
+        resp.headers["Content-Length"] = str(size)
+        return resp
 
     range_header = req.headers.get("Range")
     if range_header and not download:
@@ -1193,9 +1201,54 @@ def load_or_synthesize_sync_map(track_key: str, song_id: str, results_root: Path
     }
 
 
+def _safe_guide_path(raw_subpath: str, guide_root: Path) -> Path | None:
+    """Resolve a /guide/<subpath> safely inside guide_root (blocks traversal & backslashes)."""
+    if not raw_subpath or "\x00" in raw_subpath or "\\" in raw_subpath:
+        return None
+    parts = raw_subpath.split("/")
+    for part in parts:
+        if not part or part in {".", ".."} or "\x00" in part or "\\" in part:
+            return None
+    base = guide_root.resolve()
+    try:
+        candidate = (base / "/".join(parts)).resolve()
+    except (OSError, ValueError):
+        return None
+    if not candidate.is_relative_to(base) or not candidate.is_file():
+        return None
+    return candidate
+
+
+_GUIDE_PLACEHOLDER_HTML = """<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PianoStudio 使用說明尚未建置</title>
+  <style>
+    body { margin: 0; font-family: "Microsoft JhengHei", "Segoe UI", sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; padding: 24px; }
+    .card { max-width: 620px; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 28px 32px; line-height: 1.7; }
+    h1 { margin: 0 0 12px; font-size: 22px; color: #38bdf8; }
+    code { background: #0b1220; padding: 3px 8px; border-radius: 6px; color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>📖 PianoStudio 使用說明尚未建置</h1>
+    <p>目前還沒有產生 <code>Docs/guide/</code> 裡的說明書與教學影片。</p>
+    <p>請在專案目錄執行：</p>
+    <p><code>.\\.venv-guide\\Scripts\\python.exe -m tools.guide_builder.cli all --tts clone --video all</code></p>
+    <p>完成後重新整理本頁，即可瀏覽圖文手冊並觀看教學影片。</p>
+  </div>
+</body>
+</html>
+"""
+
+
 def create_app(
     results_root: Path | None = None,
     uploads_root: Path | None = None,
+    guide_root: Path | None = None,
     runner: Callable | None = None,
     variant_runner: Callable | None = None,
     youtube_downloader: Callable | None = None,
@@ -1206,6 +1259,7 @@ def create_app(
     """Create the PianoStudio WSGI application."""
     r_root = (results_root or (REPO_ROOT / "results")).resolve()
     u_root = (uploads_root or (r_root / "ui-uploads")).resolve()
+    g_root = (guide_root or (REPO_ROOT / "Docs" / "guide")).resolve()
     u_root.mkdir(parents=True, exist_ok=True)
     jobs = JobManager(
         results_root=r_root,
@@ -1268,6 +1322,32 @@ def create_app(
                 return Response("Not found", status=404)
             headers = {"Cache-Control": "no-cache"} if name != "opensheetmusicdisplay.min.js" else {}
             return Response(target.read_bytes(), mimetype=_guess_mime(target), headers=headers)
+
+        if method in {"GET", "HEAD"} and path == "/guide":
+            return Response(b"", status=302, headers={"Location": "/guide/"})
+
+        if method in {"GET", "HEAD"} and path == "/guide/":
+            guide_index = g_root / "index.html"
+            if guide_index.is_file():
+                return _serve_file(req, guide_index, download=False)
+            data = _GUIDE_PLACEHOLDER_HTML.encode("utf-8")
+            headers = {"Cache-Control": "no-cache", "Content-Length": str(len(data))}
+            if method == "HEAD":
+                resp = Response(b"", status=200, mimetype="text/html; charset=utf-8", headers=headers, direct_passthrough=True)
+                resp.headers["Content-Length"] = str(len(data))
+                return resp
+            return Response(data, status=200, mimetype="text/html; charset=utf-8", headers=headers)
+
+        if method in {"GET", "HEAD"} and path.startswith("/guide/"):
+            raw_sub = path[len("/guide/") :]
+            if "%2e" in raw_sub.lower() or "%5c" in raw_sub.lower() or "%00" in raw_sub.lower():
+                return Response("Bad path", status=400)
+            decoded = urllib.parse.unquote(raw_sub)
+            target = _safe_guide_path(decoded, g_root)
+            if target is None:
+                return Response("Not found", status=404)
+            download = req.args.get("download") in {"1", "true"}
+            return _serve_file(req, target, download=download)
 
         if method == "GET" and path == "/api/songs":
             return _json_response({"songs": scan_songs(r_root)})

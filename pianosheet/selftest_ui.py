@@ -927,6 +927,62 @@ def _test_12_lyrics_ui_wiring() -> str:
     return "lyrics_ui.js 200 OK + DOM IDs + script order + app.js wiring + #piano-karaoke-bar verified"
 
 
+def _test_13_guide_routes_and_guards() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        r_root = Path(tmp) / "results"
+        u_root = Path(tmp) / "uploads"
+        g_empty = Path(tmp) / "guide_empty"
+        app_empty = create_app(results_root=r_root, uploads_root=u_root, guide_root=g_empty)
+        c_empty = Client(app_empty)
+
+        r_home = c_empty.get("/")
+        assert r_home.status_code == 200
+        assert b'id="open-guide-btn"' in r_home.data
+        assert b'href="/guide"' in r_home.data
+
+        r_redir = c_empty.get("/guide", follow_redirects=False)
+        assert r_redir.status_code == 302, f"Expected 302 on /guide, got {r_redir.status_code}"
+        assert r_redir.headers.get("Location", "").endswith("/guide/")
+
+        r_ph = c_empty.get("/guide/")
+        assert r_ph.status_code == 200
+        assert "使用說明尚未建置".encode("utf-8") in r_ph.data
+
+        g_built = Path(tmp) / "guide_built"
+        (g_built / "screenshots").mkdir(parents=True, exist_ok=True)
+        (g_built / "index.html").write_text("<h1>PianoStudio Guide</h1>", encoding="utf-8")
+        (g_built / "screenshots" / "a.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        mp4_bytes = b"0123456789abcdef"
+        (g_built / "01-feature-overview.mp4").write_bytes(mp4_bytes)
+
+        app = create_app(results_root=r_root, uploads_root=u_root, guide_root=g_built)
+        c = Client(app)
+
+        r_idx = c.get("/guide/")
+        assert r_idx.status_code == 200 and b"PianoStudio Guide" in r_idx.data
+
+        r_png = c.get("/guide/screenshots/a.png")
+        assert r_png.status_code == 200 and r_png.data.startswith(b"\x89PNG")
+
+        r_head = c.head("/guide/01-feature-overview.mp4")
+        assert r_head.status_code == 200
+        assert "video/mp4" in (r_head.headers.get("Content-Type") or "")
+        assert r_head.headers.get("Content-Length") == str(len(mp4_bytes))
+        assert r_head.data == b""
+
+        r_range = c.get("/guide/01-feature-overview.mp4", headers={"Range": "bytes=0-9"})
+        assert r_range.status_code == 206 and r_range.data == b"0123456789"
+
+        for bad in (
+            "/guide/%2e%2e/ui.py",
+            "/guide/..%5cui.py",
+            "/guide/a%00.png",
+        ):
+            r_bad = c.get(bad)
+            assert r_bad.status_code in (400, 404), f"Expected 400/404 for {bad}, got {r_bad.status_code}"
+    return "topbar link + /guide 302 + placeholder + HEAD/Range 206 + traversal guards PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -941,6 +997,7 @@ def run_self_test() -> int:
         ("10 Piano roll asset & markup", _test_10_piano_roll_asset_and_markup),
         ("11 Lyrics API concurrency & cleanup", _test_9_lyrics_api_concurrency_and_cleanup),
         ("12 Lyrics UI wiring", _test_12_lyrics_ui_wiring),
+        ("13 Guide routes & guards", _test_13_guide_routes_and_guards),
     ]
     passed = 0
     for name, fn in tests:

@@ -561,6 +561,102 @@
     });
   }
 
+  function createWakeLockController(nav) {
+    var sentinel = null;
+    var pending = null;
+    var generation = 0;
+
+    function isSupported() {
+      return Boolean(nav && nav.wakeLock && typeof nav.wakeLock.request === "function");
+    }
+
+    function isActive() {
+      return Boolean(sentinel && !sentinel.released);
+    }
+
+    function acquire() {
+      if (!isSupported()) return Promise.resolve(false);
+      if (isActive()) return Promise.resolve(true);
+      if (pending) return pending;
+      var myGen = generation;
+      try {
+        pending = Promise.resolve(nav.wakeLock.request("screen")).then(
+          function (s) {
+            pending = null;
+            if (!s) return false;
+            if (myGen !== generation) {
+              if (typeof s.release === "function") {
+                try {
+                  Promise.resolve(s.release()).catch(function () {});
+                } catch (_e) {}
+              }
+              return false;
+            }
+            sentinel = s;
+            if (typeof s.addEventListener === "function") {
+              s.addEventListener("release", function () {
+                if (sentinel === s) sentinel = null;
+              });
+            }
+            return true;
+          },
+          function () {
+            pending = null;
+            sentinel = null;
+            return false;
+          }
+        );
+        return pending;
+      } catch (_err) {
+        pending = null;
+        sentinel = null;
+        return Promise.resolve(false);
+      }
+    }
+
+    function release() {
+      generation += 1;
+      pending = null;
+      var s = sentinel;
+      sentinel = null;
+      if (!s || typeof s.release !== "function") {
+        return Promise.resolve(false);
+      }
+      try {
+        return Promise.resolve(s.release()).then(
+          function () {
+            return true;
+          },
+          function () {
+            return false;
+          }
+        );
+      } catch (_err) {
+        return Promise.resolve(false);
+      }
+    }
+
+    return {
+      isSupported: isSupported,
+      isActive: isActive,
+      acquire: acquire,
+      release: release,
+    };
+  }
+
+  function shouldFallbackStemMedia(opts) {
+    if (!opts || typeof opts !== "object") return true;
+    if (opts.playRejected) return true;
+    var minAdv =
+      typeof opts.minAdvanceSec === "number" && Number.isFinite(opts.minAdvanceSec)
+        ? opts.minAdvanceSec
+        : 0.02;
+    var start = Number(opts.startTime);
+    var cur = Number(opts.currentTimeAfterDelay);
+    if (!Number.isFinite(start) || !Number.isFinite(cur)) return true;
+    return cur - start < minAdv;
+  }
+
   var api = {
     isOfflinePwa: isOfflinePwa,
     isStandaloneMode: isStandaloneMode,
@@ -577,6 +673,8 @@
     resolveMusicXmlUrl: resolveMusicXmlUrl,
     resolvePdfUrl: resolvePdfUrl,
     importSongPack: importSongPack,
+    createWakeLockController: createWakeLockController,
+    shouldFallbackStemMedia: shouldFallbackStemMedia,
   };
 
   if (root) {
@@ -590,6 +688,8 @@
       resolveMusicXmlUrl: resolveMusicXmlUrl,
       resolvePdfUrl: resolvePdfUrl,
       buildOfflineSongObject: buildOfflineSongObject,
+      createWakeLockController: createWakeLockController,
+      shouldFallbackStemMedia: shouldFallbackStemMedia,
     };
   }
 })(typeof window !== "undefined" ? window : globalThis);

@@ -37,7 +37,10 @@ body {
   z-index: 30;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
-  padding: 7px 20px;
+  padding-top: max(7px, env(safe-area-inset-top));
+  padding-right: max(20px, env(safe-area-inset-right));
+  padding-bottom: 7px;
+  padding-left: max(20px, env(safe-area-inset-left));
 }
 .topbar-inner {
   max-width: 1520px;
@@ -72,7 +75,7 @@ body {
   right: 0;
   z-index: 35;
   margin: 0;
-  padding: 12px max(20px, calc((100% - 1520px) / 2)) 14px;
+  padding: 12px max(20px, env(safe-area-inset-right), calc((100% - 1520px) / 2)) 14px max(20px, env(safe-area-inset-left), calc((100% - 1520px) / 2));
   background: var(--surface-2);
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
@@ -326,7 +329,10 @@ input[type="text"]:focus, input[type="url"]:focus, select:focus {
   width: 100%;
   max-width: 1520px;
   margin: 0 auto;
-  padding: 8px 18px 10px;
+  padding-top: 8px;
+  padding-right: max(18px, env(safe-area-inset-right));
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+  padding-left: max(18px, env(safe-area-inset-left));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -707,7 +713,7 @@ audio { width: 100%; height: 32px; }
   align-items: center;
   justify-content: center;
   background: rgba(2, 6, 23, 0.65);
-  padding: 16px;
+  padding: 16px max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 .modal-card {
   width: 100%;
@@ -923,8 +929,8 @@ audio { width: 100%; height: 32px; }
 /* ---- Non-blocking Lyrics Toast ---- */
 .lyrics-toast {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: max(18px, env(safe-area-inset-bottom));
   z-index: 70;
   max-width: 360px;
   padding: 9px 14px;
@@ -1001,10 +1007,10 @@ audio { width: 100%; height: 32px; }
 .pwa-only {
   display: none !important;
 }
-body.offline-pwa .pwa-only {
+body.offline-pwa .pwa-only:not(.hidden) {
   display: inline-flex !important;
 }
-body.offline-pwa div.pwa-only {
+body.offline-pwa div.pwa-only:not(.hidden) {
   display: block !important;
 }
 body.offline-pwa .server-only,
@@ -1035,7 +1041,7 @@ body.offline-pwa .osmd-lyric-editable {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin: 10px 16px 0;
+  margin: 10px max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
   padding: 10px 14px;
   border-radius: 10px;
   border: 1px solid rgba(251, 191, 36, 0.45);
@@ -1058,4 +1064,99 @@ body.offline-pwa .osmd-lyric-editable {
   opacity: 0.6;
   cursor: wait;
 }
+
+/* ---- iPadOS Stand Ergonomics: Touch Targets, Safe-Areas & Responsive Breakpoints ---- */
+#stage-splitter {
+  touch-action: none;
+}
+
+@media (pointer: coarse) {
+  .topbar-actions .btn,
+  .topbar-actions .badge,
+  .head-actions .btn,
+  .transport-btn,
+  #collapse-song-header-btn,
+  #import-pack-btn,
+  #empty-import-pack-btn,
+  #toggle-sliders-btn,
+  [data-close-drawers],
+  #pwa-install-banner-close,
+  .tab-btn,
+  .seg-btn,
+  .vp-btn,
+  .vk-btn,
+  .del-song-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .compact-select,
+  .dl-link,
+  #transport-seek {
+    min-height: 44px;
+  }
+  .inline-check {
+    min-height: 36px;
+  }
+  #stage-splitter,
+  .stage-splitter {
+    height: 18px;
+  }
+  .splitter-grip {
+    width: 68px;
+    height: 5px;
+  }
+}
+
+@media (max-width: 1024px) {
+  .topbar {
+    padding-top: max(6px, env(safe-area-inset-top));
+    padding-right: max(12px, env(safe-area-inset-right));
+    padding-bottom: 6px;
+    padding-left: max(12px, env(safe-area-inset-left));
+  }
+  .stage-main {
+    padding-top: 6px;
+    padding-right: max(12px, env(safe-area-inset-right));
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+    padding-left: max(12px, env(safe-area-inset-left));
+  }
+  .viewer-stack {
+    gap: 6px;
+  }
+  .compact-card,
+  .transport-card {
+    padding: 7px 10px;
+  }
+  .osmd-wrap {
+    padding: 12px 14px;
+  }
+}
+
+@media (max-width: 768px) {
+  .topbar-inner {
+    gap: 6px 10px;
+  }
+  .brand .subtitle {
+    display: none;
+  }
+  .topbar-song-label {
+    max-width: 120px;
+  }
+  .transport-row {
+    gap: 8px 10px;
+  }
+  .transport-seek-wrap {
+    min-width: 140px;
+  }
+  .preview-mode-bar {
+    gap: 6px 8px;
+  }
+  .osmd-wrap {
+    padding: 10px 10px;
+  }
+  .dropdown-menu {
+    max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  }
+}
+
 

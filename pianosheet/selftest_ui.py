@@ -1415,6 +1415,40 @@ def _test_16_dual_mode_pwa_wiring() -> str:
     return "Dual-mode PWA markup, PianoStorage wiring, blob guards & /static/ cleanliness PASS"
 
 
+def _test_17_ipad_stand_polish() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+
+        html = c.get("/").data.decode("utf-8")
+        assert "viewport-fit=cover" in html, "index.html viewport meta must include viewport-fit=cover"
+
+        css = c.get("/static/style.css").data.decode("utf-8")
+        assert "safe-area-inset-" in css, "style.css missing safe-area-inset-* rules"
+        assert "touch-action: none" in css, "style.css missing touch-action: none on splitter"
+        assert "(pointer: coarse)" in css, "style.css missing @media (pointer: coarse) touch targets"
+        assert "/static/" not in css, "Forbidden '/static/' literal in style.css"
+
+        storage_js = c.get("/static/storage_adapter.js").data.decode("utf-8")
+        assert "createWakeLockController" in storage_js, "storage_adapter.js missing createWakeLockController"
+        assert "shouldFallbackStemMedia" in storage_js, "storage_adapter.js missing shouldFallbackStemMedia"
+        assert "/static/" not in storage_js, "Forbidden '/static/' literal in storage_adapter.js"
+
+        app_js = c.get("/static/app.js").data.decode("utf-8")
+        assert "wakeLock" in app_js, "app.js missing wakeLock integration"
+        assert "acquireWakeLock" in app_js and "releaseWakeLock" in app_js, "app.js missing acquireWakeLock/releaseWakeLock"
+        assert "stemMediaFallback" in app_js, "app.js missing stemMediaFallback Safari audio fallback"
+        assert "shouldFallbackStemMedia" in app_js, "app.js missing shouldFallbackStemMedia check"
+        assert "已切換相容變速模式（音高可能略微變化）" in app_js, "app.js missing fallback toast message"
+        assert "/static/" not in app_js, "Forbidden '/static/' literal in app.js"
+
+    return "iPadOS viewport-fit=cover, safe-area/touch CSS, Wake Lock & Safari fallback PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1433,6 +1467,7 @@ def run_self_test() -> int:
         ("14 Health, dynamic roots & hw-badge", _test_14_health_roots_and_hw_badge),
         ("15 Pack export routes, allowlist & cleanup", _test_15_pack_export_routes_and_cleanup),
         ("16 Dual-mode PWA UI wiring", _test_16_dual_mode_pwa_wiring),
+        ("17 iPadOS stand polish", _test_17_ipad_stand_polish),
     ]
     passed = 0
     for name, fn in tests:

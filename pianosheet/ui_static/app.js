@@ -266,6 +266,46 @@
   let stemOffsetSec = 0;
   let stemRate = 1.0;
   let stemDurationSec = 0;
+  const wakeLock = window.PianoStorage?.createWakeLockController
+    ? window.PianoStorage.createWakeLockController(navigator)
+    : null;
+  let stemMediaFallback = false;
+  let stemMediaToastShown = false;
+  let stemFallbackTimer = null;
+
+  function acquireWakeLock() {
+    return wakeLock ? wakeLock.acquire() : Promise.resolve(false);
+  }
+  function releaseWakeLock() {
+    return wakeLock ? wakeLock.release() : Promise.resolve(false);
+  }
+  function unlockAudioContextSync() {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) audioCtx = new Ctx();
+    }
+    if (audioCtx && audioCtx.state === "suspended") {
+      try {
+        audioCtx.resume();
+      } catch {
+        /* ignore */
+      }
+    }
+    return audioCtx;
+  }
+  function checkShouldFallbackStemMedia(opts) {
+    if (window.PianoStorage && typeof window.PianoStorage.shouldFallbackStemMedia === "function") {
+      return window.PianoStorage.shouldFallbackStemMedia(opts);
+    }
+    if (opts?.playRejected) return true;
+    const minAdv = opts?.minAdvanceSec ?? 0.02;
+    return (opts?.currentTimeAfterDelay ?? 0) - (opts?.startTime ?? 0) < minAdv;
+  }
+  function showStemMediaFallbackToastOnce() {
+    if (stemMediaToastShown) return;
+    stemMediaToastShown = true;
+    window.LyricsUI?.showToast?.("已切換相容變速模式（音高可能略微變化）", "info", 5000);
+  }
 
   // ---- Helpers ----
   function fmtSec(sec) {
@@ -985,6 +1025,10 @@
   }
   function stopStemNodes(resetOffset) {
     stemStartSeq += 1;
+    if (stemFallbackTimer !== null) {
+      clearTimeout(stemFallbackTimer);
+      stemFallbackTimer = null;
+    }
     if (stemPlaying) stemOffsetSec = getStemCurrentTime();
     if (stemSources) {
       for (const node of Object.values(stemSources)) {
@@ -1036,6 +1080,7 @@
     stopStemNodes(resetToStart);
     if (!audioPiano.paused) audioPiano.pause();
     if (!audioCompare.paused) audioCompare.pause();
+    releaseWakeLock();
     if (resetToStart) {
       if (audioPiano.currentTime) audioPiano.currentTime = 0;
       if (audioCompare.currentTime) audioCompare.currentTime = 0;
@@ -1197,6 +1242,35 @@
     rafId = requestAnimationFrame(transportTick);
   }
 
+  function startStemBufferSources(bufs, off, rate) {
+    const t0 = audioCtx.currentTime + 0.03;
+    const sources = {};
+    const gains = {};
+    for (const k of ["vocals", "piano", "band"]) {
+      if (!bufs[k]) continue;
+      const src = audioCtx.createBufferSource();
+      const gain = audioCtx.createGain();
+      src.buffer = bufs[k];
+      src.playbackRate.value = rate;
+      src.connect(gain);
+      gain.connect(audioCtx.destination);
+      src.start(t0, off);
+      sources[k] = src;
+      gains[k] = gain;
+    }
+    stemSources = sources;
+    stemGains = gains;
+    stemOffsetSec = off;
+    stemStartCtxTime = t0;
+    stemPlaying = true;
+    activeAudioMode = "stems";
+    applyStemGains();
+    syncStatus.textContent = "▶ 跟隨分軌混音";
+    stopRaf();
+    rafId = requestAnimationFrame(transportTick);
+    acquireWakeLock();
+  }
+
   async function startStemPlayback(song, offsetSec) {
     if (!song?.stems || stemLoading) return;
     stopStemNodes(false);
@@ -1211,56 +1285,49 @@
     stemRate = getSpeed();
     const off = Math.max(0, Math.min(Math.max(0, stemDurationSec - 0.05), offsetSec || 0));
 
-    if (Math.abs(stemRate - 1.0) < 0.001) {
-      const t0 = audioCtx.currentTime + 0.03;
-      const sources = {};
-      const gains = {};
-      for (const k of ["vocals", "piano", "band"]) {
-        if (!bufs[k]) continue;
-        const src = audioCtx.createBufferSource();
-        const gain = audioCtx.createGain();
-        src.buffer = bufs[k];
-        src.playbackRate.value = stemRate;
-        src.connect(gain);
-        gain.connect(audioCtx.destination);
-        src.start(t0, off);
-        sources[k] = src;
-        gains[k] = gain;
-      }
-      stemSources = sources;
-      stemGains = gains;
-      stemOffsetSec = off;
-      stemStartCtxTime = t0;
-      stemPlaying = true;
-      activeAudioMode = "stems";
-      applyStemGains();
-      syncStatus.textContent = "▶ 跟隨分軌混音";
-      stopRaf();
-      rafId = requestAnimationFrame(transportTick);
+    if (Math.abs(stemRate - 1.0) < 0.001 || stemMediaFallback) {
+      startStemBufferSources(bufs, off, stemRate);
       return;
     }
 
-    const media = await ensureStemMediaNodes(bufs);
-    if (seq !== stemStartSeq) return;
-    const activeList = ["vocals", "piano", "band"].map((k) => media[k]).filter(Boolean);
-    if (!activeList.length) return;
-    for (const n of activeList) {
-      n.el.preservesPitch = true;
-      n.el.mozPreservesPitch = true;
-      n.el.webkitPreservesPitch = true;
-      n.el.playbackRate = stemRate;
+    let activeList = [];
+    try {
+      const media = await ensureStemMediaNodes(bufs);
+      if (seq !== stemStartSeq) return;
+      activeList = ["vocals", "piano", "band"].map((k) => media[k]).filter(Boolean);
+      if (!activeList.length) return;
+      for (const n of activeList) {
+        n.el.preservesPitch = true;
+        n.el.mozPreservesPitch = true;
+        n.el.webkitPreservesPitch = true;
+        n.el.playbackRate = stemRate;
+      }
+      await Promise.all(activeList.map((n) => seekMediaElement(n.el, off)));
+      if (seq !== stemStartSeq) return;
+      stemMediaActive = media;
+      stemMasterEl = activeList[0].el;
+      stemGains = {
+        vocals: media.vocals?.gain || null,
+        piano: media.piano?.gain || null,
+        band: media.band?.gain || null,
+      };
+      applyStemGains();
+      await Promise.all(activeList.map((n) => n.el.play()));
+    } catch (_err) {
+      for (const n of activeList) {
+        try { n.el.pause(); } catch { /* ignore */ }
+      }
+      if (seq !== stemStartSeq) return;
+      stemMediaActive = null;
+      stemMasterEl = null;
+      if (checkShouldFallbackStemMedia({ playRejected: true, startTime: off, currentTimeAfterDelay: off })) {
+        stemMediaFallback = true;
+        showStemMediaFallbackToastOnce();
+        startStemBufferSources(bufs, off, stemRate);
+      }
+      return;
     }
-    await Promise.all(activeList.map((n) => seekMediaElement(n.el, off)));
-    if (seq !== stemStartSeq) return;
-    stemMediaActive = media;
-    stemMasterEl = activeList[0].el;
-    stemGains = {
-      vocals: media.vocals?.gain || null,
-      piano: media.piano?.gain || null,
-      band: media.band?.gain || null,
-    };
-    applyStemGains();
-    await Promise.all(activeList.map((n) => n.el.play()));
+
     if (seq !== stemStartSeq) {
       for (const n of activeList) {
         try { n.el.pause(); } catch { /* ignore */ }
@@ -1273,9 +1340,33 @@
     syncStatus.textContent = "▶ 跟隨分軌混音";
     stopRaf();
     rafId = requestAnimationFrame(transportTick);
+    acquireWakeLock();
+
+    const checkSeq = stemStartSeq;
+    const master = activeList[0].el;
+    const startPos = master.currentTime || off;
+    stemFallbackTimer = setTimeout(() => {
+      stemFallbackTimer = null;
+      if (checkSeq !== stemStartSeq || !stemPlaying || stemMediaFallback) return;
+      const curAfter = master.currentTime || 0;
+      if (
+        checkShouldFallbackStemMedia({
+          playRejected: false,
+          startTime: startPos,
+          currentTimeAfterDelay: curAfter,
+        })
+      ) {
+        stemMediaFallback = true;
+        showStemMediaFallbackToastOnce();
+        stopStemNodes(false);
+        stemOffsetSec = off;
+        startStemPlayback(song, off);
+      }
+    }, 300);
   }
 
   async function playActiveTransport() {
+    unlockAudioContextSync();
     const song = getActiveSong();
     if (!song) return;
     if (transportSource === "stems" && song.stems) {
@@ -1303,6 +1394,7 @@
       audioCompare.pause();
       pianoRoll?.setTime(timeToWholeNotes(audioCompare.currentTime || 0, "compare"), false);
     }
+    releaseWakeLock();
   }
 
   function seekActiveTransport(targetSec) {
@@ -1327,7 +1419,10 @@
     return stemPlaying || !audioPiano.paused || !audioCompare.paused;
   }
 
-  btnPlay?.addEventListener("click", playActiveTransport);
+  btnPlay?.addEventListener("click", () => {
+    unlockAudioContextSync();
+    playActiveTransport();
+  });
   btnPause?.addEventListener("click", pauseActiveTransport);
   btnStop?.addEventListener("click", () => stopAllPlayback(true));
   transportSeek?.addEventListener("change", () => {
@@ -1424,6 +1519,7 @@
         persistTransportPrefs();
         highlightPresetButtons();
         if (switchingFromPiano && !audioPiano.paused) {
+          unlockAudioContextSync();
           audioPiano.pause();
           startStemPlayback(song, stemOffsetSec);
         }
@@ -1474,9 +1570,11 @@
     syncStatus.textContent = "▶ 跟隨合成琴譜";
     stopRaf();
     rafId = requestAnimationFrame(transportTick);
+    acquireWakeLock();
   });
   audioPiano.addEventListener("pause", () => {
     if (activeAudioMode === "piano") { stopRaf(); syncStatus.textContent = "跟隨：已暫停"; }
+    if (!isCurrentlyPlaying()) releaseWakeLock();
   });
   audioPiano.addEventListener("ended", () => {
     if (activeAudioMode === "piano") stopAllPlayback(true);
@@ -1490,9 +1588,19 @@
     syncStatus.textContent = "▶ 跟隨 compare.wav";
     stopRaf();
     rafId = requestAnimationFrame(transportTick);
+    acquireWakeLock();
   });
   audioCompare.addEventListener("pause", () => {
     if (activeAudioMode === "compare") { stopRaf(); syncStatus.textContent = "跟隨：已暫停"; }
+    if (!isCurrentlyPlaying()) releaseWakeLock();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (isCurrentlyPlaying()) acquireWakeLock();
+    } else {
+      releaseWakeLock();
+    }
   });
   audioCompare.addEventListener("ended", () => {
     if (activeAudioMode === "compare") stopAllPlayback(true);
@@ -1658,6 +1766,7 @@
       document.body.style.cursor = "";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
       try { localStorage.setItem("pianosheet_split_top", splitTopPct.toFixed(1)); } catch { /* ignore */ }
       pianoRoll?.resize();
     };
@@ -1667,8 +1776,10 @@
       dragging = true;
       document.body.style.userSelect = "none";
       document.body.style.cursor = "row-resize";
+      stageSplitter.setPointerCapture?.(e.pointerId);
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
     });
   }
 
@@ -2091,6 +2202,9 @@
                 return `<button type="button" class="dl-link dl-lyrics-pdf-btn" data-target="${escapeHtml(pdfTarget)}" data-vkey="${escapeHtml(pdfVk || "")}">${escapeHtml(lbl)}（含歌詞）</button>`;
               }
               const isBlob = typeof u === "string" && u.startsWith("blob:");
+              if (OFFLINE_PWA && isBlob && pdfTarget) {
+                return `<a class="dl-link dl-blob-pdf-link" href="${escapeHtml(u)}" target="_blank" rel="noopener">${escapeHtml(lbl)}</a>`;
+              }
               const sep = u.includes("?") ? "&" : "?";
               const href = isBlob ? u : `${u}${sep}download=1`;
               const dlAttr = isBlob ? ` download` : "";
@@ -2120,7 +2234,23 @@
         triggerAsyncPdfDownload(song, btn.dataset.target, btn.dataset.vkey || null);
       });
     });
+    downloadMenu.querySelectorAll(".dl-blob-pdf-link").forEach((link) => {
+      link.addEventListener("click", (e) => {
+        e.preventDefault();
+        downloadMenu.classList.add("hidden");
+        const u = link.getAttribute("href");
+        if (u) window.open(u, "_blank");
+      });
+    });
   }
+
+  pdfOpenLink?.addEventListener("click", (e) => {
+    const u = pdfOpenLink.getAttribute("href") || "";
+    if (u.startsWith("blob:")) {
+      e.preventDefault();
+      window.open(u, "_blank");
+    }
+  });
 
   function renderViewer() {
     const song = getActiveSong();

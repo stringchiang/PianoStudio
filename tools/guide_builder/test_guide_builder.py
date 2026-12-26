@@ -277,5 +277,38 @@ class TestManualBuilder(unittest.TestCase):
             self.assertGreater(len(pdf_bytes), 10_000)
 
 
+class TestScenesAndCli(unittest.TestCase):
+    def test_cli_refuses_capture_before_build_tts(self) -> None:
+        from tools.guide_builder import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = cli.main(
+                ["capture", "--video", "overview", "--tts", "edge", "--cache-dir", str(Path(tmp) / "empty_cache")]
+            )
+            self.assertNotEqual(rc, 0)
+
+    def test_all_scene_variant_keys_are_prewarmed(self) -> None:
+        from tools.guide_builder import REQUIRED_DEMO_VARIANTS
+        from tools.guide_builder.scenes_overview import OVERVIEW_SCENES
+        from tools.guide_builder.scenes_tutorial import TUTORIAL_SCENES
+
+        req = set(REQUIRED_DEMO_VARIANTS)
+        for scene in (*OVERVIEW_SCENES, *TUTORIAL_SCENES):
+            for key in scene.get("variants_used", ()):
+                self.assertIn(key, req, f"Scene {scene['id']} uses non-prewarmed variant {key}")
+
+    def test_tutorial_script_fits_line_limit(self) -> None:
+        from tools.guide_builder.scenes_tutorial import TUTORIAL_SCENES
+
+        # Conservative speaking rate: ~4.0 CJK chars/sec
+        total_s = 0.0
+        for scene in TUTORIAL_SCENES:
+            total_s += 2.5  # chapter title card
+            total_s += float(scene.get("demo_duration_s", 0.0))
+            for cue in scene["cues"]:
+                total_s += len(cue.text) / 4.0 + cue.pause_after_s
+        self.assertLessEqual(total_s, 275.0, f"Estimated tutorial length too long: {total_s:.1f}s")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -112,7 +112,9 @@ def capture_all_screenshots(base_url: str, out_dir: Path) -> dict[str, Path]:
             device_scale_factor=1,
         )
         page = context.new_page()
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector("#toggle-library-btn", timeout=20000)
+        page.wait_for_timeout(800)
         _select_demo_song(page, PRIMARY_DEMO_SONG)
 
         paths["01_home_overview.png"] = _shot(page, out_dir, "01_home_overview.png")

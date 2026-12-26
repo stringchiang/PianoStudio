@@ -108,7 +108,7 @@ def start_local_ui_server(port: int = 7891) -> subprocess.Popen[str]:
         cmd,
         cwd=str(REPO_ROOT),
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
     )
     wait_for_server(f"http://127.0.0.1:{port}/api/songs", timeout_s=20.0)
@@ -385,8 +385,9 @@ def record_scene(
                 },
             )
 
-        page.goto(base_url, wait_until="networkidle")
-        page.wait_for_timeout(400)
+        page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector("#toggle-library-btn", timeout=20000)
+        page.wait_for_timeout(800)
         sc = SceneContext(page, timeline, cue_map)
         sc.inject_overlay()
         sc.flash_sync_marker()

@@ -41,10 +41,28 @@ from pianosheet.score_assets import (
     inject_lyrics_for_score,
     load_or_synthesize_sync_map,
 )
+from pianosheet.song_pack import (
+    SCHEMA_VERSION as PACK_SCHEMA_VERSION,
+    compute_pack_fingerprint,
+    export_song_pack,
+    pack_meta_path,
+    pack_zip_path,
+)
 
 ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"}
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 LYRICS_CJK_STYLE_PATH = Path(__file__).resolve().parent / "lyrics_cjk.mss"
+
+STATIC_ALLOWED_FILES = frozenset({
+    "style.css",
+    "app.js",
+    "piano_roll.js",
+    "lyrics_ui.js",
+    "opensheetmusicdisplay.min.js",
+    "storage_adapter.js",
+    "vendor/fflate.min.js",
+})
+_STATIC_IMMUTABLE_FILES = frozenset({"opensheetmusicdisplay.min.js", "vendor/fflate.min.js"})
 
 MIME_OVERRIDES = {
     ".pdf": "application/pdf",
@@ -61,6 +79,8 @@ MIME_OVERRIDES = {
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
     ".html": "text/html; charset=utf-8",
+    ".zip": "application/zip",
+    ".webmanifest": "application/manifest+json",
 }
 
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -376,6 +396,19 @@ def delete_song_results(song_id: str, results_root: Path, uploads_root: Path) ->
         if cand.is_file():
             cand.unlink()
             removed.append(f"uploads/{song_id}{ext}")
+
+    p_base = (results_root / "v2-packs").resolve()
+    for pack_fn in (f"{song_id}.pianosheet.zip", f"{song_id}.pianosheet.meta.json"):
+        cand = (p_base / pack_fn).resolve()
+        try:
+            if not cand.is_relative_to(p_base):
+                raise ValueError(f"Unsafe pack path: {cand}")
+        except AttributeError:
+            if str(p_base) not in str(cand):
+                raise ValueError(f"Unsafe pack path: {cand}")
+        if cand.is_file():
+            cand.unlink()
+            removed.append(f"v2-packs/{pack_fn}")
     return removed
 
 
@@ -1042,6 +1075,237 @@ _GUIDE_PLACEHOLDER_HTML = """<!DOCTYPE html>
 """
 
 
+def _pack_download_url(song_id: str) -> str:
+    quoted = urllib.parse.quote(f"{song_id}.pianosheet.zip", safe="")
+    return f"/files/packs/{quoted}?download=1"
+
+
+def _safe_pack_path(filename: str, results_root: Path) -> Path | None:
+    if not _is_valid_segment(filename) or not filename.endswith(".pianosheet.zip"):
+        return None
+    base = (results_root / "v2-packs").resolve()
+    target = (base / filename).resolve()
+    try:
+        if not target.is_relative_to(base):
+            return None
+    except AttributeError:
+        if str(base) not in str(target):
+            return None
+    return target if target.is_file() else None
+
+
+def _song_has_any_track(song_id: str, results_root: Path) -> bool:
+    return (
+        (results_root / "v2-track-a" / song_id / "report.json").is_file()
+        or (results_root / "v2-track-b" / song_id / "report.json").is_file()
+    )
+
+
+def _cached_pack_info(song_id: str, results_root: Path, audio_bitrate: str = "160k") -> dict | None:
+    try:
+        zp = pack_zip_path(song_id, results_root)
+        mp = pack_meta_path(song_id, results_root)
+    except Exception:
+        return None
+    if not zp.is_file() or not mp.is_file():
+        return None
+    try:
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return None
+        fp, _ = compute_pack_fingerprint(song_id, results_root, audio_bitrate=audio_bitrate)
+    except Exception:
+        return None
+    if meta.get("fingerprint") != fp or meta.get("schema_version") != PACK_SCHEMA_VERSION:
+        return None
+    try:
+        size_bytes = int(zp.stat().st_size)
+    except OSError:
+        return None
+    return {
+        "size_bytes": size_bytes,
+        "fingerprint": fp,
+        "download_url": _pack_download_url(song_id),
+    }
+
+
+class PackExportManager:
+    """Dedicated 1-worker background CPU queue for .pianosheet.zip export (never touches JobManager)."""
+
+    def __init__(self, results_root: Path, exporter: Callable | None = None) -> None:
+        self.results_root = results_root
+        self._exporter = exporter or export_song_pack
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict] = {}
+        self._queue: queue.Queue[tuple[str, str, bool]] = queue.Queue()
+        self._worker = threading.Thread(target=self._loop, daemon=True, name="pianosheet-pack-worker")
+        self._worker.start()
+
+    def enqueue_or_get(self, song_id: str, audio_bitrate: str = "160k", force: bool = False) -> tuple[dict, int]:
+        with self._lock:
+            existing = self._jobs.get(song_id)
+            if existing and existing["status"] in {"queued", "running"}:
+                return (
+                    {
+                        "song_id": song_id,
+                        "status": existing["status"],
+                        "cache_hit": False,
+                        "download_url": None,
+                        "size_bytes": None,
+                        "error": None,
+                    },
+                    202,
+                )
+
+        if not force:
+            cached = _cached_pack_info(song_id, self.results_root, audio_bitrate=audio_bitrate)
+            if cached is not None:
+                return (
+                    {
+                        "song_id": song_id,
+                        "status": "done",
+                        "cache_hit": True,
+                        "download_url": cached["download_url"],
+                        "size_bytes": cached["size_bytes"],
+                        "error": None,
+                    },
+                    200,
+                )
+
+        with self._lock:
+            existing = self._jobs.get(song_id)
+            if existing and existing["status"] in {"queued", "running"}:
+                return (
+                    {
+                        "song_id": song_id,
+                        "status": existing["status"],
+                        "cache_hit": False,
+                        "download_url": None,
+                        "size_bytes": None,
+                        "error": None,
+                    },
+                    202,
+                )
+            self._jobs[song_id] = {
+                "song_id": song_id,
+                "status": "queued",
+                "stage": "排隊等待匯出離線包",
+                "download_url": None,
+                "size_bytes": None,
+                "error": None,
+            }
+        self._queue.put((song_id, audio_bitrate, force))
+        return (
+            {
+                "song_id": song_id,
+                "status": "queued",
+                "cache_hit": False,
+                "download_url": None,
+                "size_bytes": None,
+                "error": None,
+            },
+            202,
+        )
+
+    def get_status(self, song_id: str, audio_bitrate: str = "160k") -> dict:
+        with self._lock:
+            job = self._jobs.get(song_id)
+            if job is not None:
+                if job["status"] in {"queued", "running"}:
+                    return {
+                        "song_id": song_id,
+                        "status": job["status"],
+                        "stage": job["stage"],
+                        "download_url": None,
+                        "size_bytes": None,
+                        "error": None,
+                    }
+                if job["status"] == "error":
+                    return {
+                        "song_id": song_id,
+                        "status": "error",
+                        "stage": job["stage"],
+                        "download_url": None,
+                        "size_bytes": None,
+                        "error": job["error"],
+                    }
+
+        cached = _cached_pack_info(song_id, self.results_root, audio_bitrate=audio_bitrate)
+        if cached is not None:
+            return {
+                "song_id": song_id,
+                "status": "done",
+                "stage": "完成",
+                "download_url": cached["download_url"],
+                "size_bytes": cached["size_bytes"],
+                "error": None,
+            }
+
+        return {
+            "song_id": song_id,
+            "status": "idle",
+            "stage": "",
+            "download_url": None,
+            "size_bytes": None,
+            "error": None,
+        }
+
+    def _set_stage(self, song_id: str, msg: str) -> None:
+        with self._lock:
+            job = self._jobs.get(song_id)
+            if job is not None:
+                job["stage"] = msg
+
+    def _loop(self) -> None:
+        while True:
+            song_id, audio_bitrate, force = self._queue.get()
+            with self._lock:
+                job = self._jobs.get(song_id)
+                if job is not None:
+                    job["status"] = "running"
+                    job["stage"] = "正在打包離線資源..."
+            try:
+                res = self._exporter(
+                    song_id=song_id,
+                    results_root=self.results_root,
+                    out_zip_path=None,
+                    audio_bitrate=audio_bitrate,
+                    force=force,
+                    log_cb=lambda m, sid=song_id: self._set_stage(sid, m),
+                )
+                size_bytes: int | None = None
+                if isinstance(res, dict):
+                    raw_sz = res.get("zip_bytes")
+                    if raw_sz is None:
+                        raw_sz = res.get("size_bytes")
+                    if raw_sz is not None:
+                        size_bytes = int(raw_sz)
+                if size_bytes is None:
+                    zp = pack_zip_path(song_id, self.results_root)
+                    if zp.is_file():
+                        size_bytes = int(zp.stat().st_size)
+                with self._lock:
+                    job = self._jobs.get(song_id)
+                    if job is not None:
+                        job["status"] = "done"
+                        job["stage"] = "完成"
+                        job["download_url"] = _pack_download_url(song_id)
+                        job["size_bytes"] = size_bytes
+                        job["error"] = None
+            except Exception as exc:
+                err_txt = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    job = self._jobs.get(song_id)
+                    if job is not None:
+                        job["status"] = "error"
+                        job["stage"] = "匯出失敗"
+                        job["error"] = err_txt
+                        job["download_url"] = None
+                        job["size_bytes"] = None
+            finally:
+                self._queue.task_done()
+
+
 def _nonblocking_health_payload() -> dict[str, object]:
     """Return /api/health payload without ever importing torch or blocking."""
     resolved = os.environ.get("PIANOSHEET_RESOLVED_DEVICE", "").strip().lower()
@@ -1063,6 +1327,7 @@ def create_app(
     stems_runner: Callable | None = None,
     lyrics_aligner: Callable | None = None,
     lyrics_pdf_renderer: Callable | None = None,
+    pack_exporter: Callable | None = None,
 ) -> Callable:
     """Create the PianoStudio WSGI application."""
     r_root = (results_root or get_data_dir()).resolve()
@@ -1078,6 +1343,7 @@ def create_app(
         lyrics_aligner=lyrics_aligner,
         lyrics_pdf_renderer=lyrics_pdf_renderer,
     )
+    pack_jobs = PackExportManager(results_root=r_root, exporter=pack_exporter)
     variant_lock = threading.Lock()
     v_runner = variant_runner
 
@@ -1117,18 +1383,12 @@ def create_app(
 
         if method == "GET" and path.startswith("/static/"):
             name = path[len("/static/") :]
-            if name not in {
-                "style.css",
-                "app.js",
-                "piano_roll.js",
-                "lyrics_ui.js",
-                "opensheetmusicdisplay.min.js",
-            }:
+            if name not in STATIC_ALLOWED_FILES:
                 return Response("Not found", status=404)
             target = STATIC_DIR / name
             if not target.is_file():
                 return Response("Not found", status=404)
-            headers = {"Cache-Control": "no-cache"} if name != "opensheetmusicdisplay.min.js" else {}
+            headers = {} if name in _STATIC_IMMUTABLE_FILES else {"Cache-Control": "no-cache"}
             return Response(target.read_bytes(), mimetype=_guess_mime(target), headers=headers)
 
         if method in {"GET", "HEAD"} and path == "/guide":
@@ -1569,6 +1829,40 @@ def create_app(
                 return _json_response({"deleted": song_id}, status=200)
 
             return _json_response({"error": "Method not allowed"}, status=405)
+
+        if path.startswith("/api/export-pack/"):
+            raw_rest = path[len("/api/export-pack/") :]
+            parts = raw_rest.split("/")
+            if len(parts) == 2 and parts[1] == "status" and method == "GET":
+                song_id = urllib.parse.unquote(parts[0]).strip()
+                if not _is_valid_segment(song_id):
+                    return _json_response({"error": "Invalid song_id"}, status=400)
+                audio_bitrate = str(req.args.get("audio_bitrate") or "160k").strip() or "160k"
+                return _json_response(pack_jobs.get_status(song_id, audio_bitrate=audio_bitrate), status=200)
+            if len(parts) == 1 and parts[0] and method == "POST":
+                song_id = urllib.parse.unquote(parts[0]).strip()
+                if not _is_valid_segment(song_id):
+                    return _json_response({"error": "Invalid song_id"}, status=400)
+                if not _song_has_any_track(song_id, r_root):
+                    return _json_response({"error": "找不到該曲目"}, status=404)
+                payload = req.get_json(force=False, silent=True) or {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                force = bool(payload.get("force", False))
+                audio_bitrate = str(payload.get("audio_bitrate") or "160k").strip() or "160k"
+                body, status = pack_jobs.enqueue_or_get(song_id, audio_bitrate=audio_bitrate, force=force)
+                return _json_response(body, status=status)
+            return _json_response({"error": "Not found"}, status=404)
+
+        if method == "GET" and path.startswith("/files/packs/"):
+            rest = path[len("/files/packs/") :].split("/")
+            if len(rest) != 1:
+                return Response("Bad file path", status=400)
+            filename = urllib.parse.unquote(rest[0])
+            target = _safe_pack_path(filename, r_root)
+            if target is None:
+                return Response("Not found", status=404)
+            return _serve_file(req, target, download=True)
 
         if method == "GET" and path.startswith("/files/lyrics-pdf/"):
             rest = path[len("/files/lyrics-pdf/") :].split("/")

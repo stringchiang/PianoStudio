@@ -1165,6 +1165,194 @@ def _test_14_health_roots_and_hw_badge() -> str:
     return "non-blocking /api/health + dynamic roots + #hw-badge + device='auto' PASS"
 
 
+def _test_15_pack_export_routes_and_cleanup() -> str:
+    import threading
+    import urllib.parse
+    import zipfile
+    from pianosheet.song_pack import SCHEMA_VERSION, compute_pack_fingerprint, pack_meta_path, pack_zip_path
+    from pianosheet.ui import STATIC_ALLOWED_FILES
+
+    # Allowlist check
+    assert "storage_adapter.js" in STATIC_ALLOWED_FILES, STATIC_ALLOWED_FILES
+    assert "vendor/fflate.min.js" in STATIC_ALLOWED_FILES, STATIC_ALLOWED_FILES
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = tdp / "uploads"
+        _make_fixture(r_root)
+
+        # Also create a CJK/Korean/space song_id fixture
+        cjk_id = "測試 곡 demo"
+        cjk_ta = r_root / "v2-track-a" / cjk_id
+        cjk_ta.mkdir(parents=True, exist_ok=True)
+        (cjk_ta / "report.json").write_text(
+            json.dumps(
+                {
+                    "song_id": cjk_id,
+                    "title": cjk_id,
+                    "key": "C major",
+                    "meter": "4/4",
+                    "bpm": 100,
+                    "violations": [],
+                    "roundtrip": {"piano": {"ok": True}},
+                    "separation": {"mode": "none"},
+                    "hand_split": {"lh_notes": 1, "rh_notes": 1},
+                    "outputs": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        export_started = threading.Event()
+        export_release = threading.Event()
+        export_calls: list[str] = []
+
+        def mock_pack_exporter(
+            song_id: str,
+            results_root: Path,
+            out_zip_path: Path | None = None,
+            audio_bitrate: str = "160k",
+            force: bool = False,
+            log_cb=None,
+        ) -> dict:
+            export_calls.append(song_id)
+            if song_id == "demo-song":
+                export_started.set()
+                export_release.wait(timeout=5.0)
+            if log_cb:
+                log_cb(f"mock packing {song_id}")
+            zp = out_zip_path if out_zip_path is not None else pack_zip_path(song_id, results_root)
+            mp = pack_meta_path(song_id, results_root)
+            zp.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("manifest.json", json.dumps({"schema_version": SCHEMA_VERSION, "song_id": song_id}))
+            fp, _ = compute_pack_fingerprint(song_id, results_root, audio_bitrate=audio_bitrate)
+            mp.write_text(
+                json.dumps(
+                    {
+                        "song_id": song_id,
+                        "schema_version": SCHEMA_VERSION,
+                        "fingerprint": fp,
+                        "audio_bitrate": audio_bitrate,
+                        "zip_bytes": zp.stat().st_size,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return {
+                "song_id": song_id,
+                "zip_path": str(zp),
+                "meta_path": str(mp),
+                "fingerprint": fp,
+                "cache_hit": False,
+                "zip_bytes": zp.stat().st_size,
+                "assets_total_bytes": zp.stat().st_size,
+                "audio_bitrate": audio_bitrate,
+                "file_count": 1,
+                "schema_version": SCHEMA_VERSION,
+            }
+
+        app = create_app(
+            results_root=r_root,
+            uploads_root=u_root,
+            pack_exporter=mock_pack_exporter,
+        )
+        c = Client(app, Response)
+
+        # Static traversal guard
+        assert c.get("/static/../ui.py").status_code == 404
+
+        # Status idle before any export
+        r_idle = c.get("/api/export-pack/demo-song/status")
+        assert r_idle.status_code == 200, r_idle.status_code
+        d_idle = r_idle.get_json()
+        assert d_idle["status"] == "idle", d_idle
+
+        # Missing song -> 404
+        r_miss = c.post("/api/export-pack/missing-song")
+        assert r_miss.status_code == 404, r_miss.status_code
+
+        # Trigger export -> 202, duplicate POST coalesces without duplicating work
+        r_post1 = c.post("/api/export-pack/demo-song")
+        assert r_post1.status_code == 202, r_post1.data
+        assert r_post1.get_json()["status"] in {"queued", "running"}
+        assert export_started.wait(timeout=5.0), "mock_pack_exporter did not start"
+
+        r_post2 = c.post("/api/export-pack/demo-song")
+        assert r_post2.status_code == 202, r_post2.data
+        assert r_post2.get_json()["status"] in {"queued", "running"}
+
+        # GPU JobManager must remain untouched
+        jobs_snap = c.get("/api/jobs").get_json()
+        assert jobs_snap["busy"] is False and jobs_snap["jobs"] == [], jobs_snap
+
+        # Release and poll until done
+        export_release.set()
+        deadline = time.time() + 5.0
+        st_data = {}
+        while time.time() < deadline:
+            r_st = c.get("/api/export-pack/demo-song/status")
+            assert r_st.status_code == 200
+            st_data = r_st.get_json()
+            if st_data["status"] in {"done", "error"}:
+                break
+            time.sleep(0.05)
+        assert st_data.get("status") == "done", st_data
+        assert export_calls == ["demo-song"], export_calls
+        assert st_data["download_url"] == "/files/packs/demo-song.pianosheet.zip?download=1", st_data
+        assert isinstance(st_data["size_bytes"], int) and st_data["size_bytes"] > 0, st_data
+
+        # Download ZIP bytes
+        r_dl = c.get(st_data["download_url"])
+        assert r_dl.status_code == 200, r_dl.status_code
+        assert r_dl.data.startswith(b"PK"), r_dl.data[:16]
+        assert "application/zip" in (r_dl.headers.get("Content-Type") or ""), r_dl.headers
+        assert "attachment" in (r_dl.headers.get("Content-Disposition") or ""), r_dl.headers
+
+        # Cache hit on subsequent POST without force -> 200
+        r_hit = c.post("/api/export-pack/demo-song")
+        assert r_hit.status_code == 200, r_hit.data
+        d_hit = r_hit.get_json()
+        assert d_hit["status"] == "done" and d_hit["cache_hit"] is True, d_hit
+        assert export_calls == ["demo-song"], "cache hit should not re-run exporter"
+
+        # CJK/Korean/space song_id URL quoting and download
+        cjk_encoded = urllib.parse.quote(cjk_id, safe="")
+        r_cjk = c.post(f"/api/export-pack/{cjk_encoded}")
+        assert r_cjk.status_code == 202, r_cjk.data
+        deadline = time.time() + 5.0
+        cjk_st = {}
+        while time.time() < deadline:
+            r_cst = c.get(f"/api/export-pack/{cjk_encoded}/status")
+            assert r_cst.status_code == 200
+            cjk_st = r_cst.get_json()
+            if cjk_st["status"] in {"done", "error"}:
+                break
+            time.sleep(0.05)
+        assert cjk_st.get("status") == "done", cjk_st
+        expected_cjk_dl = f"/files/packs/{urllib.parse.quote(f'{cjk_id}.pianosheet.zip', safe='')}?download=1"
+        assert cjk_st["download_url"] == expected_cjk_dl, (cjk_st["download_url"], expected_cjk_dl)
+        r_cjk_dl = c.get(cjk_st["download_url"])
+        assert r_cjk_dl.status_code == 200 and r_cjk_dl.data.startswith(b"PK"), r_cjk_dl.status_code
+
+        # Path traversal & suffix guards on /files/packs/
+        assert c.get("/files/packs/../../secret.zip").status_code in {400, 404}
+        assert c.get("/files/packs/..%2F..%2Fsecret.zip").status_code in {400, 404}
+        assert c.get("/files/packs/other.txt").status_code == 404
+
+        # Orphan cleanup on DELETE /api/songs/demo-song
+        zp = pack_zip_path("demo-song", r_root)
+        mp = pack_meta_path("demo-song", r_root)
+        assert zp.is_file() and mp.is_file()
+        r_del = c.delete("/api/songs/demo-song")
+        assert r_del.status_code == 200, r_del.data
+        assert not zp.exists(), "v2-packs zip was not removed"
+        assert not mp.exists(), "v2-packs meta.json was not removed"
+
+    return "PackExportManager + coalescing + CJK download + guards + orphan cleanup PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1181,6 +1369,7 @@ def run_self_test() -> int:
         ("12 Lyrics UI wiring", _test_12_lyrics_ui_wiring),
         ("13 Guide routes & guards", _test_13_guide_routes_and_guards),
         ("14 Health, dynamic roots & hw-badge", _test_14_health_roots_and_hw_badge),
+        ("15 Pack export routes, allowlist & cleanup", _test_15_pack_export_routes_and_cleanup),
     ]
     passed = 0
     for name, fn in tests:

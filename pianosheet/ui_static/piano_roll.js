@@ -501,7 +501,11 @@
       }
 
       // Collect visible falling notes & currently active keys
-      const activeHands = new Map(); // midi -> "LH" | "RH"
+      // Reserve a short visual release gap (~65ms, capped at 25% of note duration)
+      // shared by BOTH the bar top edge and the lit-key/glow state so repeated notes
+      // visibly turn off between bars and flash cleanly on re-strike.
+      const releaseBaseWn = 0.065 * (this.bpm / 240);
+      const activeHands = new Map(); // midi -> { hand: "LH" | "RH", elapsedWn: number }
       const whiteBars = [];
       const blackBars = [];
 
@@ -511,25 +515,28 @@
         if (nt.wnEnd < wnNow) continue;
         const kr = this.keyRects[nt.midi];
         if (!kr) continue;
-        if (nt.wnStart <= wnNow && wnNow < nt.wnEnd) {
-          activeHands.set(nt.midi, nt.hand);
+        const durWn = Math.max(0, nt.wnEnd - nt.wnStart);
+        const effEndWn = nt.wnEnd - Math.min(durWn * 0.25, releaseBaseWn);
+        if (nt.wnStart <= wnNow && wnNow < effEndWn) {
+          const elapsedWn = wnNow - nt.wnStart;
+          const prev = activeHands.get(nt.midi);
+          if (!prev || elapsedWn < prev.elapsedWn) {
+            activeHands.set(nt.midi, { hand: nt.hand, elapsedWn });
+          }
         }
-        if (kr.isBlack) blackBars.push({ nt, kr });
-        else whiteBars.push({ nt, kr });
+        if (kr.isBlack) blackBars.push({ nt, kr, effEndWn });
+        else whiteBars.push({ nt, kr, effEndWn });
       }
 
       // 2. Falling note bars (white-key bars first, black-key bars on top)
       const drawBars = (list) => {
-        for (const { nt, kr } of list) {
+        for (const { nt, kr, effEndWn } of list) {
           const rawBottom = hitY - ((nt.wnStart - wnNow) / lookaheadWn) * wfH;
-          const rawTop = hitY - ((nt.wnEnd - wnNow) / lookaheadWn) * wfH;
+          const rawTop = hitY - ((effEndWn - wnNow) / lookaheadWn) * wfH;
           const rawH = rawBottom - rawTop;
           if (rawBottom <= 0 || rawTop >= hitY || rawH <= 1) continue;
-          let yTop = Math.max(-8, rawTop);
+          const yTop = Math.max(-8, rawTop);
           const yBottom = Math.min(hitY + 12, rawBottom);
-          if (rawH > 6) {
-            yTop += 2;
-          }
           const barH = yBottom - yTop;
           if (barH <= 1) continue;
           const pad = kr.isBlack ? 0.5 : 1.0;
@@ -597,7 +604,7 @@
       for (let m = this.minKey; m <= this.maxKey; m++) {
         const kr = this.keyRects[m];
         if (!kr || kr.isBlack) continue;
-        const hand = activeHands.get(m);
+        const hand = activeHands.get(m)?.hand;
         if (hand) {
           const pal = COLORS[hand];
           const kg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + kbH);
@@ -646,7 +653,7 @@
       for (let m = this.minKey; m <= this.maxKey; m++) {
         const kr = this.keyRects[m];
         if (!kr || !kr.isBlack) continue;
-        const hand = activeHands.get(m);
+        const hand = activeHands.get(m)?.hand;
         if (hand) {
           const pal = COLORS[hand];
           const bg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + blackH);
@@ -676,19 +683,24 @@
         }
       }
 
-      // 5. Active note hit glow burst at keyboard contact edge
+      // 5. Active note hit glow burst at keyboard contact edge (attack-to-sustain envelope)
       if (activeHands.size > 0) {
         ctx.save();
         ctx.globalCompositeOperation = "screen";
-        const r = Math.max(14, this.whiteW * 1.1);
-        for (const [m, hand] of activeHands.entries()) {
+        const baseR = Math.max(14, this.whiteW * 1.1);
+        const secPerWn = 240 / Math.max(30, this.bpm);
+        for (const [m, info] of activeHands.entries()) {
           const kr = this.keyRects[m];
           if (!kr) continue;
-          const pal = COLORS[hand] || COLORS.RH;
+          const pal = COLORS[info.hand] || COLORS.RH;
+          const elapsedSec = info.elapsedWn * secPerWn;
+          const intensity = elapsedSec < 0.14 ? 1.0 - 0.35 * (elapsedSec / 0.14) : 0.65;
+          const r = baseR * (0.85 + 0.25 * intensity);
           const gx = kr.x + kr.w / 2;
           const grad = ctx.createRadialGradient(gx, hitY, 1, gx, hitY, r);
-          grad.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+          grad.addColorStop(0, `rgba(255, 255, 255, ${(0.95 * intensity).toFixed(3)})`);
           grad.addColorStop(0.32, pal.glow);
+          ctx.globalAlpha = intensity;
           grad.addColorStop(1, "rgba(0, 0, 0, 0)");
           ctx.fillStyle = grad;
           ctx.fillRect(gx - r, hitY - r, r * 2, r * 2);

@@ -15,10 +15,10 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 import threading
 import traceback
 import urllib.request
+import uuid
 import webbrowser
 
 from werkzeug.serving import make_server
@@ -58,18 +58,27 @@ class RuntimeRoots:
 
 def _is_dir_writable(directory: Path) -> bool:
     """Return True if a temporary file can be created and removed in directory."""
+    probe = directory / f".pianosheet_write_probe_{os.getpid()}_{uuid.uuid4().hex}"
+    fd: int | None = None
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            dir=directory,
-            prefix=".pianosheet_write_probe_",
-            delete=True,
-        ) as probe:
-            probe.write(b"ok")
-            probe.flush()
+        # Avoid tempfile.NamedTemporaryFile: on Windows, CPython loops TMP_MAX
+        # times when NTFS ACL denies write because os.access ignores ACLs.
+        fd = os.open(str(probe), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, b"ok")
         return True
     except OSError:
         return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def resolve_runtime_roots(portable_root: Path) -> RuntimeRoots:

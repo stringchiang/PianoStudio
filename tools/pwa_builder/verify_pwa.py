@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import array
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-import io
 import json
 import math
 from pathlib import Path
@@ -375,6 +374,7 @@ def _run_viewport_check(
         assert not api_requests, f"Unexpected /api/* requests after offline reload: {api_requests}"
         assert not http_404s, f"Unexpected HTTP 404 after offline reload: {http_404s}"
         print("  [OK] Offline reload succeeded")
+        assert not console_errors, f"Unhandled console errors before corrupt ZIP check: {console_errors}"
 
         # 5. Corrupt ZIP rejection
         page.locator("#pack-file-input").set_input_files(str(bad_zip_path))
@@ -393,8 +393,12 @@ def _run_viewport_check(
         assert counts_after_bad["songs"] == 0, f"Expected empty songs after corrupt ZIP, got {counts_after_bad}"
         print(f"  [OK] Corrupt ZIP rejected with zh-TW error: {err_text}")
 
-        # Clear console error caused by intentional corrupt ZIP test if app logs console.error
-        console_errors.clear()
+        # Only ignore console errors directly caused by the intentional corrupt ZIP rejection
+        console_errors[:] = [
+            msg
+            for msg in console_errors
+            if not any(tok in msg.lower() for tok in ("zip", "unzip", "fflate", "曲包", "解壓縮", "損毀"))
+        ]
 
         # 6. Upload real .pianosheet.zip while offline
         page.locator("#pack-file-input").set_input_files(str(zip_path))

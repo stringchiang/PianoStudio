@@ -1355,6 +1355,66 @@ def _test_15_pack_export_routes_and_cleanup() -> str:
     return "PackExportManager + coalescing + CJK download + guards + orphan cleanup PASS"
 
 
+def _test_16_dual_mode_pwa_wiring() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+
+        html = c.get("/").data.decode("utf-8")
+        for token in (
+            "vendor/fflate.min.js",
+            "storage_adapter.js",
+            "import-pack-btn",
+            "pack-file-input",
+            "pwa-install-banner",
+            "pwa-storage-usage",
+        ):
+            assert token in html, f"Missing index.html token: {token}"
+
+        app_js = c.get("/static/app.js").data.decode("utf-8")
+        for token in (
+            "PianoStorage",
+            "/api/export-pack/",
+            "offline-pwa",
+            "disposeStemBufferCache",
+            "ownedBlobUrls",
+            "resolveMusicXmlUrl",
+            "resolvePdfUrl",
+        ):
+            assert token in app_js, f"Missing app.js token: {token}"
+
+        # Guard ?download=1 against blob: URLs and avoid appending ?lyrics=1 directly
+        assert 'startsWith("blob:")' in app_js or "startsWith('blob:')" in app_js, (
+            "app.js must guard blob: URLs against ?download=1 / ?lyrics=1"
+        )
+        assert "OFFLINE_PWA" in app_js and "requestPdfWithLyrics" in app_js, (
+            "app.js must guard requestPdfWithLyrics in Offline PWA mode"
+        )
+        # Ensure Offline PWA branch skips requestPdfWithLyrics
+        assert "!OFFLINE_PWA" in app_js, "app.js must gate Server-only calls with !OFFLINE_PWA"
+
+        lyrics_js = c.get("/static/lyrics_ui.js").data.decode("utf-8")
+        assert "PianoStorage" in lyrics_js and "loadLyrics" in lyrics_js, (
+            "lyrics_ui.js must delegate lyric loading to PianoStorage.loadLyrics"
+        )
+
+        # Ruling 3: zero literal "/static/" strings in JS/CSS assets
+        for static_path in (
+            "/static/app.js",
+            "/static/lyrics_ui.js",
+            "/static/storage_adapter.js",
+            "/static/style.css",
+        ):
+            body = c.get(static_path).data.decode("utf-8")
+            assert "/static/" not in body, f"Forbidden '/static/' literal in {static_path}"
+
+    return "Dual-mode PWA markup, PianoStorage wiring, blob guards & /static/ cleanliness PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1372,6 +1432,7 @@ def run_self_test() -> int:
         ("13 Guide routes & guards", _test_13_guide_routes_and_guards),
         ("14 Health, dynamic roots & hw-badge", _test_14_health_roots_and_hw_badge),
         ("15 Pack export routes, allowlist & cleanup", _test_15_pack_export_routes_and_cleanup),
+        ("16 Dual-mode PWA UI wiring", _test_16_dual_mode_pwa_wiring),
     ]
     passed = 0
     for name, fn in tests:

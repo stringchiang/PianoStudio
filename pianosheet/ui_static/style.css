@@ -996,3 +996,66 @@ audio { width: 100%; height: 32px; }
   font-size: calc(var(--ktv-font-size, 22px) * 0.74);
   color: rgba(253, 224, 71, 0.88);
 }
+
+/* ---- Dual-Mode: Server vs Offline PWA ---- */
+.pwa-only {
+  display: none !important;
+}
+body.offline-pwa .pwa-only {
+  display: inline-flex !important;
+}
+body.offline-pwa div.pwa-only {
+  display: block !important;
+}
+body.offline-pwa .server-only,
+body.offline-pwa #toggle-upload-btn,
+body.offline-pwa #drawer-upload,
+body.offline-pwa #queue-badge,
+body.offline-pwa #hw-badge,
+body.offline-pwa #open-guide-btn,
+body.offline-pwa #stem-extract-bar,
+body.offline-pwa #toggle-lyrics-panel-btn,
+body.offline-pwa #lyrics-drawer,
+body.offline-pwa #lyric-popover,
+body.offline-pwa #lyrics-save-btn,
+body.offline-pwa #lyrics-delete-btn,
+body.offline-pwa #lyrics-align-btn {
+  display: none !important;
+}
+body.offline-pwa .osmd-lyric-editable {
+  cursor: default !important;
+}
+.drawer-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.pwa-install-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 10px 16px 0;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(120, 53, 15, 0.35);
+  color: #fde68a;
+  font-size: 13px;
+}
+.vp-btn.is-unbundled,
+.vk-btn.is-unbundled {
+  opacity: 0.42;
+}
+.dl-pack-btn {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.dl-pack-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+

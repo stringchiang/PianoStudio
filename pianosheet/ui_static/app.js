@@ -1,7 +1,18 @@
 (() => {
+  const OFFLINE_PWA = Boolean(window.PianoStorage?.isOfflinePwa?.());
+  if (OFFLINE_PWA && document.body) {
+    document.body.classList.add("offline-pwa");
+  }
+
   // ---- Topbar & Collapsible Drawers ----
   const toggleLibraryBtn = document.getElementById("toggle-library-btn");
   const toggleUploadBtn = document.getElementById("toggle-upload-btn");
+  const importPackBtn = document.getElementById("import-pack-btn");
+  const emptyImportPackBtn = document.getElementById("empty-import-pack-btn");
+  const packFileInput = document.getElementById("pack-file-input");
+  const pwaStorageUsage = document.getElementById("pwa-storage-usage");
+  const pwaInstallBanner = document.getElementById("pwa-install-banner");
+  const pwaInstallBannerClose = document.getElementById("pwa-install-banner-close");
   const queueBadge = document.getElementById("queue-badge");
   const hwBadge = document.getElementById("hw-badge");
   const refreshBtn = document.getElementById("refresh-btn");
@@ -120,6 +131,7 @@
   let pickedFiles = [];
   let songs = [];
   let activeSongId = null;
+  let activeSongObj = null;
   let activeViewKey = null; // "a_piano" | "variant_solo" | "b_piano" | "b_leadsheet"
   let activeProfile = "original";
   let activeKeyMode = "original";
@@ -242,7 +254,7 @@
   let transportSource = "piano"; // "stems" | "piano"
   let activeAudioMode = "piano"; // "piano" | "compare" | "stems"
   let audioCtx = null;
-  const stemBufferCache = {}; // songId -> { vocals, piano, band, blobUrls, media, duration }
+  const stemBufferCache = {}; // songId -> { vocals, piano, band, blobUrls, ownedBlobUrls, media, duration }
   let stemSources = null;
   let stemGains = null;
   let stemMediaActive = null; // { vocals?, piano?, band? } -> { el, src, gain } when speed !== 1.0
@@ -275,7 +287,57 @@
     return `${profile}__${keyMode}__${fingering ? "f1" : "f0"}`;
   }
   function getActiveSong() {
+    if (OFFLINE_PWA && activeSongObj && activeSongObj.song_id === activeSongId) {
+      return activeSongObj;
+    }
     return songs.find((s) => s.song_id === activeSongId) || null;
+  }
+  function disposeStemBufferCache(songId) {
+    if (!songId) return;
+    const cached = stemBufferCache[songId];
+    if (!cached) return;
+    if (cached.media) {
+      for (const n of Object.values(cached.media)) {
+        try { n.el.pause(); } catch { /* ignore */ }
+        try { n.src.disconnect(); } catch { /* ignore */ }
+        try { n.gain.disconnect(); } catch { /* ignore */ }
+      }
+    }
+    if (cached.ownedBlobUrls !== false && cached.blobUrls) {
+      for (const u of Object.values(cached.blobUrls)) {
+        try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+      }
+    }
+    delete stemBufferCache[songId];
+  }
+  function resolveScoreMusicXmlUrl(baseUrl, lyricsUrl, withLyrics, lyricsRev = null) {
+    if (window.PianoStorage && typeof window.PianoStorage.resolveMusicXmlUrl === "function") {
+      return window.PianoStorage.resolveMusicXmlUrl(baseUrl, lyricsUrl, withLyrics, lyricsRev);
+    }
+    if (!withLyrics) return baseUrl || null;
+    if (lyricsUrl) return lyricsUrl;
+    if (baseUrl && baseUrl.startsWith("blob:")) return baseUrl;
+    if (!baseUrl) return null;
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    return `${baseUrl}${sep}lyrics=1${lyricsRev != null && lyricsRev !== "" ? `&lrev=${encodeURIComponent(String(lyricsRev))}` : ""}`;
+  }
+  function resolveScorePdfUrl(baseUrl, lyricsUrl, withLyrics) {
+    if (window.PianoStorage && typeof window.PianoStorage.resolvePdfUrl === "function") {
+      return window.PianoStorage.resolvePdfUrl(baseUrl, lyricsUrl, withLyrics);
+    }
+    return withLyrics && lyricsUrl ? lyricsUrl : (baseUrl || null);
+  }
+  async function updatePwaStorageUsage() {
+    if (!OFFLINE_PWA || !pwaStorageUsage || !window.PianoStorage?.getStorageUsage) return;
+    const est = await window.PianoStorage.getStorageUsage();
+    if (!est) {
+      pwaStorageUsage.classList.add("hidden");
+      return;
+    }
+    const usedMb = (est.usedBytes / (1024 * 1024)).toFixed(1);
+    const quotaMb = est.quotaBytes > 0 ? (est.quotaBytes / (1024 * 1024)).toFixed(0) : null;
+    pwaStorageUsage.textContent = quotaMb ? `離線空間 ${usedMb} / ${quotaMb} MB` : `離線空間 ${usedMb} MB`;
+    pwaStorageUsage.classList.remove("hidden");
   }
   function persistLastSongId(songId) {
     try {
@@ -481,6 +543,7 @@
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (OFFLINE_PWA) return;
     const ytUrl = (youtubeUrlInput?.value || "").trim();
     if (!pickedFiles.length && !ytUrl) {
       showError("請先選擇音檔，或貼上 YouTube 網址。");
@@ -583,6 +646,7 @@
   }
 
   async function pollJobs() {
+    if (OFFLINE_PWA) return;
     try {
       const resp = await fetch("/api/jobs");
       if (!resp.ok) return;
@@ -603,27 +667,64 @@
   }
 
   // ---- Library & Safe Song Deletion ----
+  async function activateSongForPlayback(rawSong) {
+    if (!rawSong) {
+      activeSongObj = null;
+      if (OFFLINE_PWA) window.PianoStorage?.revokeActiveSongAssets?.();
+      return null;
+    }
+    if (!OFFLINE_PWA || !window.PianoStorage?.activateSongAssets) {
+      activeSongObj = rawSong;
+      return rawSong;
+    }
+    const activated = await window.PianoStorage.activateSongAssets(rawSong);
+    activeSongObj = activated;
+    return activated;
+  }
+
   async function loadSongs() {
     try {
-      const resp = await fetch("/api/songs");
-      if (!resp.ok) return;
-      const data = await resp.json();
-      songs = data.songs || [];
+      const prevSongId = activeSongId;
+      if (window.PianoStorage && typeof window.PianoStorage.listSongs === "function") {
+        songs = await window.PianoStorage.listSongs();
+      } else {
+        const resp = await fetch("/api/songs");
+        if (!resp.ok) return;
+        const data = await resp.json();
+        songs = data.songs || [];
+      }
       songCount.textContent = String(songs.length);
       if (!songs.length) {
         activeSongId = null;
+        activeSongObj = null;
         hydratedSongId = null;
         persistLastSongId(null);
-        drawerUpload?.classList.remove("hidden");
+        if (OFFLINE_PWA) {
+          disposeStemBufferCache(prevSongId);
+          window.PianoStorage?.revokeActiveSongAssets?.();
+        } else {
+          drawerUpload?.classList.remove("hidden");
+        }
       } else {
         if (!songs.some((s) => s.song_id === activeSongId)) {
+          if (prevSongId && prevSongId !== songs[0].song_id) {
+            disposeStemBufferCache(prevSongId);
+          }
           activeSongId = songs[0].song_id;
           persistLastSongId(activeSongId);
+        }
+        const rawActive = songs.find((s) => s.song_id === activeSongId) || null;
+        if (OFFLINE_PWA) {
+          disposeStemBufferCache(activeSongId);
+          await activateSongForPlayback(rawActive);
+        } else {
+          activeSongObj = rawActive;
         }
         if (activeSongId !== hydratedSongId) {
           hydrateSongPrefs(getActiveSong());
         }
       }
+      await updatePwaStorageUsage();
       renderSongStrip();
       renderViewer();
     } catch {
@@ -656,11 +757,15 @@
       .join("");
 
     songStrip.querySelectorAll(".song-card-main").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         stopAllPlayback(true);
+        const prevSongId = activeSongId;
+        if (prevSongId) disposeStemBufferCache(prevSongId);
         activeSongId = btn.dataset.id;
         persistLastSongId(activeSongId);
-        const picked = getActiveSong();
+        const rawPicked = songs.find((s) => s.song_id === activeSongId) || null;
+        const picked = OFFLINE_PWA ? await activateSongForPlayback(rawPicked) : rawPicked;
+        if (!OFFLINE_PWA) activeSongObj = picked;
         hydrateSongPrefs(picked);
         transportSource = preferredTransportSource === "stems" && picked?.stems ? "stems" : "piano";
         if (stemExtractMsg) stemExtractMsg.classList.add("hidden");
@@ -691,34 +796,27 @@
     const idToDelete = pendingDeleteId;
     delConfirmBtn.disabled = true;
     try {
-      const resp = await fetch(`/api/songs/${encodeURIComponent(idToDelete)}`, { method: "DELETE" });
-      const data = await resp.json();
-      if (!resp.ok) {
-        alert(data.error || `刪除失敗 (HTTP ${resp.status})`);
-      } else {
-        if (activeSongId === idToDelete) {
-          stopAllPlayback(true);
-          hydratedSongId = null;
-        }
-        removeSongPrefs(idToDelete);
-        const cached = stemBufferCache[idToDelete];
-        if (cached) {
-          if (cached.media) {
-            for (const n of Object.values(cached.media)) {
-              try { n.el.pause(); } catch { /* ignore */ }
-              try { n.src.disconnect(); } catch { /* ignore */ }
-              try { n.gain.disconnect(); } catch { /* ignore */ }
-            }
-          }
-          if (cached.blobUrls) {
-            for (const u of Object.values(cached.blobUrls)) {
-              try { URL.revokeObjectURL(u); } catch { /* ignore */ }
-            }
-          }
-        }
-        delete stemBufferCache[idToDelete];
-        await loadSongs();
+      if (activeSongId === idToDelete) {
+        stopAllPlayback(true);
+        hydratedSongId = null;
       }
+      disposeStemBufferCache(idToDelete);
+      if (window.PianoStorage && typeof window.PianoStorage.deleteSong === "function") {
+        await window.PianoStorage.deleteSong(idToDelete);
+      } else {
+        const resp = await fetch(`/api/songs/${encodeURIComponent(idToDelete)}`, { method: "DELETE" });
+        const data = await resp.json();
+        if (!resp.ok) {
+          alert(data.error || `刪除失敗 (HTTP ${resp.status})`);
+          return;
+        }
+      }
+      removeSongPrefs(idToDelete);
+      if (activeSongId === idToDelete && OFFLINE_PWA) {
+        activeSongObj = null;
+        window.PianoStorage?.revokeActiveSongAssets?.();
+      }
+      await loadSongs();
     } catch (err) {
       alert(`刪除失敗：${err.message}`);
     } finally {
@@ -969,13 +1067,19 @@
       const keys = ["vocals", "piano", ...(urls.band ? ["band"] : [])];
       const loaded = {};
       const blobUrls = {};
+      let ownsAllBlobUrls = true;
       let maxDur = 0;
       await Promise.all(
         keys.map(async (k) => {
           const resp = await fetch(urls[k]);
           if (!resp.ok) throw new Error(`${k} HTTP ${resp.status}`);
           const buf = await resp.arrayBuffer();
-          blobUrls[k] = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
+          if (typeof urls[k] === "string" && urls[k].startsWith("blob:")) {
+            blobUrls[k] = urls[k];
+            ownsAllBlobUrls = false;
+          } else {
+            blobUrls[k] = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
+          }
           const audioBuf = await audioCtx.decodeAudioData(buf);
           loaded[k] = audioBuf;
           if (audioBuf.duration > maxDur) maxDur = audioBuf.duration;
@@ -986,6 +1090,7 @@
         piano: loaded.piano || null,
         band: loaded.band || null,
         blobUrls,
+        ownedBlobUrls: ownsAllBlobUrls,
         media: null,
         duration: maxDur || song.stems.duration_s || 0,
       };
@@ -1327,6 +1432,7 @@
   });
 
   extractStemsBtn?.addEventListener("click", async () => {
+    if (OFFLINE_PWA) return;
     const song = getActiveSong();
     if (!song) return;
     extractStemsBtn.disabled = true;
@@ -1620,11 +1726,15 @@
     osmdStatus.textContent = "正在渲染互動樂譜...";
     osmdStatus.classList.remove("hidden");
     try {
-      const [xmlResp, smResp] = await Promise.all([fetch(xmlUrl), fetch(syncMapUrl)]);
+      const syncPromise =
+        window.PianoStorage && typeof window.PianoStorage.loadSyncMap === "function"
+          ? window.PianoStorage.loadSyncMap(syncMapUrl)
+          : fetch(syncMapUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+      const [xmlResp, syncData] = await Promise.all([fetch(xmlUrl), syncPromise]);
       if (token !== renderToken) return;
       if (!xmlResp.ok) throw new Error(`MusicXML HTTP ${xmlResp.status}`);
       const xmlText = await xmlResp.text();
-      currentSyncMap = smResp.ok ? await smResp.json() : null;
+      currentSyncMap = syncData;
       if (token !== renderToken) return;
 
       pianoRoll?.setScore(xmlText, currentSyncMap?.bpm || 100);
@@ -1661,6 +1771,10 @@
     if (vkey === "original__original__f0" || song.variants?.[vkey]) {
       setVariantStatus("");
       renderViewer();
+      return;
+    }
+    if (OFFLINE_PWA) {
+      setVariantStatus("此難度未包含在曲包中", true);
       return;
     }
     if (variantBusy) { pendingVariantRefresh = true; return; }
@@ -1743,13 +1857,32 @@
     }
     profilePills.querySelectorAll(".vp-btn").forEach((btn) => {
       const p = btn.dataset.profile;
-      const disabled = !song.has_track_a && needsA.has(p);
-      btn.disabled = disabled;
-      btn.title = disabled ? "此曲目尚無 Track A 原曲鋼琴分析" : "";
+      const missingA = !song.has_track_a && needsA.has(p);
+      const testVkey = makeVariantKey(p, activeKeyMode, p !== "original");
+      const unbundled =
+        OFFLINE_PWA &&
+        !missingA &&
+        testVkey !== "original__original__f0" &&
+        !song.variants?.[testVkey];
+      btn.disabled = missingA;
+      btn.classList.toggle("is-unbundled", unbundled);
+      btn.title = missingA
+        ? "此曲目尚無 Track A 原曲鋼琴分析"
+        : unbundled
+        ? "此難度未包含在曲包中"
+        : "";
       btn.classList.toggle("active", p === activeProfile);
     });
     document.querySelectorAll(".vk-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.key === activeKeyMode);
+      const k = btn.dataset.key;
+      const testVkey = makeVariantKey(activeProfile, k, activeFingering);
+      const unbundled =
+        OFFLINE_PWA &&
+        testVkey !== "original__original__f0" &&
+        !song.variants?.[testVkey];
+      btn.classList.toggle("is-unbundled", unbundled);
+      btn.title = unbundled ? "此難度未包含在曲包中" : "";
+      btn.classList.toggle("active", k === activeKeyMode);
     });
     fingeringCheck.checked = activeFingering;
   }
@@ -1773,7 +1906,7 @@
   }
 
   function appendLyricsQuery(url, includeRev = false) {
-    if (!url) return url;
+    if (!url || (typeof url === "string" && url.startsWith("blob:"))) return url;
     const show = window.LyricsUI ? window.LyricsUI.isShowLyrics() : true;
     const sep = url.includes("?") ? "&" : "?";
     let out = `${url}${sep}lyrics=${show ? 1 : 0}`;
@@ -1783,6 +1916,81 @@
       if (rev != null) out += `&v=${encodeURIComponent(String(rev))}`;
     }
     return out;
+  }
+
+  let exportPackBusy = false;
+  async function exportSongPack(song, triggerBtn = null) {
+    if (OFFLINE_PWA || !song || exportPackBusy) return;
+    exportPackBusy = true;
+    if (triggerBtn) triggerBtn.disabled = true;
+    const encId = encodeURIComponent(song.song_id);
+    window.LyricsUI?.showToast?.("📱 正在準備匯出 iPad 曲包…", "info", 0);
+    try {
+      const postResp = await fetch(`/api/export-pack/${encId}`, { method: "POST" });
+      const postData = await postResp.json().catch(() => ({}));
+      if (!postResp.ok) {
+        throw new Error(postData.error || `HTTP ${postResp.status}`);
+      }
+      let statusData = postData;
+      if (statusData.status !== "done") {
+        const deadline = Date.now() + 180000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1000));
+          const stResp = await fetch(`/api/export-pack/${encId}/status`);
+          if (!stResp.ok) continue;
+          statusData = await stResp.json().catch(() => ({}));
+          if (statusData.status === "done" || statusData.status === "error") break;
+        }
+      }
+      if (statusData.status === "done" && statusData.download_url) {
+        const a = document.createElement("a");
+        a.href = statusData.download_url;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.LyricsUI?.showToast?.("✅ iPad 曲包匯出完成，已開始下載", "ok", 3500);
+      } else {
+        throw new Error(statusData.error || "匯出逾時或失敗");
+      }
+    } catch (err) {
+      window.LyricsUI?.showToast?.(`曲包匯出失敗：${err.message}`, "err", 5000);
+    } finally {
+      exportPackBusy = false;
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function handlePackFileImport(file) {
+    if (!file || !window.PianoStorage?.importSongPack) return;
+    try {
+      await window.PianoStorage.requestPersistentStorage?.();
+      const imported = await window.PianoStorage.importSongPack(file, {
+        onProgress: (msg) => {
+          window.LyricsUI?.showToast?.(`📥 ${msg}`, "info", 0);
+        },
+        onConfirmOverwrite: (title) => {
+          return window.confirm(`離線曲庫已存在「${title}」，要覆蓋匯入嗎？`);
+        },
+      });
+      if (imported?.song_id) {
+        if (activeSongId === imported.song_id) {
+          stopAllPlayback(true);
+        }
+        disposeStemBufferCache(imported.song_id);
+        activeSongId = imported.song_id;
+        persistLastSongId(activeSongId);
+        hydratedSongId = null;
+      }
+      await loadSongs();
+      window.LyricsUI?.showToast?.(`✅ 已匯入「${imported?.title || file.name}」`, "ok", 3500);
+    } catch (err) {
+      if (err && err.cancelled) {
+        window.LyricsUI?.showToast?.("已取消匯入", "info", 2000);
+      } else {
+        window.LyricsUI?.showToast?.(`匯入失敗：${err.message}`, "err", 6000);
+      }
+    }
   }
 
   function getActiveVariantContext(song) {
@@ -1811,11 +2019,13 @@
   }
 
   function triggerAsyncPdfDownload(song, target, variantKey) {
+    if (OFFLINE_PWA) return;
     window.LyricsUI?.requestPdfWithLyrics?.(song, target, variantKey, {
       onReady: (url) => {
+        const isBlob = typeof url === "string" && url.startsWith("blob:");
         const sep = url.includes("?") ? "&" : "?";
         const a = document.createElement("a");
-        a.href = `${url}${sep}download=1`;
+        a.href = isBlob ? url : `${url}${sep}download=1`;
         a.download = "";
         document.body.appendChild(a);
         a.click();
@@ -1828,28 +2038,38 @@
     if (!downloadMenu) return;
     const showLyrics = window.LyricsUI ? window.LyricsUI.isShowLyrics() : false;
     const useLyricsPdf = Boolean(showLyrics && song?.has_lyrics);
+    const lyrRev = song?.lyrics_revision ?? window.LyricsUI?.getCurrentLyrics?.()?.revision ?? null;
+    const pianoXmlUrl = resolveScoreMusicXmlUrl(urls.piano_musicxml, urls.piano_musicxml_lyrics, showLyrics, lyrRev);
+    const leadXmlUrl = resolveScoreMusicXmlUrl(urls.leadsheet_musicxml, urls.leadsheet_musicxml_lyrics, showLyrics, lyrRev);
+    const pianoPdfUrl = resolveScorePdfUrl(urls.piano_pdf, urls.piano_pdf_lyrics, useLyricsPdf);
+    const leadPdfUrl = resolveScorePdfUrl(urls.leadsheet_pdf, urls.leadsheet_pdf_lyrics, useLyricsPdf);
+
     const scoreItems = useVariant
       ? [
-          ["📄 下載 PDF 琴譜", urls.piano_pdf, "variant", variantKey],
-          ["🎼 下載 MusicXML", appendLyricsQuery(urls.piano_musicxml)],
+          ["📄 下載 PDF 琴譜", pianoPdfUrl, "variant", variantKey],
+          ["🎼 下載 MusicXML", pianoXmlUrl],
           ["🎹 下載 MIDI", urls.piano_mid],
-          ["📝 校對報告 (proofread.md)", urls.proofread_md],
+          ...(!OFFLINE_PWA ? [["📝 校對報告 (proofread.md)", urls.proofread_md]] : []),
         ]
       : isA
       ? [
-          ["📄 下載 PDF 琴譜", urls.piano_pdf, "a_piano", null],
-          ["🎼 下載 MusicXML", appendLyricsQuery(urls.piano_musicxml)],
+          ["📄 下載 PDF 琴譜", pianoPdfUrl, "a_piano", null],
+          ["🎼 下載 MusicXML", pianoXmlUrl],
           ["🎹 下載 MIDI (譜)", urls.piano_mid],
-          ["🎹 原始演奏 MIDI", urls.raw_mid],
-          ["📝 校對報告 (proofread.md)", urls.proofread_md],
+          ...(!OFFLINE_PWA
+            ? [
+                ["🎹 原始演奏 MIDI", urls.raw_mid],
+                ["📝 校對報告 (proofread.md)", urls.proofread_md],
+              ]
+            : []),
         ]
       : [
-          ["📄 彈唱總譜 (3行) PDF", urls.piano_pdf, "b_piano", null],
-          ["📄 主旋律簡譜 PDF", urls.leadsheet_pdf, "b_leadsheet", null],
-          ["🎼 彈唱總譜 MusicXML", appendLyricsQuery(urls.piano_musicxml)],
-          ["🎼 主旋律簡譜 MusicXML", appendLyricsQuery(urls.leadsheet_musicxml)],
+          ["📄 彈唱總譜 (3行) PDF", pianoPdfUrl, "b_piano", null],
+          ["📄 主旋律簡譜 PDF", leadPdfUrl, "b_leadsheet", null],
+          ["🎼 彈唱總譜 MusicXML", pianoXmlUrl],
+          ["🎼 主旋律簡譜 MusicXML", leadXmlUrl],
           ["🎹 下載 MIDI", urls.piano_mid],
-          ["📝 校對報告 (proofread.md)", urls.proofread_md],
+          ...(!OFFLINE_PWA ? [["📝 校對報告 (proofread.md)", urls.proofread_md]] : []),
         ];
     const stems = song?.stems?.urls || {};
     const audioItems = [
@@ -1867,19 +2087,32 @@
           <div class="dl-group-title">${escapeHtml(title)}</div>
           ${valid
             .map(([lbl, u, pdfTarget, pdfVk]) => {
-              if (pdfTarget && useLyricsPdf) {
+              if (!OFFLINE_PWA && pdfTarget && useLyricsPdf) {
                 return `<button type="button" class="dl-link dl-lyrics-pdf-btn" data-target="${escapeHtml(pdfTarget)}" data-vkey="${escapeHtml(pdfVk || "")}">${escapeHtml(lbl)}（含歌詞）</button>`;
               }
+              const isBlob = typeof u === "string" && u.startsWith("blob:");
               const sep = u.includes("?") ? "&" : "?";
-              return `<a class="dl-link" href="${u}${sep}download=1">${escapeHtml(lbl)}</a>`;
+              const href = isBlob ? u : `${u}${sep}download=1`;
+              const dlAttr = isBlob ? ` download` : "";
+              return `<a class="dl-link" href="${href}"${dlAttr}>${escapeHtml(lbl)}</a>`;
             })
             .join("")}
         </div>`;
     };
+    const packExportGrp = !OFFLINE_PWA
+      ? `<div class="dl-group">
+          <div class="dl-group-title">離線曲包</div>
+          <button type="button" class="dl-link dl-pack-btn" id="export-pack-btn">📱 匯出 iPad 曲包</button>
+        </div>`
+      : "";
     downloadMenu.innerHTML =
-      renderGrp("樂譜與 MIDI", scoreItems) + renderGrp("練習音檔", audioItems) ||
+      packExportGrp + renderGrp("樂譜與 MIDI", scoreItems) + renderGrp("練習音檔", audioItems) ||
       `<div class="muted small" style="padding:6px 8px">無可下載檔案</div>`;
 
+    downloadMenu.querySelector("#export-pack-btn")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      exportSongPack(song, e.currentTarget);
+    });
     downloadMenu.querySelectorAll(".dl-lyrics-pdf-btn").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.preventDefault();
@@ -1984,26 +2217,49 @@
       window.LyricsUI?.onSongChanged?.(song);
     }
 
-    const syncMapUrl = useVariant
-      ? `/api/sync-map/variants/${encodeURIComponent(song.song_id)}/${encodeURIComponent(vkey)}`
-      : `/api/sync-map/${encodeURIComponent(isA ? "track-a" : "track-b")}/${encodeURIComponent(song.song_id)}`;
+    const syncMapUrl =
+      window.PianoStorage && typeof window.PianoStorage.getSyncMapUrl === "function"
+        ? window.PianoStorage.getSyncMapUrl(song, isA ? "track-a" : "track-b", useVariant ? vkey : null)
+        : useVariant
+        ? `/api/sync-map/variants/${encodeURIComponent(song.song_id)}/${encodeURIComponent(vkey)}`
+        : `/api/sync-map/${encodeURIComponent(isA ? "track-a" : "track-b")}/${encodeURIComponent(song.song_id)}`;
     const cacheKey = useVariant ? `var:${song.song_id}:${vkey}` : `${isA ? "track-a" : "track-b"}:${song.song_id}`;
     const baseXmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
-    const xmlUrl = appendLyricsQuery(baseXmlUrl, true);
+    const lyricsXmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml_lyrics : urls.piano_musicxml_lyrics;
+    const showLyrics = window.LyricsUI ? window.LyricsUI.isShowLyrics() : false;
+    const lyrRev = song.lyrics_revision ?? window.LyricsUI?.getCurrentLyrics?.()?.revision ?? null;
+    const xmlUrl = resolveScoreMusicXmlUrl(baseXmlUrl, lyricsXmlUrl, showLyrics, lyrRev);
     loadOsmdScore(xmlUrl, syncMapUrl, cacheKey);
 
     const pdfUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_pdf : urls.piano_pdf;
-    const showLyrics = window.LyricsUI ? window.LyricsUI.isShowLyrics() : false;
-    if (pdfUrl && showLyrics && song.has_lyrics && previewMode === "pdf") {
+    const lyricsPdfUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_pdf_lyrics : urls.piano_pdf_lyrics;
+    if (OFFLINE_PWA) {
+      const resolvedPdf = resolveScorePdfUrl(pdfUrl, lyricsPdfUrl, Boolean(showLyrics && song.has_lyrics));
+      if (resolvedPdf) {
+        if (pdfFrame.dataset.src !== resolvedPdf) {
+          pdfFrame.src = resolvedPdf;
+          pdfFrame.dataset.src = resolvedPdf;
+        }
+        pdfOpenLink.href = resolvedPdf;
+        pdfOpenLink.classList.remove("hidden");
+        const pages = activeViewKey === "b_leadsheet" ? info.leadsheet_pages : info.pdf_pages;
+        pdfLabel.textContent = `PDF 樂譜預覽${showLyrics && lyricsPdfUrl ? "（含歌詞）" : pages ? ` (${pages} 頁)` : ""}`;
+      } else {
+        pdfFrame.src = "about:blank";
+        pdfFrame.dataset.src = "";
+        pdfOpenLink.classList.add("hidden");
+        pdfLabel.textContent = "無 PDF 檔案";
+      }
+    } else if (pdfUrl && showLyrics && song.has_lyrics && previewMode === "pdf") {
       const target = pdfTargetForView(activeViewKey, isA, Boolean(useVariant));
       pdfLabel.textContent = "PDF 含歌詞準備中...";
       window.LyricsUI?.requestPdfWithLyrics?.(song, target, useVariant ? vkey : null, {
-        onReady: (lyricsPdfUrl) => {
-          if (pdfFrame.dataset.src !== lyricsPdfUrl) {
-            pdfFrame.src = lyricsPdfUrl;
-            pdfFrame.dataset.src = lyricsPdfUrl;
+        onReady: (renderedPdfUrl) => {
+          if (pdfFrame.dataset.src !== renderedPdfUrl) {
+            pdfFrame.src = renderedPdfUrl;
+            pdfFrame.dataset.src = renderedPdfUrl;
           }
-          pdfOpenLink.href = lyricsPdfUrl;
+          pdfOpenLink.href = renderedPdfUrl;
           pdfOpenLink.classList.remove("hidden");
           pdfLabel.textContent = "PDF 樂譜預覽（含歌詞）";
         },
@@ -2069,8 +2325,10 @@
       const info = useVariant ? song.variants[vkey] : isA ? song.track_a : song.track_b;
       const urls = info?.urls || {};
       const baseXmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml : urls.piano_musicxml;
+      const lyricsXmlUrl = activeViewKey === "b_leadsheet" ? urls.leadsheet_musicxml_lyrics : urls.piano_musicxml_lyrics;
       if (!baseXmlUrl) return;
-      const expectedUrl = appendLyricsQuery(baseXmlUrl, true);
+      const lyrRev = song.lyrics_revision ?? lyricsData?.revision ?? null;
+      const expectedUrl = resolveScoreMusicXmlUrl(baseXmlUrl, lyricsXmlUrl, true, lyrRev);
       if (currentXmlKey && !currentXmlKey.endsWith(`:${expectedUrl}`)) {
         currentXmlKey = "";
         renderViewer();
@@ -2085,7 +2343,7 @@
   });
 
   async function checkHealth(retriesLeft = 10) {
-    if (!hwBadge) return;
+    if (OFFLINE_PWA || !hwBadge) return;
     try {
       const resp = await fetch("/api/health");
       if (!resp.ok) return;
@@ -2120,8 +2378,29 @@
     }
   });
 
+  // ---- Offline PWA Pack Import & Install Banner ----
+  const triggerPackPicker = () => packFileInput?.click();
+  importPackBtn?.addEventListener("click", triggerPackPicker);
+  emptyImportPackBtn?.addEventListener("click", triggerPackPicker);
+  packFileInput?.addEventListener("change", async () => {
+    const f = packFileInput.files?.[0];
+    packFileInput.value = "";
+    if (f) await handlePackFileImport(f);
+  });
+  pwaInstallBannerClose?.addEventListener("click", () => {
+    pwaInstallBanner?.classList.add("hidden");
+  });
+  if (OFFLINE_PWA) {
+    if (pwaInstallBanner && !window.PianoStorage?.isStandaloneMode?.()) {
+      pwaInstallBanner.classList.remove("hidden");
+    }
+    window.PianoStorage?.requestPersistentStorage?.();
+  }
+
   refreshBtn?.addEventListener("click", loadSongs);
   loadSongs();
-  pollJobs();
-  checkHealth(10);
+  if (!OFFLINE_PWA) {
+    pollJobs();
+    checkHealth(10);
+  }
 })();

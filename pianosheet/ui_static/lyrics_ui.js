@@ -1,6 +1,7 @@
 /* PianoStudio — Lyrics Editor Drawer, Inline OSMD Popover & Karaoke Highlight */
 (() => {
   const LS_KEY = "pianosheet_show_lyrics";
+  const OFFLINE_PWA = Boolean(window.PianoStorage?.isOfflinePwa?.());
 
   // ---- Module State ----
   let ctx = null;
@@ -159,7 +160,7 @@
       toggleWrap.classList.toggle("hidden", !currentSong || !hasLyrics);
     }
     if (togglePanelBtn) {
-      togglePanelBtn.classList.toggle("hidden", !currentSong);
+      togglePanelBtn.classList.toggle("hidden", OFFLINE_PWA || !currentSong);
       const revBadge = hasLyrics ? ` (v${currentLyrics.revision || 1})` : "";
       togglePanelBtn.textContent = `✏️ 歌詞${revBadge}`;
     }
@@ -232,7 +233,7 @@
   }
 
   function toggleDrawer() {
-    if (!drawer) return;
+    if (OFFLINE_PWA || !drawer) return;
     if (drawer.classList.contains("hidden")) {
       // Close other topbar drawers if open
       document.querySelectorAll("header.topbar .drawer").forEach((d) => {
@@ -485,10 +486,15 @@
     }
     let nextLyrics = null;
     try {
-      const resp = await fetch(`/api/lyrics/${encodeURIComponent(songId)}`);
-      if (resp.ok) {
-        const data = await resp.json();
-        nextLyrics = data && data.exists === false ? null : data;
+      if (window.PianoStorage && typeof window.PianoStorage.loadLyrics === "function") {
+        const data = await window.PianoStorage.loadLyrics(songId);
+        nextLyrics = data && data.exists === false ? null : (data || null);
+      } else if (!OFFLINE_PWA) {
+        const resp = await fetch(`/api/lyrics/${encodeURIComponent(songId)}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          nextLyrics = data && data.exists === false ? null : data;
+        }
       }
     } catch {
       nextLyrics = null;
@@ -523,6 +529,7 @@
   }
 
   async function saveLyricsChanges({ reloadAfter = true } = {}) {
+    if (OFFLINE_PWA) return false;
     if (!currentSong || !currentLyrics) return false;
     if (alignBusy) {
       showToast("歌詞對齊進行中，請稍候再儲存", "warn");
@@ -579,6 +586,7 @@
   }
 
   async function triggerAlign({ preserveLocked = true } = {}) {
+    if (OFFLINE_PWA) return;
     const song = currentSong || ctx?.getActiveSong?.();
     if (!song) return;
     const rawText = (rawTextarea?.value || currentLyrics?.raw_text || "").trim();
@@ -620,6 +628,7 @@
   }
 
   async function deleteLyrics() {
+    if (OFFLINE_PWA) return;
     if (!currentSong || !currentLyrics) return;
     if (alignBusy) return;
     try {
@@ -676,7 +685,7 @@
   }
 
   function openPopoverForSyllable(syllableId, anchorEl, viewMeta) {
-    if (!popover || !currentLyrics) return;
+    if (OFFLINE_PWA || !popover || !currentLyrics) return;
     if (!isMelodyBearingView(viewMeta)) {
       // Cue-text views are read-only
       return;
@@ -871,7 +880,7 @@
 
       el.setAttribute("data-syllable-id", sy.id);
       el.classList.add("osmd-lyric-node");
-      if (melodyEditable) el.classList.add("osmd-lyric-editable");
+      if (melodyEditable && !OFFLINE_PWA) el.classList.add("osmd-lyric-editable");
       if (typeof sy.confidence === "number" && sy.confidence < 0.7 && !sy.edited) {
         el.classList.add("lyric-low-conf");
       }
@@ -879,7 +888,7 @@
       if (sy.edited) el.classList.add("lyric-edited");
 
       popoverSvgEls.set(sy.id, el);
-      if (melodyEditable) {
+      if (melodyEditable && !OFFLINE_PWA) {
         el.addEventListener("click", (e) => {
           e.stopPropagation();
           openPopoverForSyllable(sy.id, el, viewMeta);
@@ -1075,7 +1084,7 @@
 
   // ---- Async PDF Render Helper ----
   async function requestPdfWithLyrics(song, target, variantKey, { onReady, onError } = {}) {
-    if (!song) return null;
+    if (OFFLINE_PWA || !song) return null;
     try {
       const resp = await fetch("/api/lyrics/render-pdf", {
         method: "POST",

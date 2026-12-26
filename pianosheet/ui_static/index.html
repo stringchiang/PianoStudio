@@ -24,6 +24,10 @@
         <button id="toggle-library-btn" class="btn btn-ghost small" type="button">
           📚 曲庫 (<span id="song-count">0</span>) ▾
         </button>
+        <button id="import-pack-btn" class="btn btn-primary small pwa-only" type="button">
+          📥 匯入曲包
+        </button>
+        <input id="pack-file-input" type="file" accept=".zip,.pianosheet,application/zip,application/octet-stream" hidden />
         <button id="toggle-upload-btn" class="btn btn-ghost small" type="button">
           ➕ 轉新歌 / YouTube ▾
         </button>
@@ -40,7 +44,10 @@
     <div id="drawer-library" class="drawer hidden">
       <div class="drawer-head">
         <span class="muted small">選擇歌曲（選完自動收起，點 🗑 可刪除成品）</span>
-        <button type="button" class="btn btn-ghost small" data-close-drawers>✕ 收起</button>
+        <div class="drawer-head-right">
+          <span id="pwa-storage-usage" class="pill pwa-only hidden"></span>
+          <button type="button" class="btn btn-ghost small" data-close-drawers>✕ 收起</button>
+        </div>
       </div>
       <div id="song-strip" class="song-grid">
         <div class="empty-hint">載入中...</div>
@@ -213,10 +220,22 @@
     </div>
   </header>
 
+  <!-- Non-standalone iPadOS Safari install tip banner -->
+  <div id="pwa-install-banner" class="pwa-install-banner hidden" role="status">
+    <span>💡 建議先點「分享 → 加入主畫面」安裝到桌面再匯入曲包，避免 Safari 與主畫面曲庫不互通。</span>
+    <button id="pwa-install-banner-close" type="button" class="btn btn-ghost small">✕</button>
+  </div>
+
   <!-- Full-Width Sheet-First Workspace -->
   <main class="stage-main">
     <section id="viewer-empty" class="card empty-hint large">
-      請點上方 <strong>「📚 曲庫」</strong> 選擇一首歌曲，或點 <strong>「➕ 轉新歌 / YouTube」</strong> 開始轉譜。
+      <div class="server-only">
+        請點上方 <strong>「📚 曲庫」</strong> 選擇一首歌曲，或點 <strong>「➕ 轉新歌 / YouTube」</strong> 開始轉譜。
+      </div>
+      <div class="pwa-only">
+        <p>離線曲庫目前沒有歌曲。請先匯入由電腦版 PianoStudio 匯出的 <code class="mono">.pianosheet.zip</code> 曲包。</p>
+        <button id="empty-import-pack-btn" type="button" class="btn btn-primary" style="margin-top:12px">📥 匯入曲包</button>
+      </div>
     </section>
 
     <div id="viewer-body" class="viewer-stack hidden">

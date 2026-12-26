@@ -23,3 +23,15 @@ results/
 .DS_Store
 Thumbs.db
 *.tmp
+
+# User guide & automated video builder
+.venv-guide/
+MyVoice.m4a
+tools/guide_builder/voice_sample/
+tools/guide_builder/build/
+Docs/guide/index.html
+Docs/guide/screenshots/
+Docs/guide/*.mp4
+Docs/guide/*.pdf
+Docs/guide/*.srt
+Docs/guide/PianoStudio-User-Guide.html

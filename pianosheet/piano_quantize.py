@@ -11,6 +11,7 @@ from pianosheet.common import (
     MeasureInfo,
     ScoreNote,
     SectionMarker,
+    detect_torch_device,
 )
 from pianosheet.ss2_adapter import load_blueprint_from_ss2, time_to_slot
 
@@ -139,7 +140,7 @@ def build_measures_from_beats(
 def _run_beat_this_fallback(audio_path: Path) -> tuple[list[float], list[float]]:
     from beat_this.inference import File2Beats
 
-    f2b = File2Beats(checkpoint_path="final0", device="cuda", dbn=False)
+    f2b = File2Beats(checkpoint_path="final0", device=detect_torch_device("auto"), dbn=False)
     beats, downbeats = f2b(str(audio_path))
     return [float(b) for b in beats], [float(d) for d in downbeats]
 

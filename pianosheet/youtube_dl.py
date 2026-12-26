@@ -6,7 +6,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Callable
 
-from pianosheet.common import PianoSheetError
+from pianosheet.common import PianoSheetError, get_ffmpeg_exe
 
 MAX_DURATION_S = 900  # 15 minutes cap to avoid stalling GPU on long compilations
 ALLOWED_YT_HOSTS = frozenset(
@@ -20,6 +20,25 @@ ALLOWED_YT_HOSTS = frozenset(
 )
 _FALLBACK_AUDIO_EXTS = (".mp3", ".m4a", ".webm", ".opus", ".ogg", ".wav", ".flac")
 _UNSAFE_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_NETWORK_ERROR_KEYWORDS = (
+    "getaddrinfo",
+    "ConnectionError",
+    "NameResolutionError",
+    "timed out",
+    "Network is unreachable",
+    "Failed to establish",
+)
+
+
+def _translate_yt_error(exc: Exception) -> PianoSheetError:
+    detail = f"{type(exc).__name__}: {exc}"
+    if any(kw.lower() in detail.lower() for kw in _NETWORK_ERROR_KEYWORDS):
+        return PianoSheetError(
+            "下載 YouTube 需連接網路，請確認網路連線後再試（本機 MP3/WAV 音檔轉譜可完全離線使用）。"
+        )
+    return PianoSheetError(
+        f"YouTube 下載失敗（可能為私人／受限影片或需要驗證）：{exc}"
+    )
 
 
 def _sanitize_song_id(name: str) -> str:
@@ -102,9 +121,7 @@ def download_youtube_audio(
         with yt_dlp.YoutubeDL(probe_opts) as ydl:
             info = ydl.extract_info(valid_url, download=False)
     except Exception as exc:
-        raise PianoSheetError(
-            f"YouTube 下載失敗（可能為私人／受限影片或需要驗證）：{exc}"
-        ) from exc
+        raise _translate_yt_error(exc) from exc
 
     if not isinstance(info, dict):
         raise PianoSheetError("無法取得 YouTube 影片資訊")
@@ -144,13 +161,14 @@ def download_youtube_audio(
             }
         ],
     }
+    ffmpeg_exe = get_ffmpeg_exe()
+    if ffmpeg_exe != "ffmpeg":
+        dl_opts["ffmpeg_location"] = str(Path(ffmpeg_exe).parent)
     try:
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
             ydl.download([valid_url])
     except Exception as exc:
-        raise PianoSheetError(
-            f"YouTube 下載失敗（可能為私人／受限影片或需要驗證）：{exc}"
-        ) from exc
+        raise _translate_yt_error(exc) from exc
 
     out_path = uploads_root / f"{song_id}.mp3"
     if not out_path.is_file() or out_path.stat().st_size == 0:

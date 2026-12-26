@@ -18,6 +18,9 @@ from pianosheet.common import (
     PianoSheetError,
     REPO_ROOT,
     ScoreNote,
+    get_app_dir,
+    get_python_exe,
+    subprocess_text_kwargs,
 )
 from pianosheet.lyrics_dp import align_syllables_to_notes_dp, build_cue_phrases
 from pianosheet.lyrics_parse import parse_lyrics_input
@@ -29,6 +32,14 @@ _LOCK_GUARD = threading.Lock()
 _SONG_LOCKS: dict[str, threading.Lock] = {}
 
 _FORBIDDEN_SYLLABLE_KEYS = ("note_index", "extend_to_slot", "beat_slot")
+_DEFAULT_LYRICS_VENV_PYTHON = LYRICS_VENV_PYTHON
+
+
+def _resolve_lyrics_python() -> Path:
+    """Return lyrics worker Python, preserving selftest monkey-patches of LYRICS_VENV_PYTHON."""
+    if LYRICS_VENV_PYTHON != _DEFAULT_LYRICS_VENV_PYTHON:
+        return LYRICS_VENV_PYTHON
+    return get_python_exe("lyrics")
 
 
 def _get_song_lock(song_id: str) -> threading.Lock:
@@ -418,9 +429,10 @@ def _load_alignment_grid(
 
 
 def _run_worker_subprocess(request_payload: dict, log_cb: Callable[[str], None] | None = None) -> dict:
-    if not LYRICS_VENV_PYTHON.is_file():
+    py_exe = _resolve_lyrics_python()
+    if not py_exe.is_file():
         raise PianoSheetError(
-            f"Lyrics alignment environment not found at {LYRICS_VENV_PYTHON}. "
+            f"Lyrics alignment environment not found at {py_exe}. "
             "Run tools/setup_lyrics_venv.ps1 to provision .venv-lyrics."
         )
 
@@ -430,7 +442,7 @@ def _run_worker_subprocess(request_payload: dict, log_cb: Callable[[str], None] 
         req_path.write_text(json.dumps(request_payload, ensure_ascii=False), encoding="utf-8")
 
         cmd = [
-            str(LYRICS_VENV_PYTHON),
+            str(py_exe),
             "-m",
             "pianosheet.lyrics_worker",
             "--request",
@@ -440,7 +452,13 @@ def _run_worker_subprocess(request_payload: dict, log_cb: Callable[[str], None] 
         ]
         if log_cb:
             log_cb("Launching MMS_FA alignment worker in .venv-lyrics...")
-        proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO_ROOT))
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            cwd=str(get_app_dir()),
+            **subprocess_text_kwargs(),
+        )
         if proc.returncode != 0 or not resp_path.is_file():
             err = (proc.stderr or proc.stdout or "").strip()
             raise PianoSheetError(f"Lyrics worker failed (exit {proc.returncode}): {err}")
@@ -460,9 +478,10 @@ def align_song_lyrics(
     bilingual_mode: str = "auto",
 ) -> dict:
     """Align multilingual lyrics onto a song's vocal track and save `lyrics.json` atomically."""
-    if worker_cmd_override is None and not LYRICS_VENV_PYTHON.is_file():
+    py_exe = _resolve_lyrics_python()
+    if worker_cmd_override is None and not py_exe.is_file():
         raise PianoSheetError(
-            f"Lyrics alignment environment not found at {LYRICS_VENV_PYTHON}. "
+            f"Lyrics alignment environment not found at {py_exe}. "
             "Run tools/setup_lyrics_venv.ps1 to provision .venv-lyrics."
         )
 

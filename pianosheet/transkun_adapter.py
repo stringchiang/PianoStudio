@@ -6,7 +6,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from pianosheet.common import TRACK_A_VENV_PYTHON, PianoSheetError
+from pianosheet.common import (
+    PianoSheetError,
+    detect_torch_device,
+    get_python_exe,
+    subprocess_text_kwargs,
+)
 
 
 def _ensure_wav_input(audio_path: Path, tmp_dir: Path) -> Path:
@@ -27,32 +32,41 @@ def _ensure_wav_input(audio_path: Path, tmp_dir: Path) -> Path:
 def run_transkun(
     piano_audio_path: Path,
     out_mid_path: Path,
-    device: str = "cuda",
+    device: str = "auto",
     force: bool = False,
     timeout_s: int = 1200,
 ) -> Path:
     """Run Transkun V2 transcription in .venv-track-a -> MIDI file (cached)."""
     if out_mid_path.is_file() and out_mid_path.stat().st_size > 0 and not force:
         return out_mid_path
-    if not TRACK_A_VENV_PYTHON.is_file():
-        raise PianoSheetError(f"Track A venv missing: {TRACK_A_VENV_PYTHON}")
+    py_exe = get_python_exe("track_a")
+    if not py_exe.is_file():
+        raise PianoSheetError(f"Track A venv missing: {py_exe}")
     if not piano_audio_path.is_file():
         raise PianoSheetError(f"Piano audio missing: {piano_audio_path}")
 
+    resolved_device = detect_torch_device(device)
     out_mid_path.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     with tempfile.TemporaryDirectory() as td:
         in_wav = _ensure_wav_input(piano_audio_path, Path(td))
         cmd = [
-            str(TRACK_A_VENV_PYTHON),
+            str(py_exe),
             "-m",
             "transkun.transcribe",
             str(in_wav.resolve()),
             str(out_mid_path.resolve()),
             "--device",
-            device,
+            resolved_device,
         ]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            **subprocess_text_kwargs(),
+        )
     if proc.returncode != 0 or not out_mid_path.is_file() or out_mid_path.stat().st_size == 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
         raise PianoSheetError(f"Transkun failed (exit={proc.returncode}): {tail}")

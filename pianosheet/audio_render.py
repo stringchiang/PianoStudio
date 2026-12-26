@@ -6,7 +6,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from pianosheet.common import MUSESCORE_EXE, SLOTS_PER_BEAT, MeasureInfo
+from pianosheet.common import (
+    SLOTS_PER_BEAT,
+    MeasureInfo,
+    get_musescore_exe,
+    subprocess_text_kwargs,
+)
 
 
 def pdf_page_count(pdf_path: Path) -> int:
@@ -21,10 +26,11 @@ def render_pdf(
     style_path: Path | None = None,
 ) -> dict:
     """Render MusicXML to PDF via MuseScore 4 CLI and verify file integrity."""
-    if not MUSESCORE_EXE.is_file():
-        return {"skipped": f"MuseScore not installed ({MUSESCORE_EXE})"}
+    ms_exe = get_musescore_exe()
+    if not ms_exe.is_file():
+        return {"skipped": f"MuseScore not installed ({ms_exe})"}
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [str(MUSESCORE_EXE)]
+    cmd = [str(ms_exe)]
     if style_path is not None:
         cmd.extend(["-S", str(style_path.resolve())])
     cmd.extend(["-o", str(pdf_path.resolve()), str(xml_path.resolve())])
@@ -34,6 +40,7 @@ def render_pdf(
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            **subprocess_text_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"MuseScore PDF timeout (>{timeout_s}s)"}
@@ -69,12 +76,14 @@ def _peak_normalize(arr, target_peak: float):
 
 
 def _render_raw_wav(xml_path: Path, wav_path: Path, timeout_s: int = 300) -> tuple[bool, int, str]:
+    ms_exe = get_musescore_exe()
     try:
         proc = subprocess.run(
-            [str(MUSESCORE_EXE), "-o", str(wav_path.resolve()), str(xml_path.resolve())],
+            [str(ms_exe), "-o", str(wav_path.resolve()), str(xml_path.resolve())],
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            **subprocess_text_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return False, -1, f"MuseScore WAV timeout (>{timeout_s}s)"
@@ -86,8 +95,9 @@ def render_wav(xml_path: Path, wav_path: Path, timeout_s: int = 300) -> dict:
     """Render MusicXML to a stereo 44.1kHz PCM_16 Piano WAV via MuseScore 4 CLI."""
     import soundfile as sf
 
-    if not MUSESCORE_EXE.is_file():
-        return {"skipped": f"MuseScore not installed ({MUSESCORE_EXE})"}
+    ms_exe = get_musescore_exe()
+    if not ms_exe.is_file():
+        return {"skipped": f"MuseScore not installed ({ms_exe})"}
     wav_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         tmp_wav = Path(td) / "raw.wav"
@@ -153,8 +163,9 @@ def render_compare_wav(
     import numpy as np
     import soundfile as sf
 
-    if not MUSESCORE_EXE.is_file():
-        return {"skipped": f"MuseScore not installed ({MUSESCORE_EXE})"}
+    ms_exe = get_musescore_exe()
+    if not ms_exe.is_file():
+        return {"skipped": f"MuseScore not installed ({ms_exe})"}
     if not original_audio_path.is_file():
         return {"ok": False, "error": f"Original audio missing: {original_audio_path}"}
 

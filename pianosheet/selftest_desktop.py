@@ -247,6 +247,408 @@ def test_subprocess_kwargs() -> str:
     return f"windowless={wl}, text={tk}"
 
 
+def _assert_subprocess_text_kwargs(kwargs: dict) -> None:
+    assert kwargs.get("encoding") == "utf-8", kwargs
+    assert kwargs.get("errors") == "replace", kwargs
+    if sys.platform == "win32":
+        assert kwargs.get("creationflags") == subprocess.CREATE_NO_WINDOW, kwargs
+
+
+def _make_bad_cuda_torch():
+    def _zeros(*args, **kwargs):
+        raise RuntimeError("CUDA kernel image invalid (old driver)")
+
+    return SimpleNamespace(
+        zeros=_zeros,
+        cuda=SimpleNamespace(is_available=lambda: True),
+    )
+
+
+def test_ss2_adapter_explicit_device_and_offline_flag() -> str:
+    from pianosheet import ss2_adapter
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "鋼琴譜 test dir"
+        py_exe = base / "python" / "python.exe"
+        ss2_snap = base / "models" / "SheetSage2"
+        ss2_out = base / "out" / "ss2"
+        audio = base / "song 測試.mp3"
+        py_exe.parent.mkdir(parents=True, exist_ok=True)
+        py_exe.write_bytes(b"")
+        ss2_snap.mkdir(parents=True, exist_ok=True)
+        (ss2_snap / "infer.py").write_text("", encoding="utf-8")
+        audio.write_bytes(b"fake")
+
+        def _fake_run(cmd, **kwargs):
+            ss2_out.mkdir(parents=True, exist_ok=True)
+            (ss2_out / "events.json").write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        overrides = {
+            "HF_HUB_OFFLINE": "1",
+            "PIANOSHEET_SS2_DIR": str(ss2_snap),
+            "PIANOSHEET_PYTHON_EXE": str(py_exe),
+        }
+        with _clean_pianosheet_env(overrides):
+            with (
+                patch("pianosheet.ss2_adapter.detect_torch_device", return_value="cpu") as mock_dev,
+                patch("pianosheet.ss2_adapter.subprocess.run", side_effect=_fake_run) as mock_run,
+            ):
+                res = ss2_adapter.run_sheetsage2(audio, ss2_out)
+                assert res == ss2_out
+                mock_dev.assert_called_once_with("auto")
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(py_exe), cmd
+                assert "--device" in cmd and cmd[cmd.index("--device") + 1] == "cpu", cmd
+                assert "--local-files-only" in cmd, cmd
+                assert kwargs.get("cwd") == str(ss2_snap), kwargs
+                _assert_subprocess_text_kwargs(kwargs)
+
+        # Online mode omits --local-files-only
+        ss2_out_online = base / "out" / "ss2_online"
+
+        def _fake_run_online(cmd, **kwargs):
+            ss2_out_online.mkdir(parents=True, exist_ok=True)
+            (ss2_out_online / "events.json").write_text("{}", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with _clean_pianosheet_env(
+            {"PIANOSHEET_SS2_DIR": str(ss2_snap), "PIANOSHEET_PYTHON_EXE": str(py_exe)}
+        ):
+            with (
+                patch("pianosheet.ss2_adapter.detect_torch_device", return_value="cuda"),
+                patch("pianosheet.ss2_adapter.subprocess.run", side_effect=_fake_run_online) as mock_run,
+            ):
+                ss2_adapter.run_sheetsage2(audio, ss2_out_online)
+                cmd = mock_run.call_args.args[0]
+                assert "--device" in cmd and cmd[cmd.index("--device") + 1] == "cuda", cmd
+                assert "--local-files-only" not in cmd, cmd
+
+    return "ss2_adapter uses dynamic paths, explicit --device, --local-files-only, and UTF-8 windowless kwargs"
+
+
+def test_transkun_adapter_uses_dynamic_python_and_auto_device() -> str:
+    from pianosheet import transkun_adapter
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "鋼琴譜 test dir"
+        py_exe = base / "python" / "python.exe"
+        audio = base / "piano 測試.wav"
+        out_mid = base / "out" / "raw_transkun.mid"
+        py_exe.parent.mkdir(parents=True, exist_ok=True)
+        py_exe.write_bytes(b"")
+        audio.write_bytes(b"RIFF")
+
+        def _fake_run(cmd, **kwargs):
+            out_mid.parent.mkdir(parents=True, exist_ok=True)
+            out_mid.write_bytes(b"MThd")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with _clean_pianosheet_env({"PIANOSHEET_PYTHON_EXE": str(py_exe)}):
+            with (
+                patch("pianosheet.transkun_adapter.detect_torch_device", return_value="cpu") as mock_dev,
+                patch("pianosheet.transkun_adapter.subprocess.run", side_effect=_fake_run) as mock_run,
+            ):
+                res = transkun_adapter.run_transkun(audio, out_mid)
+                assert res == out_mid
+                mock_dev.assert_called_once_with("auto")
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(py_exe), cmd
+                assert "--device" in cmd and cmd[cmd.index("--device") + 1] == "cpu", cmd
+                _assert_subprocess_text_kwargs(kwargs)
+
+    return "transkun_adapter uses dynamic python, auto->detect_torch_device, and UTF-8 windowless kwargs"
+
+
+def test_piano_quantize_beat_this_uses_detect_device() -> str:
+    from pianosheet import piano_quantize
+
+    captured: dict[str, object] = {}
+
+    class _FakeFile2Beats:
+        def __init__(self, checkpoint_path=None, device=None, dbn=None):
+            captured["checkpoint_path"] = checkpoint_path
+            captured["device"] = device
+            captured["dbn"] = dbn
+
+        def __call__(self, audio_path):
+            return ([0.5, 1.0], [0.5])
+
+    fake_beat_this = SimpleNamespace()
+    fake_inference = SimpleNamespace(File2Beats=_FakeFile2Beats)
+    with patch.dict(
+        sys.modules,
+        {"beat_this": fake_beat_this, "beat_this.inference": fake_inference},
+    ):
+        with patch("pianosheet.piano_quantize.detect_torch_device", return_value="cpu") as mock_dev:
+            beats, downbeats = piano_quantize._run_beat_this_fallback(Path("鋼琴譜 test dir/a.wav"))
+            assert beats == [0.5, 1.0] and downbeats == [0.5]
+            mock_dev.assert_called_once_with("auto")
+            assert captured.get("device") == "cpu", captured
+
+    return "piano_quantize _run_beat_this_fallback delegates device selection to detect_torch_device('auto')"
+
+
+def test_audio_render_uses_dynamic_musescore_and_windowless() -> str:
+    from pianosheet import audio_render
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "鋼琴譜 test dir"
+        ms_exe = base / "musescore" / "MuseScore4.exe"
+        xml_path = base / "score.musicxml"
+        pdf_path = base / "out" / "score.pdf"
+        wav_path = base / "out" / "score.wav"
+        ms_exe.parent.mkdir(parents=True, exist_ok=True)
+        ms_exe.write_bytes(b"")
+        xml_path.write_text("<score-partwise/>", encoding="utf-8")
+
+        def _fake_pdf(cmd, **kwargs):
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            pdf_path.write_bytes(b"%PDF-1.4\n/Type /Page\n" + b"0" * 12000)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def _fake_wav(cmd, **kwargs):
+            wav_path.parent.mkdir(parents=True, exist_ok=True)
+            wav_path.write_bytes(b"RIFF" + b"0" * 2048)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with _clean_pianosheet_env({"PIANOSHEET_MUSESCORE_EXE": str(ms_exe)}):
+            with patch("pianosheet.audio_render.subprocess.run", side_effect=_fake_pdf) as mock_run:
+                res = audio_render.render_pdf(xml_path, pdf_path)
+                assert res.get("ok") is True, res
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(ms_exe), cmd
+                _assert_subprocess_text_kwargs(kwargs)
+
+            with patch("pianosheet.audio_render.subprocess.run", side_effect=_fake_wav) as mock_run:
+                ok, code, _err = audio_render._render_raw_wav(xml_path, wav_path)
+                assert ok is True and code == 0
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(ms_exe), cmd
+                _assert_subprocess_text_kwargs(kwargs)
+
+    return "audio_render uses dynamic PIANOSHEET_MUSESCORE_EXE with CJK/space path and windowless UTF-8 kwargs"
+
+
+def test_piano_sep_uses_dynamic_models_dir_ffmpeg_and_windowless() -> str:
+    import numpy as np
+    from pianosheet import piano_sep
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "鋼琴譜 test dir"
+        py_exe = base / "python" / "python.exe"
+        models_dir = base / "models" / "track-a-models"
+        ffmpeg_exe = base / "ffmpeg" / "ffmpeg.exe"
+        audio = base / "input 測試.mp3"
+        tmp_out = base / "sep_out"
+        out_mp3 = base / "stems" / "piano.mp3"
+        py_exe.parent.mkdir(parents=True, exist_ok=True)
+        py_exe.write_bytes(b"")
+        ffmpeg_exe.parent.mkdir(parents=True, exist_ok=True)
+        ffmpeg_exe.write_bytes(b"")
+        audio.write_bytes(b"fake")
+
+        def _fake_sep(cmd, **kwargs):
+            tmp_out.mkdir(parents=True, exist_ok=True)
+            (tmp_out / "song_(Piano).wav").write_bytes(b"RIFF")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def _fake_ffmpeg(cmd, **kwargs):
+            out_mp3.parent.mkdir(parents=True, exist_ok=True)
+            out_mp3.write_bytes(b"ID3fake")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        overrides = {
+            "PIANOSHEET_PYTHON_EXE": str(py_exe),
+            "PIANOSHEET_TRACK_A_MODELS_DIR": str(models_dir),
+            "PIANOSHEET_FFMPEG_EXE": str(ffmpeg_exe),
+        }
+        with _clean_pianosheet_env(overrides):
+            with patch("pianosheet.piano_sep.subprocess.run", side_effect=_fake_sep) as mock_run:
+                stem = piano_sep._run_audio_separator(
+                    audio, tmp_out, "BS-Roformer-SW.ckpt", ("piano",)
+                )
+                assert stem.name == "song_(Piano).wav"
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(py_exe), cmd
+                assert str(models_dir.resolve()) in cmd, cmd
+                _assert_subprocess_text_kwargs(kwargs)
+
+            with patch("pianosheet.piano_sep.subprocess.run", side_effect=_fake_ffmpeg) as mock_run:
+                arr = np.zeros((100, 2), dtype=np.float32)
+                res_mp3 = piano_sep._encode_wav_array_to_mp3(arr, 44100, out_mp3)
+                assert res_mp3 == out_mp3
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(ffmpeg_exe), cmd
+                _assert_subprocess_text_kwargs(kwargs)
+
+    return "piano_sep uses dynamic python, models_dir, ffmpeg_exe, and UTF-8 windowless kwargs"
+
+
+def test_lyrics_align_uses_dynamic_python_and_app_dir_cwd() -> str:
+    from pianosheet import lyrics_align
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "鋼琴譜 test dir"
+        app_dir = base / "app"
+        py_exe = base / "python" / "python.exe"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        py_exe.parent.mkdir(parents=True, exist_ok=True)
+        py_exe.write_bytes(b"")
+
+        def _fake_worker(cmd, **kwargs):
+            resp_path = Path(cmd[cmd.index("--response") + 1])
+            resp_path.write_text(json.dumps({"device_used": "cpu", "spans": [], "syllables": []}), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        overrides = {
+            "PIANOSHEET_PYTHON_EXE": str(py_exe),
+            "PIANOSHEET_APP_DIR": str(app_dir),
+        }
+        with _clean_pianosheet_env(overrides):
+            with patch("pianosheet.lyrics_align.subprocess.run", side_effect=_fake_worker) as mock_run:
+                out = lyrics_align._run_worker_subprocess({"song_id": "demo"})
+                assert out.get("device_used") == "cpu", out
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(py_exe), cmd
+                assert kwargs.get("cwd") == str(app_dir), kwargs
+                _assert_subprocess_text_kwargs(kwargs)
+
+    return "lyrics_align uses dynamic python, app_dir cwd, and UTF-8 windowless kwargs"
+
+
+def test_lyrics_worker_select_device_and_ffmpeg_exe() -> str:
+    import wave
+    from pianosheet import lyrics_worker
+
+    bad_cuda = _make_bad_cuda_torch()
+    assert lyrics_worker._select_device("auto", bad_cuda) == "cpu"
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "鋼琴譜 test dir"
+        ffmpeg_exe = base / "ffmpeg" / "ffmpeg.exe"
+        audio = base / "vocal 測試.mp3"
+        ffmpeg_exe.parent.mkdir(parents=True, exist_ok=True)
+        ffmpeg_exe.write_bytes(b"")
+        audio.write_bytes(b"fake")
+
+        def _fake_ffmpeg(cmd, **kwargs):
+            out_wav = Path(cmd[-1])
+            with wave.open(str(out_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(lyrics_worker.SAMPLE_RATE)
+                wf.writeframes(b"\x00\x00" * 160)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with _clean_pianosheet_env({"PIANOSHEET_FFMPEG_EXE": str(ffmpeg_exe)}):
+            with patch("pianosheet.lyrics_worker.subprocess.run", side_effect=_fake_ffmpeg) as mock_run:
+                wav = lyrics_worker._decode_audio_ffmpeg(audio)
+                assert wav.shape == (160,), wav.shape
+                cmd = mock_run.call_args.args[0]
+                kwargs = mock_run.call_args.kwargs
+                assert cmd[0] == str(ffmpeg_exe), cmd
+                _assert_subprocess_text_kwargs(kwargs)
+
+    return "lyrics_worker falls back to cpu on bad CUDA and invokes get_ffmpeg_exe() windowless"
+
+
+def test_youtube_dl_offline_error_message() -> str:
+    from pianosheet.common import PianoSheetError
+    from pianosheet import youtube_dl
+
+    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    captured_opts: list[dict] = []
+
+    class _FakeProbeFailYDL:
+        def __init__(self, opts):
+            captured_opts.append(dict(opts))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, target_url, download=False):
+            raise OSError("getaddrinfo failed")
+
+    class _FakeDlFailYDL:
+        def __init__(self, opts):
+            captured_opts.append(dict(opts))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, target_url, download=False):
+            return {"id": "dQw4w9WgXcQ", "title": "Test Song", "duration": 60, "is_live": False}
+
+        def download(self, urls):
+            raise ConnectionError("Failed to establish a new connection")
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "鋼琴譜 test dir"
+        ffmpeg_exe = base / "ffmpeg" / "ffmpeg.exe"
+        uploads = base / "uploads"
+
+        with patch.dict(sys.modules, {"yt_dlp": SimpleNamespace(YoutubeDL=_FakeProbeFailYDL)}):
+            try:
+                youtube_dl.download_youtube_audio(url, uploads)
+                raise AssertionError("Expected PianoSheetError on offline DNS failure")
+            except PianoSheetError as exc:
+                msg = str(exc)
+                assert "需連接網路" in msg and "離線" in msg, msg
+
+        captured_opts.clear()
+        with _clean_pianosheet_env({"PIANOSHEET_FFMPEG_EXE": str(ffmpeg_exe)}):
+            with patch.dict(sys.modules, {"yt_dlp": SimpleNamespace(YoutubeDL=_FakeDlFailYDL)}):
+                try:
+                    youtube_dl.download_youtube_audio(url, uploads)
+                    raise AssertionError("Expected PianoSheetError on download connection failure")
+                except PianoSheetError as exc:
+                    msg = str(exc)
+                    assert "需連接網路" in msg and "離線" in msg, msg
+        assert len(captured_opts) >= 2, captured_opts
+        assert captured_opts[1].get("ffmpeg_location") == str(ffmpeg_exe.parent), captured_opts[1]
+
+    return "youtube_dl translates network errors to zh-TW offline notice and sets ffmpeg_location"
+
+
+def test_track_a_cli_device_default_auto() -> str:
+    import argparse
+    from pianosheet import track_a
+
+    recorded: dict[str, dict] = {}
+    orig_add = argparse.ArgumentParser.add_argument
+
+    def _spy_add(self, *args, **kwargs):
+        if "--device" in args:
+            recorded["device"] = dict(kwargs)
+        return orig_add(self, *args, **kwargs)
+
+    with patch.object(argparse.ArgumentParser, "add_argument", _spy_add):
+        try:
+            track_a.main(["--help"])
+        except SystemExit:
+            pass
+
+    dev_opts = recorded.get("device")
+    assert dev_opts is not None, "track_a parser missing --device"
+    assert dev_opts.get("choices") == ["auto", "cuda", "cpu"], dev_opts
+    assert dev_opts.get("default") == "auto", dev_opts
+    return "track_a CLI --device choices=['auto', 'cuda', 'cpu'], default='auto'"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Dev defaults when env unset", test_dev_defaults_when_env_unset),
@@ -254,6 +656,15 @@ def run_self_test() -> int:
         ("3 detect_torch_device cache & smoke fallback", test_detect_torch_device_cache_and_smoke_fallback),
         ("4 probe_hardware_subprocess & get_hardware_info", test_probe_hardware_subprocess_and_get_hardware_info),
         ("5 subprocess kwargs", test_subprocess_kwargs),
+        ("6 ss2_adapter explicit device & offline flag", test_ss2_adapter_explicit_device_and_offline_flag),
+        ("7 transkun_adapter dynamic python & auto device", test_transkun_adapter_uses_dynamic_python_and_auto_device),
+        ("8 piano_quantize Beat This detect_torch_device", test_piano_quantize_beat_this_uses_detect_device),
+        ("9 audio_render dynamic MuseScore & windowless", test_audio_render_uses_dynamic_musescore_and_windowless),
+        ("10 piano_sep dynamic models_dir, ffmpeg & windowless", test_piano_sep_uses_dynamic_models_dir_ffmpeg_and_windowless),
+        ("11 lyrics_align dynamic python & app_dir cwd", test_lyrics_align_uses_dynamic_python_and_app_dir_cwd),
+        ("12 lyrics_worker select_device & ffmpeg_exe", test_lyrics_worker_select_device_and_ffmpeg_exe),
+        ("13 youtube_dl offline error & ffmpeg_location", test_youtube_dl_offline_error_message),
+        ("14 track_a CLI --device default auto", test_track_a_cli_device_default_auto),
     ]
     passed = 0
     for name, fn in tests:

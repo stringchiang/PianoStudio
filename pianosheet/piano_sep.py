@@ -10,9 +10,11 @@ from pathlib import Path
 
 from pianosheet.common import (
     NO_PIANO_RMS_GATE,
-    TRACK_A_MODELS_DIR,
-    TRACK_A_VENV_PYTHON,
     PianoSheetError,
+    get_ffmpeg_exe,
+    get_python_exe,
+    get_track_a_models_dir,
+    subprocess_text_kwargs,
 )
 
 # Verified against audio-separator==0.49.2 model registry (2026-12-25)
@@ -37,9 +39,11 @@ def _run_audio_separator(
     target_keywords: tuple[str, ...],
     timeout_s: int = 1200,
 ) -> Path:
-    if not TRACK_A_VENV_PYTHON.is_file():
-        raise PianoSheetError(f"Track A venv missing: {TRACK_A_VENV_PYTHON}")
-    TRACK_A_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    py_exe = get_python_exe("track_a")
+    models_dir = get_track_a_models_dir()
+    if not py_exe.is_file():
+        raise PianoSheetError(f"Track A venv missing: {py_exe}")
+    models_dir.mkdir(parents=True, exist_ok=True)
     tmp_out.mkdir(parents=True, exist_ok=True)
 
     script = (
@@ -55,18 +59,19 @@ def _run_audio_separator(
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     proc = subprocess.run(
         [
-            str(TRACK_A_VENV_PYTHON),
+            str(py_exe),
             "-c",
             script,
             str(audio_path.resolve()),
             str(tmp_out.resolve()),
-            str(TRACK_A_MODELS_DIR.resolve()),
+            str(models_dir.resolve()),
             model_name,
         ],
         env=env,
         capture_output=True,
         text=True,
         timeout=timeout_s,
+        **subprocess_text_kwargs(),
     )
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
@@ -102,7 +107,7 @@ def _encode_wav_array_to_mp3(data, sr: int, out_mp3: Path) -> Path:
         sf.write(str(tmp_wav), arr, sr, subtype="PCM_16")
         proc = subprocess.run(
             [
-                "ffmpeg",
+                get_ffmpeg_exe(),
                 "-y",
                 "-v",
                 "error",
@@ -117,6 +122,7 @@ def _encode_wav_array_to_mp3(data, sr: int, out_mp3: Path) -> Path:
             capture_output=True,
             text=True,
             timeout=180,
+            **subprocess_text_kwargs(),
         )
         if proc.returncode != 0 or not out_mp3.is_file() or out_mp3.stat().st_size == 0:
             raise PianoSheetError(

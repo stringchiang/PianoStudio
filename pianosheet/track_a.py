@@ -289,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage0-json", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "results" / "v2-track-a")
     parser.add_argument("--min-velocity", type=int, default=20)
-    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--no-pdf", action="store_true")
     parser.add_argument("--no-wav", action="store_true")
     parser.add_argument("--force", action="store_true")

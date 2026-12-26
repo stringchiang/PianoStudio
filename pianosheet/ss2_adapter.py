@@ -16,8 +16,6 @@ from pianosheet.chords import (
     spell_pc_name_in_key,
 )
 from pianosheet.common import (
-    SS2_SNAPSHOT_DIR,
-    SS2_VENV_PYTHON,
     VOCAL_OCTAVE_AUTO_THRESHOLD,
     ChordEvent,
     MeasureInfo,
@@ -25,6 +23,10 @@ from pianosheet.common import (
     ScoreNote,
     SectionMarker,
     SongBlueprint,
+    detect_torch_device,
+    get_python_exe,
+    get_ss2_snapshot_dir,
+    subprocess_text_kwargs,
 )
 
 SECTION_DISPLAY_NAMES: dict[str, str] = {
@@ -43,28 +45,36 @@ def run_sheetsage2(audio_path: Path, ss2_dir: Path, timeout_s: int = 1800) -> Pa
     """Reuse cached SheetSage2 outputs if complete, otherwise invoke .venv-sheetsage2."""
     if (ss2_dir / "events.json").is_file() and (ss2_dir / "playback.json").is_file():
         return ss2_dir
-    if not SS2_VENV_PYTHON.is_file():
-        raise PianoSheetError(f"SheetSage2 venv missing: {SS2_VENV_PYTHON}")
-    if not (SS2_SNAPSHOT_DIR / "infer.py").is_file():
-        raise PianoSheetError(f"SheetSage2 snapshot missing: {SS2_SNAPSHOT_DIR / 'infer.py'}")
+    py_exe = get_python_exe("sheetsage2")
+    ss2_snap = get_ss2_snapshot_dir()
+    if not py_exe.is_file():
+        raise PianoSheetError(f"SheetSage2 venv missing: {py_exe}")
+    if not (ss2_snap / "infer.py").is_file():
+        raise PianoSheetError(f"SheetSage2 snapshot missing: {ss2_snap / 'infer.py'}")
     if not audio_path.is_file():
         raise PianoSheetError(f"Audio file missing: {audio_path}")
 
     ss2_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(py_exe),
+        "infer.py",
+        str(audio_path.resolve()),
+        "--output",
+        str(ss2_dir.resolve()),
+        "--device",
+        detect_torch_device("auto"),
+    ]
+    if os.environ.get("HF_HUB_OFFLINE") == "1":
+        cmd.append("--local-files-only")
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     proc = subprocess.run(
-        [
-            str(SS2_VENV_PYTHON),
-            "infer.py",
-            str(audio_path.resolve()),
-            "--output",
-            str(ss2_dir.resolve()),
-        ],
-        cwd=str(SS2_SNAPSHOT_DIR),
+        cmd,
+        cwd=str(ss2_snap),
         env=env,
         capture_output=True,
         text=True,
         timeout=timeout_s,
+        **subprocess_text_kwargs(),
     )
     if proc.returncode != 0 or not (ss2_dir / "events.json").is_file():
         tail = (proc.stderr or "").strip()[-1500:]

@@ -19,6 +19,11 @@ from pathlib import Path
 
 import numpy as np
 
+from pianosheet.common import (
+    detect_torch_device,
+    get_ffmpeg_exe,
+    subprocess_text_kwargs,
+)
 from pianosheet.lyrics_dp import stitch_chunk_emissions
 from pianosheet.lyrics_parse import MMS_FA_LABELS
 
@@ -44,7 +49,7 @@ def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = SAMPLE_RATE) -> np
     with tempfile.TemporaryDirectory(prefix="ps_lyrics_wav_") as tmp_dir:
         tmp_wav = Path(tmp_dir) / "vocals_16k.wav"
         cmd = [
-            "ffmpeg",
+            get_ffmpeg_exe(),
             "-y",
             "-loglevel",
             "error",
@@ -56,7 +61,7 @@ def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = SAMPLE_RATE) -> np
             str(sample_rate),
             str(tmp_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, **subprocess_text_kwargs())
         if proc.returncode != 0 or not tmp_wav.is_file():
             err = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"ffmpeg failed decoding {audio_path}: {err}")
@@ -69,12 +74,7 @@ def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = SAMPLE_RATE) -> np
 
 
 def _select_device(requested: str, torch_mod) -> str:
-    req = (requested or "auto").strip().lower()
-    if req == "cuda":
-        return "cuda" if torch_mod.cuda.is_available() else "cpu"
-    if req == "cpu":
-        return "cpu"
-    return "cuda" if torch_mod.cuda.is_available() else "cpu"
+    return detect_torch_device(requested, torch_mod=torch_mod)
 
 
 def _compute_chunked_emissions(

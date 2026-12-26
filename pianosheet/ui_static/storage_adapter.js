@@ -12,7 +12,7 @@
   var _activeBlobUrlSet = new Set();
 
   function isOfflinePwa() {
-    return Boolean(root && root.PIANO_OFFLINE_PWA === true);
+    return Boolean(root && (root.PIANO_OFFLINE_PWA === true || root.PIANOSTUDIO_OFFLINE_PWA === true));
   }
 
   function isStandaloneMode() {

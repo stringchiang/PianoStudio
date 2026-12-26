@@ -118,7 +118,12 @@ def _cmd_mix(args: argparse.Namespace) -> int:
             part_srts.append(sdir / "sub.srt")
 
         out_mp4 = GUIDE_ROOT / f"{out_stem}.mp4"
-        out_srt = GUIDE_ROOT / f"{out_stem}.srt"
+        srt_dir = GUIDE_ROOT / "subtitles"
+        srt_dir.mkdir(parents=True, exist_ok=True)
+        out_srt = srt_dir / f"{out_stem}.srt"
+        stale_srt = GUIDE_ROOT / f"{out_stem}.srt"
+        if stale_srt.exists():
+            stale_srt.unlink()
         print(f"[mix] concatenating -> {out_mp4}")
         concat_scenes(part_mp4s, out_mp4, out_srt, part_srts)
         print(f"[mix] done: {out_mp4} + {out_srt}")
@@ -155,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for name in ("build-tts", "capture", "mix", "all"):
         sp = sub.add_parser(name)
-        sp.add_argument("--tts", choices=("clone", "edge"), default="clone")
+        sp.add_argument("--tts", choices=("clone", "edge"), default="edge")
         sp.add_argument("--video", choices=("overview", "tutorial", "all"), default="all")
         sp.add_argument("--scene", default=None)
         sp.add_argument("--port", type=int, default=7891)

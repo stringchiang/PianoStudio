@@ -29,7 +29,7 @@ from typing import Callable
 from werkzeug.serving import make_server
 from werkzeug.wrappers import Request, Response
 
-from pianosheet.common import REPO_ROOT
+from pianosheet.common import APP_VERSION, get_data_dir, get_guide_dir, get_hardware_info
 
 ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"}
 TRACK_DIR_MAP = {"track-a": "v2-track-a", "track-b": "v2-track-b"}
@@ -683,7 +683,7 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
             stage0_json=None,
             out_dir=out_a,
             min_velocity=20,
-            device="cuda",
+            device="auto",
             no_pdf=False,
             no_wav=False,
             force=force,
@@ -1245,6 +1245,17 @@ _GUIDE_PLACEHOLDER_HTML = """<!DOCTYPE html>
 """
 
 
+def _nonblocking_health_payload() -> dict[str, object]:
+    """Return /api/health payload without ever importing torch or blocking."""
+    resolved = os.environ.get("PIANOSHEET_RESOLVED_DEVICE", "").strip().lower()
+    if resolved in {"cuda", "cpu"}:
+        hw = get_hardware_info()
+    else:
+        offline_mode = os.environ.get("HF_HUB_OFFLINE", "").strip() == "1"
+        hw = {"device": "probing", "gpu_name": None, "offline_mode": offline_mode}
+    return {"ok": True, "version": APP_VERSION, **hw}
+
+
 def create_app(
     results_root: Path | None = None,
     uploads_root: Path | None = None,
@@ -1257,9 +1268,9 @@ def create_app(
     lyrics_pdf_renderer: Callable | None = None,
 ) -> Callable:
     """Create the PianoStudio WSGI application."""
-    r_root = (results_root or (REPO_ROOT / "results")).resolve()
+    r_root = (results_root or get_data_dir()).resolve()
     u_root = (uploads_root or (r_root / "ui-uploads")).resolve()
-    g_root = (guide_root or (REPO_ROOT / "Docs" / "guide")).resolve()
+    g_root = (guide_root or get_guide_dir()).resolve()
     u_root.mkdir(parents=True, exist_ok=True)
     jobs = JobManager(
         results_root=r_root,
@@ -1348,6 +1359,9 @@ def create_app(
                 return Response("Not found", status=404)
             download = req.args.get("download") in {"1", "true"}
             return _serve_file(req, target, download=download)
+
+        if method == "GET" and path == "/api/health":
+            return _json_response(_nonblocking_health_payload())
 
         if method == "GET" and path == "/api/songs":
             return _json_response({"songs": scan_songs(r_root)})

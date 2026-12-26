@@ -3,7 +3,9 @@
   const toggleLibraryBtn = document.getElementById("toggle-library-btn");
   const toggleUploadBtn = document.getElementById("toggle-upload-btn");
   const queueBadge = document.getElementById("queue-badge");
+  const hwBadge = document.getElementById("hw-badge");
   const refreshBtn = document.getElementById("refresh-btn");
+  const openGuideBtn = document.getElementById("open-guide-btn");
   const drawerLibrary = document.getElementById("drawer-library");
   const drawerUpload = document.getElementById("drawer-upload");
   const drawerQueue = document.getElementById("drawer-queue");
@@ -2082,7 +2084,44 @@
     },
   });
 
+  async function checkHealth(allowRetry = true) {
+    if (!hwBadge) return;
+    try {
+      const resp = await fetch("/api/health");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data.device === "probing") {
+        hwBadge.classList.add("hidden");
+        if (allowRetry) {
+          setTimeout(() => checkHealth(false), 3000);
+        }
+        return;
+      }
+      if (data.device === "cuda") {
+        hwBadge.textContent = "GPU 加速";
+        hwBadge.title = data.gpu_name ? String(data.gpu_name) : "GPU 加速";
+        hwBadge.classList.add("badge-idle");
+        hwBadge.classList.remove("badge-cpu", "hidden");
+      } else {
+        hwBadge.textContent = "CPU 模式";
+        hwBadge.title = "目前為 CPU 模式，可完整離線轉譜（運算時間較 GPU 長）";
+        hwBadge.classList.remove("badge-idle", "hidden");
+        hwBadge.classList.add("badge-cpu");
+      }
+    } catch (_err) {
+      // Non-fatal: keep badge hidden if health check fails
+    }
+  }
+
+  openGuideBtn?.addEventListener("click", (ev) => {
+    if (window.pywebview?.api?.open_guide) {
+      ev.preventDefault();
+      window.pywebview.api.open_guide();
+    }
+  });
+
   refreshBtn?.addEventListener("click", loadSongs);
   loadSongs();
   pollJobs();
+  checkHealth(true);
 })();

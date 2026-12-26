@@ -130,6 +130,8 @@ body {
 }
 .badge-idle { color: var(--ok); background: rgba(52, 211, 153, 0.1); border-color: rgba(52, 211, 153, 0.3); }
 .badge-busy { color: var(--warn); background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.4); }
+.badge-cpu { color: var(--muted); background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.3); }
+#hw-badge { cursor: default; }
 
 /* Upload Form inside Drawer */
 .upload-form-grid {

@@ -1,16 +1,22 @@
 """Self-tests for PianoStudio local web UI (pianosheet/ui.py)."""
 from __future__ import annotations
 
+import builtins
+import contextlib
 import io
 import json
+import os
+import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from werkzeug.test import Client
 from werkzeug.wrappers import Response
 
-from pianosheet.ui import create_app
+from pianosheet.common import APP_VERSION
+from pianosheet.ui import _default_pipeline_runner, create_app
 
 
 def _make_fixture(results_root: Path) -> None:
@@ -983,6 +989,182 @@ def _test_13_guide_routes_and_guards() -> str:
     return "topbar link + /guide 302 + placeholder + HEAD/Range 206 + traversal guards PASS"
 
 
+@contextlib.contextmanager
+def _temp_env(updates: dict[str, str | None]):
+    keys = tuple(updates.keys())
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k, v in updates.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        yield
+    finally:
+        for k in keys:
+            os.environ.pop(k, None)
+            if saved[k] is not None:
+                os.environ[k] = saved[k]
+
+
+@contextlib.contextmanager
+def _forbid_torch_import():
+    real_import = builtins.__import__
+
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "torch" or name.startswith("torch."):
+            raise AssertionError(f"Unexpected import of {name!r} during non-blocking UI/health check")
+        return real_import(name, globals, locals, fromlist, level)
+
+    with patch("builtins.__import__", side_effect=guarded_import):
+        yield
+
+
+def _test_14_health_roots_and_hw_badge() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        tdp = Path(tmp)
+        data_dir = tdp / "portable_data"
+        guide_dir = tdp / "portable_guide"
+        ta_song = data_dir / "v2-track-a" / "portable-song"
+        ta_song.mkdir(parents=True, exist_ok=True)
+        (ta_song / "report.json").write_text(
+            json.dumps(
+                {
+                    "song_id": "portable-song",
+                    "title": "Portable Song",
+                    "key": "C major",
+                    "meter": "4/4",
+                    "bpm": 120,
+                    "violations": [],
+                    "roundtrip": {"piano": {"ok": True}},
+                    "separation": {"mode": "none"},
+                    "hand_split": {"lh_notes": 1, "rh_notes": 1},
+                    "outputs": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        guide_dir.mkdir(parents=True, exist_ok=True)
+        (guide_dir / "index.html").write_text("<h1>Portable Guide Marker</h1>", encoding="utf-8")
+
+        # 1. Dynamic roots via env + non-blocking /api/health without importing torch
+        torch_was_loaded = "torch" in sys.modules
+        with _temp_env(
+            {
+                "PIANOSHEET_DATA_DIR": str(data_dir),
+                "PIANOSHEET_GUIDE_DIR": str(guide_dir),
+                "PIANOSHEET_RESOLVED_DEVICE": None,
+                "PIANOSHEET_GPU_NAME": None,
+                "HF_HUB_OFFLINE": None,
+            }
+        ):
+            with _forbid_torch_import():
+                app = create_app()
+                c = Client(app, Response)
+
+                r_h = c.get("/api/health")
+                assert r_h.status_code == 200, r_h.status_code
+                h_data = r_h.get_json()
+                assert h_data["ok"] is True, h_data
+                assert h_data["version"] == APP_VERSION, h_data
+                assert h_data["device"] == "probing", h_data
+                assert h_data["gpu_name"] is None, h_data
+                assert isinstance(h_data["offline_mode"], bool) and h_data["offline_mode"] is False, h_data
+                if not torch_was_loaded:
+                    assert "torch" not in sys.modules, "torch must not be imported by create_app() or /api/health"
+
+                # Dynamic PIANOSHEET_DATA_DIR and PIANOSHEET_GUIDE_DIR honored
+                r_songs = c.get("/api/songs")
+                assert r_songs.status_code == 200
+                song_ids = [s["song_id"] for s in r_songs.get_json()["songs"]]
+                assert "portable-song" in song_ids, song_ids
+
+                r_guide = c.get("/guide/")
+                assert r_guide.status_code == 200 and b"Portable Guide Marker" in r_guide.data, r_guide.data
+
+        # 2. Cached cuda & cpu states on /api/health without importing torch
+        with _temp_env(
+            {
+                "PIANOSHEET_DATA_DIR": str(data_dir),
+                "PIANOSHEET_GUIDE_DIR": str(guide_dir),
+                "PIANOSHEET_RESOLVED_DEVICE": "cuda",
+                "PIANOSHEET_GPU_NAME": "NVIDIA GeForce RTX 5070 Ti",
+                "HF_HUB_OFFLINE": "1",
+            }
+        ):
+            with _forbid_torch_import():
+                r_cuda = c.get("/api/health")
+                assert r_cuda.status_code == 200
+                d_cuda = r_cuda.get_json()
+                assert d_cuda == {
+                    "ok": True,
+                    "version": APP_VERSION,
+                    "device": "cuda",
+                    "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+                    "offline_mode": True,
+                }, d_cuda
+
+        with _temp_env(
+            {
+                "PIANOSHEET_DATA_DIR": str(data_dir),
+                "PIANOSHEET_GUIDE_DIR": str(guide_dir),
+                "PIANOSHEET_RESOLVED_DEVICE": "cpu",
+                "PIANOSHEET_GPU_NAME": None,
+                "HF_HUB_OFFLINE": "0",
+            }
+        ):
+            with _forbid_torch_import():
+                r_cpu = c.get("/api/health")
+                assert r_cpu.status_code == 200
+                d_cpu = r_cpu.get_json()
+                assert d_cpu == {
+                    "ok": True,
+                    "version": APP_VERSION,
+                    "device": "cpu",
+                    "gpu_name": None,
+                    "offline_mode": False,
+                }, d_cpu
+
+        # 3. Static HTML/JS contains #hw-badge, /api/health fetch, and pywebview open_guide hook
+        r_html = c.get("/").data
+        assert b'id="hw-badge"' in r_html, "index.html missing #hw-badge"
+        r_js = c.get("/static/app.js").data
+        assert b"/api/health" in r_js, "app.js missing /api/health fetch"
+        assert b"open_guide" in r_js, "app.js missing pywebview open_guide hook"
+
+        # 4. _default_pipeline_runner passes device="auto" (not hardcoded "cuda")
+        captured_calls = []
+
+        def fake_track_a(**kwargs):
+            captured_calls.append(kwargs)
+            return {
+                "key": "C major",
+                "meter": "4/4",
+                "bpm": 120,
+                "violations": [],
+                "separation": {"rms_ratio": 0.5},
+            }
+
+        with patch("pianosheet.track_a.process_song", side_effect=fake_track_a):
+            _default_pipeline_runner(
+                {
+                    "song_id": "portable-song",
+                    "title": "Portable Song",
+                    "audio_path": str(tdp / "dummy.mp3"),
+                    "mode": "track_a",
+                    "sep_mode": "none",
+                    "vocal_octave": "auto",
+                    "force": False,
+                },
+                data_dir,
+                lambda _m: None,
+            )
+        assert len(captured_calls) == 1, captured_calls
+        assert captured_calls[0]["device"] == "auto", captured_calls[0]
+
+    return "non-blocking /api/health + dynamic roots + #hw-badge + device='auto' PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -998,6 +1180,7 @@ def run_self_test() -> int:
         ("11 Lyrics API concurrency & cleanup", _test_9_lyrics_api_concurrency_and_cleanup),
         ("12 Lyrics UI wiring", _test_12_lyrics_ui_wiring),
         ("13 Guide routes & guards", _test_13_guide_routes_and_guards),
+        ("14 Health, dynamic roots & hw-badge", _test_14_health_roots_and_hw_badge),
     ]
     passed = 0
     for name, fn in tests:

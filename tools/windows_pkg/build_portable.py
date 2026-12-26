@@ -694,13 +694,19 @@ def stage_python_and_packages(dist_root: Path, python_src_dir: Path, uv_exe: str
 
     scripts_dir = py_dst / "Scripts"
     removed_exes = 0
+    removed_scripts = 0
     if scripts_dir.is_dir():
-        for exe in sorted(scripts_dir.glob("*.exe")):
-            exe.unlink(missing_ok=True)
-            removed_exes += 1
+        for entry in sorted(scripts_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and entry.name != ".empty":
+                if entry.suffix.lower() == ".exe":
+                    removed_exes += 1
+                else:
+                    removed_scripts += 1
+                entry.unlink(missing_ok=True)
     pruned_dirs, pruned_files = _prune_python_bytecode(py_dst)
     print(
         f"[Stage 2] Removed {removed_exes} Scripts/*.exe launchers, "
+        f"{removed_scripts} Scripts/* wrapper files, "
         f"{pruned_dirs} __pycache__ dirs, {pruned_files} .pyc/.pyo files",
         flush=True,
     )

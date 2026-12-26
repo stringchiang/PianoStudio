@@ -9,6 +9,6 @@ if not exist ".venv\Scripts\python.exe" (
 ".venv\Scripts\python.exe" -m pianosheet.ui %*
 if errorlevel 1 (
     echo.
-    echo [ERROR] PianoSheet Studio exited with error code %errorlevel%.
+    echo [ERROR] PianoStudio exited with error code %errorlevel%.
     pause
 )

@@ -240,9 +240,12 @@
   let transportSource = "piano"; // "stems" | "piano"
   let activeAudioMode = "piano"; // "piano" | "compare" | "stems"
   let audioCtx = null;
-  const stemBufferCache = {}; // songId -> { vocals, piano, band, duration }
+  const stemBufferCache = {}; // songId -> { vocals, piano, band, blobUrls, media, duration }
   let stemSources = null;
   let stemGains = null;
+  let stemMediaActive = null; // { vocals?, piano?, band? } -> { el, src, gain } when speed !== 1.0
+  let stemMasterEl = null; // master <audio> element for clock & drift guard
+  let stemStartSeq = 0; // guards against async start races
   let stemPlaying = false;
   let stemLoading = false;
   let stemStartCtxTime = 0;
@@ -696,6 +699,21 @@
           hydratedSongId = null;
         }
         removeSongPrefs(idToDelete);
+        const cached = stemBufferCache[idToDelete];
+        if (cached) {
+          if (cached.media) {
+            for (const n of Object.values(cached.media)) {
+              try { n.el.pause(); } catch { /* ignore */ }
+              try { n.src.disconnect(); } catch { /* ignore */ }
+              try { n.gain.disconnect(); } catch { /* ignore */ }
+            }
+          }
+          if (cached.blobUrls) {
+            for (const u of Object.values(cached.blobUrls)) {
+              try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+            }
+          }
+        }
         delete stemBufferCache[idToDelete];
         await loadSongs();
       }
@@ -858,10 +876,15 @@
     else if (transportSeek) transportSeek.value = "0";
   }
   function getStemCurrentTime() {
-    if (!stemPlaying || !audioCtx) return stemOffsetSec;
+    if (!stemPlaying) return stemOffsetSec;
+    if (stemMasterEl) {
+      return Math.max(0, Math.min(stemDurationSec, stemMasterEl.currentTime || 0));
+    }
+    if (!audioCtx) return stemOffsetSec;
     return Math.max(0, Math.min(stemDurationSec, stemOffsetSec + (audioCtx.currentTime - stemStartCtxTime) * stemRate));
   }
   function stopStemNodes(resetOffset) {
+    stemStartSeq += 1;
     if (stemPlaying) stemOffsetSec = getStemCurrentTime();
     if (stemSources) {
       for (const node of Object.values(stemSources)) {
@@ -870,6 +893,17 @@
         try { node.disconnect(); } catch { /* ignore */ }
       }
       stemSources = null;
+    }
+    if (stemMediaActive) {
+      for (const n of Object.values(stemMediaActive)) {
+        if (!n?.el) continue;
+        try { n.el.pause(); } catch { /* ignore */ }
+        if (resetOffset) {
+          try { n.el.currentTime = 0; } catch { /* ignore */ }
+        }
+      }
+      stemMediaActive = null;
+      stemMasterEl = null;
     }
     stemGains = null;
     stemPlaying = false;
@@ -932,12 +966,14 @@
       const urls = song.stems.urls;
       const keys = ["vocals", "piano", ...(urls.band ? ["band"] : [])];
       const loaded = {};
+      const blobUrls = {};
       let maxDur = 0;
       await Promise.all(
         keys.map(async (k) => {
           const resp = await fetch(urls[k]);
           if (!resp.ok) throw new Error(`${k} HTTP ${resp.status}`);
           const buf = await resp.arrayBuffer();
+          blobUrls[k] = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
           const audioBuf = await audioCtx.decodeAudioData(buf);
           loaded[k] = audioBuf;
           if (audioBuf.duration > maxDur) maxDur = audioBuf.duration;
@@ -947,6 +983,8 @@
         vocals: loaded.vocals || null,
         piano: loaded.piano || null,
         band: loaded.band || null,
+        blobUrls,
+        media: null,
         duration: maxDur || song.stems.duration_s || 0,
       };
       stemBufferCache[song.song_id] = entry;
@@ -960,13 +998,85 @@
     }
   }
 
+  async function ensureStemMediaNodes(entry) {
+    if (entry.media) return entry.media;
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new Ctx();
+    }
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    const media = {};
+    const keys = ["vocals", "piano", "band"].filter((k) => entry.blobUrls?.[k]);
+    await Promise.all(
+      keys.map(async (k) => {
+        const el = new Audio();
+        el.preload = "auto";
+        el.src = entry.blobUrls[k];
+        el.preservesPitch = true;
+        el.mozPreservesPitch = true;
+        el.webkitPreservesPitch = true;
+        if (el.readyState < 2) {
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              el.removeEventListener("loadeddata", finish);
+              el.removeEventListener("canplay", finish);
+              el.removeEventListener("error", finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 3000);
+            el.addEventListener("loadeddata", finish, { once: true });
+            el.addEventListener("canplay", finish, { once: true });
+            el.addEventListener("error", finish, { once: true });
+            el.load();
+          });
+        }
+        const src = audioCtx.createMediaElementSource(el);
+        const gain = audioCtx.createGain();
+        src.connect(gain);
+        gain.connect(audioCtx.destination);
+        media[k] = { el, src, gain };
+      })
+    );
+    entry.media = media;
+    return media;
+  }
+
+  function seekMediaElement(el, targetSec) {
+    if (Math.abs((el.currentTime || 0) - targetSec) <= 0.02) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        el.removeEventListener("seeked", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 500);
+      el.addEventListener("seeked", finish, { once: true });
+      el.currentTime = targetSec;
+    });
+  }
+
   function transportTick() {
     if (activeAudioMode === "stems") {
       if (!stemPlaying) { rafId = null; return; }
       const cur = getStemCurrentTime();
-      if (cur >= stemDurationSec) {
+      if (stemMasterEl?.ended || cur >= stemDurationSec - (stemMasterEl ? 0.02 : 0)) {
         stopAllPlayback(true);
         return;
+      }
+      if (stemMediaActive && stemMasterEl) {
+        for (const n of Object.values(stemMediaActive)) {
+          if (!n?.el || n.el === stemMasterEl || n.el.paused) continue;
+          if (Math.abs((n.el.currentTime || 0) - cur) > 0.045) {
+            try { n.el.currentTime = cur; } catch { /* ignore */ }
+          }
+        }
       }
       updateTransportReadout(cur, stemDurationSec);
       syncVisualsToTime(cur, "compare", true);
@@ -982,37 +1092,77 @@
 
   async function startStemPlayback(song, offsetSec) {
     if (!song?.stems || stemLoading) return;
+    stopStemNodes(false);
+    const seq = ++stemStartSeq;
     if (!audioPiano.paused) audioPiano.pause();
     if (!audioCompare.paused) audioCompare.pause();
     const bufs = await ensureStemBuffers(song);
-    if (!bufs) return;
-    stopStemNodes(false);
+    if (!bufs || seq !== stemStartSeq) return;
     if (audioCtx.state === "suspended") await audioCtx.resume();
+    if (seq !== stemStartSeq) return;
     stemDurationSec = bufs.duration;
     stemRate = getSpeed();
     const off = Math.max(0, Math.min(Math.max(0, stemDurationSec - 0.05), offsetSec || 0));
-    const t0 = audioCtx.currentTime + 0.03;
-    const sources = {};
-    const gains = {};
-    for (const k of ["vocals", "piano", "band"]) {
-      if (!bufs[k]) continue;
-      const src = audioCtx.createBufferSource();
-      const gain = audioCtx.createGain();
-      src.buffer = bufs[k];
-      src.playbackRate.value = stemRate;
-      src.connect(gain);
-      gain.connect(audioCtx.destination);
-      src.start(t0, off);
-      sources[k] = src;
-      gains[k] = gain;
+
+    if (Math.abs(stemRate - 1.0) < 0.001) {
+      const t0 = audioCtx.currentTime + 0.03;
+      const sources = {};
+      const gains = {};
+      for (const k of ["vocals", "piano", "band"]) {
+        if (!bufs[k]) continue;
+        const src = audioCtx.createBufferSource();
+        const gain = audioCtx.createGain();
+        src.buffer = bufs[k];
+        src.playbackRate.value = stemRate;
+        src.connect(gain);
+        gain.connect(audioCtx.destination);
+        src.start(t0, off);
+        sources[k] = src;
+        gains[k] = gain;
+      }
+      stemSources = sources;
+      stemGains = gains;
+      stemOffsetSec = off;
+      stemStartCtxTime = t0;
+      stemPlaying = true;
+      activeAudioMode = "stems";
+      applyStemGains();
+      syncStatus.textContent = "▶ 跟隨分軌混音";
+      stopRaf();
+      rafId = requestAnimationFrame(transportTick);
+      return;
     }
-    stemSources = sources;
-    stemGains = gains;
+
+    const media = await ensureStemMediaNodes(bufs);
+    if (seq !== stemStartSeq) return;
+    const activeList = ["vocals", "piano", "band"].map((k) => media[k]).filter(Boolean);
+    if (!activeList.length) return;
+    for (const n of activeList) {
+      n.el.preservesPitch = true;
+      n.el.mozPreservesPitch = true;
+      n.el.webkitPreservesPitch = true;
+      n.el.playbackRate = stemRate;
+    }
+    await Promise.all(activeList.map((n) => seekMediaElement(n.el, off)));
+    if (seq !== stemStartSeq) return;
+    stemMediaActive = media;
+    stemMasterEl = activeList[0].el;
+    stemGains = {
+      vocals: media.vocals?.gain || null,
+      piano: media.piano?.gain || null,
+      band: media.band?.gain || null,
+    };
+    applyStemGains();
+    await Promise.all(activeList.map((n) => n.el.play()));
+    if (seq !== stemStartSeq) {
+      for (const n of activeList) {
+        try { n.el.pause(); } catch { /* ignore */ }
+      }
+      return;
+    }
     stemOffsetSec = off;
-    stemStartCtxTime = t0;
     stemPlaying = true;
     activeAudioMode = "stems";
-    applyStemGains();
     syncStatus.textContent = "▶ 跟隨分軌混音";
     stopRaf();
     rafId = requestAnimationFrame(transportTick);
@@ -1079,12 +1229,21 @@
   });
   speedSelect?.addEventListener("change", () => {
     const spd = getSpeed();
+    audioPiano.preservesPitch = true;
+    audioCompare.preservesPitch = true;
     audioPiano.playbackRate = spd;
     audioCompare.playbackRate = spd;
     if (stemPlaying) {
-      const song = getActiveSong();
-      const cur = getStemCurrentTime();
-      if (song) startStemPlayback(song, cur);
+      if (stemMediaActive && Math.abs(spd - 1.0) >= 0.001) {
+        stemRate = spd;
+        for (const n of Object.values(stemMediaActive)) {
+          if (n?.el) n.el.playbackRate = spd;
+        }
+      } else {
+        const song = getActiveSong();
+        const cur = getStemCurrentTime();
+        if (song) startStemPlayback(song, cur);
+      }
     }
   });
 

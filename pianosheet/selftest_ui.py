@@ -1,4 +1,4 @@
-"""Self-tests for PianoSheet Studio local web UI (pianosheet/ui.py)."""
+"""Self-tests for PianoStudio local web UI (pianosheet/ui.py)."""
 from __future__ import annotations
 
 import io
@@ -68,7 +68,7 @@ def _test_1_static_assets() -> str:
         r_html = c.get("/")
         r_css = c.get("/static/style.css")
         r_js = c.get("/static/app.js")
-        assert r_html.status_code == 200 and b"PianoSheet Studio" in r_html.data
+        assert r_html.status_code == 200 and b"PianoStudio" in r_html.data
         assert b"song-header-card" in r_html.data
         assert b"toggle-song-header-btn" in r_html.data
         assert b"collapse-song-header-btn" in r_html.data
@@ -497,7 +497,11 @@ def _test_8_practice_stems_and_api() -> str:
 
         # HTML/JS mixer presence check
         assert b"stem-mixer-card" in c.get("/").data
-        assert b"/api/stems/extract" in c.get("/static/app.js").data
+        app_js = c.get("/static/app.js").data
+        assert b"/api/stems/extract" in app_js
+        assert b"ensureStemMediaNodes" in app_js
+        assert b"stemMediaActive" in app_js
+        assert b"preservesPitch = true" in app_js
     return "5 MP3 stems + HTTP 206/download/guards + extract queue + UI mixer PASS"
 
 

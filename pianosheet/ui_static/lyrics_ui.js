@@ -1,4 +1,4 @@
-/* PianoSheet Studio — Lyrics Editor Drawer, Inline OSMD Popover & Karaoke Highlight */
+/* PianoStudio — Lyrics Editor Drawer, Inline OSMD Popover & Karaoke Highlight */
 (() => {
   const LS_KEY = "pianosheet_show_lyrics";
 

@@ -1,4 +1,4 @@
-"""PianoSheet Studio — Local zero-dependency Web UI (powered by werkzeug).
+"""PianoStudio — Local zero-dependency Web UI (powered by werkzeug).
 
 Usage:
     python -m pianosheet.ui
@@ -1203,7 +1203,7 @@ def create_app(
     lyrics_aligner: Callable | None = None,
     lyrics_pdf_renderer: Callable | None = None,
 ) -> Callable:
-    """Create the PianoSheet Studio WSGI application."""
+    """Create the PianoStudio WSGI application."""
     r_root = (results_root or (REPO_ROOT / "results")).resolve()
     u_root = (uploads_root or (r_root / "ui-uploads")).resolve()
     u_root.mkdir(parents=True, exist_ok=True)
@@ -1752,7 +1752,7 @@ def create_app(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="PianoSheet Studio Local Web UI")
+    parser = argparse.ArgumentParser(description="PianoStudio Local Web UI")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--no-browser", action="store_true")
@@ -1766,7 +1766,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = create_app()
     url = f"http://{args.host}:{args.port}"
-    print(f"🎹 PianoSheet Studio running at {url}")
+    print(f"🎹 PianoStudio running at {url}")
     print("   Press Ctrl+C to stop.")
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
@@ -1775,7 +1775,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down PianoSheet Studio.")
+        print("\nShutting down PianoStudio.")
     finally:
         server.server_close()
     return 0

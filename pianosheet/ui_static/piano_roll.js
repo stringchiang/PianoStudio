@@ -1,4 +1,4 @@
-/* Synthesia-style falling-notes piano roll engine for PianoSheet Studio.
+/* Synthesia-style falling-notes piano roll engine for PianoStudio.
  * Zero-dependency browser module (also Node-importable for parser testing).
  */
 (function (root, factory) {

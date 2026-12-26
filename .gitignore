@@ -2,6 +2,7 @@
 .venv/
 .venv-sheetsage2/
 .venv-track-a/
+.venv-lyrics/
 __pycache__/
 *.py[cod]
 .pytest_cache/

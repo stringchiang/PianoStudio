@@ -17,12 +17,15 @@ namespace PianoStudioLauncher
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
-
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -283,48 +286,78 @@ namespace PianoStudioLauncher
 
         private static void ActivateExistingWindow()
         {
-            IntPtr hWnd = NativeMethods.FindWindow(null, TargetWindowTitle);
-            if (hWnd == IntPtr.Zero)
-            {
-                IntPtr found = IntPtr.Zero;
-                NativeMethods.EnumWindows(
-                    delegate(IntPtr candidate, IntPtr lParam)
-                    {
-                        if (!NativeMethods.IsWindowVisible(candidate))
-                        {
-                            return true;
-                        }
-                        int len = NativeMethods.GetWindowTextLength(candidate);
-                        if (len <= 0)
-                        {
-                            return true;
-                        }
-                        StringBuilder sb = new StringBuilder(len + 1);
-                        NativeMethods.GetWindowText(candidate, sb, sb.Capacity);
-                        string title = sb.ToString();
-                        if (string.Equals(title, TargetWindowTitle, StringComparison.Ordinal) ||
-                            title.StartsWith(TargetWindowTitle + " ", StringComparison.Ordinal))
-                        {
-                            found = candidate;
-                            return false;
-                        }
-                        return true;
-                    },
-                    IntPtr.Zero);
-                hWnd = found;
-            }
-
-            if (hWnd != IntPtr.Zero)
-            {
-                if (NativeMethods.IsIconic(hWnd))
+            IntPtr found = IntPtr.Zero;
+            NativeMethods.EnumWindows(
+                delegate(IntPtr candidate, IntPtr lParam)
                 {
-                    NativeMethods.ShowWindow(hWnd, NativeMethods.SW_RESTORE);
+                    if (!NativeMethods.IsWindowVisible(candidate))
+                    {
+                        return true;
+                    }
+
+                    int len = NativeMethods.GetWindowTextLength(candidate);
+                    if (len <= 0)
+                    {
+                        return true;
+                    }
+                    StringBuilder titleBuf = new StringBuilder(len + 1);
+                    NativeMethods.GetWindowText(candidate, titleBuf, titleBuf.Capacity);
+                    string title = titleBuf.ToString();
+                    if (!string.Equals(title, TargetWindowTitle, StringComparison.Ordinal) &&
+                        !title.StartsWith(TargetWindowTitle + " ", StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+
+                    StringBuilder classBuf = new StringBuilder(256);
+                    if (NativeMethods.GetClassName(candidate, classBuf, classBuf.Capacity) > 0)
+                    {
+                        string cls = classBuf.ToString();
+                        if (string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(cls, "ExploreWClass", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
+
+                    uint pid = 0;
+                    NativeMethods.GetWindowThreadProcessId(candidate, out pid);
+                    if (pid == 0)
+                    {
+                        return true;
+                    }
+
+                    try
+                    {
+                        using (Process owner = Process.GetProcessById((int)pid))
+                        {
+                            if (!string.Equals(owner.ProcessName, "pythonw", StringComparison.OrdinalIgnoreCase))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        return true;
+                    }
+
+                    found = candidate;
+                    return false;
+                },
+                IntPtr.Zero);
+
+            if (found != IntPtr.Zero)
+            {
+                if (NativeMethods.IsIconic(found))
+                {
+                    NativeMethods.ShowWindow(found, NativeMethods.SW_RESTORE);
                 }
                 else
                 {
-                    NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOW);
+                    NativeMethods.ShowWindow(found, NativeMethods.SW_SHOW);
                 }
-                NativeMethods.SetForegroundWindow(hWnd);
+                NativeMethods.SetForegroundWindow(found);
             }
         }
 

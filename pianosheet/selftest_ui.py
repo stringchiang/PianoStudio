@@ -1260,8 +1260,10 @@ def _test_15_pack_export_routes_and_cleanup() -> str:
         )
         c = Client(app, Response)
 
-        # Static traversal guard
+        # Static traversal guard & Task 3 asset checks
         assert c.get("/static/../ui.py").status_code == 404
+        assert c.get("/static/storage_adapter.js").status_code == 200
+        assert c.get("/static/vendor/fflate.min.js").status_code == 200
 
         # Status idle before any export
         r_idle = c.get("/api/export-pack/demo-song/status")

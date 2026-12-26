@@ -80,6 +80,9 @@
   let ktvBar = null;
   let ktvLineCur = null;
   let ktvLineNext = null;
+  let ktvFontSizeSelect = null;
+  const KTV_FONT_LS_KEY = "pianosheet_ktv_font_size";
+  const KTV_FONT_SIZES = new Set([16, 22, 28, 34]);
 
   // ---- Helpers ----
   function escapeHtml(str) {
@@ -1226,6 +1229,25 @@
     ktvBar = document.getElementById("piano-karaoke-bar");
     ktvLineCur = document.getElementById("ktv-line-current");
     ktvLineNext = document.getElementById("ktv-line-next");
+    ktvFontSizeSelect = document.getElementById("ktv-font-size-select");
+
+    const applyKtvFontSize = (rawVal) => {
+      const n = Number(rawVal);
+      const px = KTV_FONT_SIZES.has(n) ? n : 22;
+      if (ktvBar) ktvBar.style.setProperty("--ktv-font-size", `${px}px`);
+      if (ktvFontSizeSelect) ktvFontSizeSelect.value = String(px);
+      return px;
+    };
+    let savedKtvPx = 22;
+    try {
+      const raw = Number(localStorage.getItem(KTV_FONT_LS_KEY));
+      if (KTV_FONT_SIZES.has(raw)) savedKtvPx = raw;
+    } catch { /* ignore */ }
+    applyKtvFontSize(savedKtvPx);
+    ktvFontSizeSelect?.addEventListener("change", () => {
+      const px = applyKtvFontSize(ktvFontSizeSelect.value);
+      try { localStorage.setItem(KTV_FONT_LS_KEY, String(px)); } catch { /* ignore */ }
+    });
 
     if (toggleCheck) {
       toggleCheck.checked = showLyrics;

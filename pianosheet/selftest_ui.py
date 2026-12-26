@@ -870,6 +870,7 @@ def _test_12_lyrics_ui_wiring() -> str:
             b"lyrics-drawer",
             b"lyric-popover",
             b"lyrics-bilingual-select",
+            b"ktv-font-size-select",
         ):
             assert token in html, f"Missing lyrics UI token: {token}"
 

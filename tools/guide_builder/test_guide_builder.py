@@ -221,5 +221,61 @@ class TestSubtitlesAndAudioMixer(unittest.TestCase):
             self.assertGreater(mean_db, -60.0)
 
 
+class TestManualBuilder(unittest.TestCase):
+    def test_manual_yaml_has_9_chapters(self) -> None:
+        import yaml
+        from tools.guide_builder import BUILDER_ROOT
+
+        data = yaml.safe_load((BUILDER_ROOT / "manual_content.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(len(data["chapters"]), 9)
+        nums = [ch["number"] for ch in data["chapters"]]
+        self.assertEqual(nums, list(range(1, 10)))
+
+    def test_build_manual_outputs_three_formats_safely(self) -> None:
+        from PIL import Image
+        from tools.guide_builder import BUILDER_ROOT
+        from tools.guide_builder.manual_builder import build_manual
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "shots"
+            sdir.mkdir()
+            for name in (
+                "01_home_overview.png",
+                "02_library_drawer.png",
+                "03_upload_youtube.png",
+                "04_queue_drawer.png",
+                "05_difficulty_bar.png",
+                "06_layout_split.png",
+                "07_dark_theme_solfege.png",
+                "08_piano_only_ktv.png",
+                "09_stem_mixer.png",
+                "10_lyrics_editor.png",
+                "11_lyric_popover.png",
+                "12_download_menu.png",
+                "13_verify_panel.png",
+                "poster_overview.png",
+                "poster_tutorial.png",
+            ):
+                Image.new("RGB", (1280, 720), (30, 41, 59)).save(sdir / name)
+
+            out_dir = Path(tmp) / "guide"
+            outputs = build_manual(BUILDER_ROOT / "manual_content.yaml", sdir, out_dir)
+            web_html = outputs["web_html"].read_text(encoding="utf-8")
+            self.assertIn("<video", web_html)
+            self.assertIn("01-feature-overview.mp4", web_html)
+
+            off_path = outputs["offline_html"]
+            off_html = off_path.read_text(encoding="utf-8")
+            self.assertNotIn("<video", off_html)
+            self.assertNotIn('src="screenshots/', off_html)
+            self.assertIn("data:image/", off_html)
+            self.assertLess(off_path.stat().st_size, 12 * 1024 * 1024)
+
+            pdf_path = outputs["pdf"]
+            pdf_bytes = pdf_path.read_bytes()
+            self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+            self.assertGreater(len(pdf_bytes), 10_000)
+
+
 if __name__ == "__main__":
     unittest.main()

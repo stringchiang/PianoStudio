@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <title>{{TITLE}}</title>
+  <style>
+    @page { size: A4; margin: 14mm 14mm 16mm 14mm; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Microsoft JhengHei", "Segoe UI", sans-serif;
+      color: #0f172a;
+      background: #ffffff;
+      line-height: 1.65;
+      font-size: 10.5pt;
+    }
+    .cover {
+      border: 2px solid #0284c7;
+      border-radius: 12px;
+      padding: 20px 24px;
+      background: #f0f9ff;
+      margin-bottom: 18px;
+    }
+    .cover h1 { margin: 0 0 6px; font-size: 22pt; color: #0c4a6e; }
+    .cover .sub { margin: 0 0 8px; font-size: 12pt; color: #0284c7; font-weight: 700; }
+    .cover p { margin: 0; color: #334155; }
+    .video-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 18px;
+      page-break-inside: avoid;
+    }
+    .video-card {
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 10px;
+      background: #f8fafc;
+    }
+    .video-card h3 { margin: 0 0 4px; font-size: 11pt; color: #0c4a6e; }
+    .video-card p { margin: 0 0 6px; font-size: 9pt; color: #475569; }
+    .poster-note img { width: 100%; border-radius: 6px; display: block; }
+    .poster-caption { font-size: 8.5pt; color: #92400e; background: #fef3c7; padding: 4px 8px; border-radius: 4px; margin: 6px 0 0; }
+    section.chapter {
+      border-top: 2px solid #e2e8f0;
+      padding-top: 12px;
+      margin-top: 16px;
+      page-break-inside: auto;
+    }
+    .chapter-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; page-break-after: avoid; }
+    .ch-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: #0284c7;
+      color: #fff;
+      font-weight: 700;
+      font-size: 10pt;
+      flex: 0 0 auto;
+    }
+    h2 { margin: 0; font-size: 14pt; color: #0c4a6e; }
+    .summary { color: #334155; margin: 2px 0 8px; }
+    ol.steps { padding-left: 20px; margin: 0 0 8px; }
+    ol.steps li { margin-bottom: 5px; }
+    ol.steps strong { color: #0369a1; }
+    ul.bullets { list-style: none; padding: 0; margin: 0 0 8px; }
+    ul.bullets li { padding: 4px 8px; border-left: 3px solid #0284c7; background: #f8fafc; margin-bottom: 5px; }
+    ul.bullets strong { color: #0369a1; }
+    table { width: 100%; border-collapse: collapse; margin: 8px 0 10px; font-size: 9.5pt; page-break-inside: avoid; }
+    th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
+    th { background: #e0f2fe; color: #0c4a6e; }
+    .tip { background: #fef9c3; border: 1px solid #facc15; border-radius: 6px; padding: 6px 10px; font-size: 9.5pt; color: #713f12; margin: 8px 0; page-break-inside: avoid; }
+    .faq-item { border-top: 1px solid #e2e8f0; padding: 6px 0; page-break-inside: avoid; }
+    .faq-item:first-child { border-top: none; }
+    .faq-q { font-weight: 700; color: #0369a1; }
+    figure { margin: 8px 0 10px; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; page-break-inside: avoid; }
+    figure img { width: 100%; display: block; }
+    figcaption { font-size: 8.5pt; color: #475569; background: #f8fafc; padding: 4px 8px; }
+  </style>
+</head>
+<body>
+  <header class="cover">
+    <h1>{{TITLE}}</h1>
+    <p class="sub">{{SUBTITLE}}</p>
+    <p>{{INTRO}}</p>
+  </header>
+  <div class="video-grid">
+    {{VIDEO_CARDS}}
+  </div>
+  {{CHAPTERS_HTML}}
+</body>
+</html>

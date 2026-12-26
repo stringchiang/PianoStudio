@@ -213,7 +213,13 @@ class SceneContext:
             [box, label or ""],
         )
 
-    def move_and_click(self, selector: str, label: str | None = None, settle_ms: int = 380) -> None:
+    def move_and_click(
+        self,
+        selector: str,
+        label: str | None = None,
+        settle_ms: int = 380,
+        clear_after: bool = True,
+    ) -> None:
         loc = self.page.locator(selector).first
         loc.scroll_into_view_if_needed(timeout=5000)
         box = loc.bounding_box()
@@ -230,6 +236,8 @@ class SceneContext:
             self.page.evaluate("([x, y]) => window.__psGuideOverlay?.ripple(x, y)", [cx, cy])
         loc.click()
         self.page.wait_for_timeout(180)
+        if clear_after:
+            self.clear_highlight()
 
     def log_audio_event(self, kind: str, **payload: Any) -> None:
         self.timeline.log_audio_event(kind, t=self.now(), **payload)
@@ -263,7 +271,12 @@ class SceneContext:
         self.page.wait_for_timeout(int(duration_s * 1000))
 
 
-def _screencast_frames_to_mp4(frames: list[tuple[float, bytes]], out_mp4: Path, fps: int = 24) -> Path:
+def _screencast_frames_to_mp4(
+    frames: list[tuple[float, bytes]],
+    out_mp4: Path,
+    fps: int = 24,
+    end_ts: float | None = None,
+) -> Path:
     if not frames:
         raise RuntimeError("No screencast frames captured.")
     frames_dir = out_mp4.parent / "_sc_frames"
@@ -276,6 +289,8 @@ def _screencast_frames_to_mp4(frames: list[tuple[float, bytes]], out_mp4: Path, 
         fpath.write_bytes(raw)
         if idx + 1 < len(frames):
             dur = max(1.0 / 60.0, frames[idx + 1][0] - ts)
+        elif end_ts is not None:
+            dur = max(1.0 / fps, end_ts - ts)
         else:
             dur = 1.0 / fps
         list_lines.append(f"file '{fpath.as_posix()}'")
@@ -378,6 +393,7 @@ def record_scene(
         fn(sc)
         timeline.metadata["duration_s"] = round(sc.now(), 4)
         page.wait_for_timeout(200)
+        sc_end_ts = time.monotonic()
 
         if cdp is not None:
             cdp.send("Page.stopScreencast")
@@ -390,7 +406,7 @@ def record_scene(
 
     if capture_backend == "screencast":
         raw_mp4 = scene_dir / "raw.mp4"
-        _screencast_frames_to_mp4(sc_frames, raw_mp4, fps=24)
+        _screencast_frames_to_mp4(sc_frames, raw_mp4, fps=24, end_ts=sc_end_ts)
         timeline.metadata["raw_video"] = str(raw_mp4)
     elif raw_video_path is not None:
         target = scene_dir / f"raw{raw_video_path.suffix}"

@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import io
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -48,7 +52,27 @@ _PIANOSHEET_ENV_KEYS = (
     "PIANOSHEET_RESOLVED_DEVICE",
     "PIANOSHEET_GPU_NAME",
     "HF_HUB_OFFLINE",
+    "TRANSFORMERS_OFFLINE",
+    "HF_HOME",
+    "HF_MODULES_CACHE",
+    "TORCH_HOME",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
 )
+
+
+@contextlib.contextmanager
+def _saved_full_env(extra_keys: tuple[str, ...] = ("PATH", "LOCALAPPDATA")):
+    """Save and restore PIANOSHEET_*/HF_*/TORCH_*/PYTHON* plus extra env keys."""
+    keys = _PIANOSHEET_ENV_KEYS + extra_keys
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        yield
+    finally:
+        for k in keys:
+            os.environ.pop(k, None)
+            if saved[k] is not None:
+                os.environ[k] = saved[k]
 
 
 @contextlib.contextmanager
@@ -649,6 +673,215 @@ def test_track_a_cli_device_default_auto() -> str:
     return "track_a CLI --device choices=['auto', 'cuda', 'cpu'], default='auto'"
 
 
+def test_resolve_runtime_roots_writable_and_unicode() -> str:
+    from pianosheet.desktop import resolve_runtime_roots
+
+    with tempfile.TemporaryDirectory() as td:
+        portable = Path(td) / "媽媽的 鋼琴譜 PianoStudio"
+        portable.mkdir(parents=True, exist_ok=True)
+        roots = resolve_runtime_roots(portable)
+        resolved = portable.resolve()
+        assert roots.portable_root == resolved, roots
+        assert roots.app_dir == resolved / "app", roots
+        assert roots.data_dir == resolved / "Data", roots
+        assert roots.webview_dir == resolved / "WebView2", roots
+        assert roots.logs_dir == resolved / "logs", roots
+        assert roots.cache_dir == resolved / "cache", roots
+        assert roots.fallback_to_localappdata is False, roots
+    return "writable CJK/space portable root resolves Data/WebView2/logs/cache inside portable_root"
+
+
+def test_resolve_runtime_roots_readonly_fallback() -> str:
+    from pianosheet import desktop
+
+    with tempfile.TemporaryDirectory() as td:
+        portable = Path(td) / "唯讀目錄 Program Files PianoStudio"
+        portable.mkdir(parents=True, exist_ok=True)
+        fake_local = Path(td) / "使用者 LocalAppData"
+        with _saved_full_env(("LOCALAPPDATA",)):
+            os.environ["LOCALAPPDATA"] = str(fake_local)
+            with patch.object(desktop, "_is_dir_writable", return_value=False):
+                roots = desktop.resolve_runtime_roots(portable)
+        expected_base = fake_local / "PianoStudio"
+        assert roots.portable_root == portable.resolve(), roots
+        assert roots.app_dir == portable.resolve() / "app", roots
+        assert roots.data_dir == expected_base / "Data", roots
+        assert roots.webview_dir == expected_base / "WebView2", roots
+        assert roots.logs_dir == expected_base / "logs", roots
+        assert roots.cache_dir == expected_base / "cache", roots
+        assert roots.fallback_to_localappdata is True, roots
+    return "read-only portable root falls back to %LOCALAPPDATA%/PianoStudio/{Data,WebView2,logs,cache}"
+
+
+def test_configure_offline_env() -> str:
+    from pianosheet.desktop import configure_offline_env, resolve_runtime_roots
+
+    with tempfile.TemporaryDirectory() as td:
+        portable = Path(td) / "媽媽的 鋼琴譜 PianoStudio"
+        portable.mkdir(parents=True, exist_ok=True)
+        roots = resolve_runtime_roots(portable)
+        with _saved_full_env(("PATH",)):
+            configured = configure_offline_env(roots)
+            expected = {
+                "PIANOSHEET_APP_DIR": str(roots.app_dir),
+                "PIANOSHEET_DATA_DIR": str(roots.data_dir),
+                "PIANOSHEET_PYTHON_EXE": str(roots.app_dir / "runtime" / "python" / "python.exe"),
+                "PIANOSHEET_MUSESCORE_EXE": str(
+                    roots.app_dir / "runtime" / "musescore" / "bin" / "MuseScore4.exe"
+                ),
+                "PIANOSHEET_SS2_DIR": str(roots.app_dir / "models" / "sheetsage2"),
+                "PIANOSHEET_TRACK_A_MODELS_DIR": str(roots.app_dir / "models" / "track_a"),
+                "PIANOSHEET_GUIDE_DIR": str(roots.app_dir / "guide"),
+                "PIANOSHEET_FFMPEG_EXE": str(roots.app_dir / "runtime" / "ffmpeg" / "ffmpeg.exe"),
+                "HF_HOME": str(roots.app_dir / "models" / "hf_cache"),
+                "HF_MODULES_CACHE": str(roots.cache_dir / "hf_modules"),
+                "TORCH_HOME": str(roots.app_dir / "models" / "torch_cache"),
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+            }
+            for key, value in expected.items():
+                assert configured.get(key) == value, (key, configured.get(key), value)
+                assert os.environ.get(key) == value, (key, os.environ.get(key), value)
+            expected_ffmpeg_dir = str(roots.app_dir / "runtime" / "ffmpeg")
+            path_parts = os.environ.get("PATH", "").split(os.pathsep)
+            assert path_parts and path_parts[0] == expected_ffmpeg_dir, path_parts[:3]
+            assert (roots.cache_dir / "hf_modules").is_dir()
+    return "all offline env vars set, writable HF_MODULES_CACHE created, and ffmpeg prepended to PATH"
+
+
+def test_seed_sample_songs_once_and_no_reseed_after_delete() -> str:
+    from pianosheet.desktop import seed_sample_songs
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "種子 測試目錄"
+        seed_dir = base / "seed_data"
+        data_dir = base / "Data"
+
+        # Sample song + raw mp3
+        sample_report = seed_dir / "v2-track-a" / "sample-song" / "report.json"
+        sample_report.parent.mkdir(parents=True, exist_ok=True)
+        sample_report.write_text('{"song_id": "sample-song"}', encoding="utf-8")
+        sample_mp3 = seed_dir / "ui-uploads" / "sample-song.mp3"
+        sample_mp3.parent.mkdir(parents=True, exist_ok=True)
+        sample_mp3.write_bytes(b"ID3sample")
+
+        # Existing user song & upload must never be overwritten
+        seed_existing = seed_dir / "v2-track-a" / "existing-song" / "report.json"
+        seed_existing.parent.mkdir(parents=True, exist_ok=True)
+        seed_existing.write_text('{"owner": "seed"}', encoding="utf-8")
+        user_existing = data_dir / "v2-track-a" / "existing-song" / "report.json"
+        user_existing.parent.mkdir(parents=True, exist_ok=True)
+        user_existing.write_text('{"owner": "user"}', encoding="utf-8")
+
+        seed_existing_mp3 = seed_dir / "ui-uploads" / "existing.mp3"
+        seed_existing_mp3.write_bytes(b"SEED_MP3")
+        user_existing_mp3 = data_dir / "ui-uploads" / "existing.mp3"
+        user_existing_mp3.parent.mkdir(parents=True, exist_ok=True)
+        user_existing_mp3.write_bytes(b"USER_MP3")
+
+        assert seed_sample_songs(seed_dir, data_dir) is True
+        dst_report = data_dir / "v2-track-a" / "sample-song" / "report.json"
+        dst_mp3 = data_dir / "ui-uploads" / "sample-song.mp3"
+        marker = data_dir / ".seeded"
+        assert dst_report.is_file() and json.loads(dst_report.read_text(encoding="utf-8"))["song_id"] == "sample-song"
+        assert dst_mp3.is_file() and dst_mp3.read_bytes() == b"ID3sample"
+        assert marker.is_file()
+        assert json.loads(user_existing.read_text(encoding="utf-8"))["owner"] == "user"
+        assert user_existing_mp3.read_bytes() == b"USER_MP3"
+
+        # Deleting seeded song and re-calling must NOT re-copy
+        shutil.rmtree(data_dir / "v2-track-a" / "sample-song")
+        dst_mp3.unlink()
+        assert seed_sample_songs(seed_dir, data_dir) is False
+        assert not dst_report.exists()
+        assert not dst_mp3.exists()
+    return "first-run seeding copies song + raw mp3 once, respects .seeded, never overwrites user files"
+
+
+def test_single_instance_mutex_and_job_object() -> str:
+    from pianosheet.desktop import (
+        _close_win_handle,
+        acquire_single_instance_mutex,
+        create_kill_on_close_job,
+    )
+
+    mutex_name = f"Local\\PianoStudio_Selftest_{uuid.uuid4().hex}"
+    h1, acq1 = acquire_single_instance_mutex(mutex_name)
+    h2: int | None = None
+    try:
+        assert acq1 is True, (h1, acq1)
+        if sys.platform == "win32":
+            assert isinstance(h1, int) and h1 > 0, h1
+            h2, acq2 = acquire_single_instance_mutex(mutex_name)
+            assert acq2 is False, (h2, acq2)
+            assert h2 is None, h2
+    finally:
+        _close_win_handle(h2)
+        _close_win_handle(h1)
+
+    if sys.platform == "win32":
+        job = create_kill_on_close_job(assign_self=False)
+        try:
+            assert isinstance(job, int) and job > 0, job
+        finally:
+            _close_win_handle(job)
+
+        # Verify default assign_self=True succeeds in an isolated child process
+        # (closing a self-assigned KILL_ON_JOB_CLOSE job kills its process, so test in subprocess).
+        probe_code = (
+            "from pianosheet.desktop import create_kill_on_close_job\n"
+            "job = create_kill_on_close_job()\n"
+            "assert isinstance(job, int) and job > 0, job\n"
+            "print('JOB_OK')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            capture_output=True,
+            timeout=10,
+            check=False,
+            cwd=str(REPO_ROOT),
+            **subprocess_text_kwargs(),
+        )
+        assert proc.returncode == 0 and "JOB_OK" in (proc.stdout or ""), (proc.returncode, proc.stdout, proc.stderr)
+    return "mutex enforces single instance and kill-on-close Job Object returns valid handle"
+
+
+def test_desktop_headless_smoke() -> str:
+    from pianosheet import desktop
+
+    with tempfile.TemporaryDirectory() as td:
+        portable = Path(td) / "媽媽的 鋼琴譜 PianoStudio"
+        seed_report = portable / "app" / "seed_data" / "v2-track-a" / "demo" / "report.json"
+        seed_report.parent.mkdir(parents=True, exist_ok=True)
+        seed_report.write_text('{"song_id": "demo"}', encoding="utf-8")
+        seed_mp3 = portable / "app" / "seed_data" / "ui-uploads" / "demo.mp3"
+        seed_mp3.parent.mkdir(parents=True, exist_ok=True)
+        seed_mp3.write_bytes(b"ID3demo")
+
+        buf = io.StringIO()
+        with _saved_full_env(("PATH", "LOCALAPPDATA")):
+            with _clean_pianosheet_env():
+                with _forbid_torch_import():
+                    with contextlib.redirect_stdout(buf):
+                        rc = desktop.main(["--portable-root", str(portable), "--headless-smoke"])
+        assert rc == 0, (rc, buf.getvalue())
+        payload = json.loads(buf.getvalue().strip().splitlines()[-1])
+        health = payload["health"]
+        assert health.get("ok") is True, payload
+        assert health.get("offline_mode") is True, payload
+        assert (portable / "Data" / ".seeded").is_file()
+
+        port = int(payload["port"])
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                raise AssertionError(f"Server still listening on port {port} after headless smoke exit")
+        except OSError:
+            pass
+    return "headless smoke exited 0, /api/health ok+offline, seeded Data, shut down cleanly without torch"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Dev defaults when env unset", test_dev_defaults_when_env_unset),
@@ -665,6 +898,12 @@ def run_self_test() -> int:
         ("12 lyrics_worker select_device & ffmpeg_exe", test_lyrics_worker_select_device_and_ffmpeg_exe),
         ("13 youtube_dl offline error & ffmpeg_location", test_youtube_dl_offline_error_message),
         ("14 track_a CLI --device default auto", test_track_a_cli_device_default_auto),
+        ("15 resolve_runtime_roots writable & unicode", test_resolve_runtime_roots_writable_and_unicode),
+        ("16 resolve_runtime_roots read-only fallback", test_resolve_runtime_roots_readonly_fallback),
+        ("17 configure_offline_env", test_configure_offline_env),
+        ("18 seed_sample_songs once & no reseed", test_seed_sample_songs_once_and_no_reseed_after_delete),
+        ("19 single-instance mutex & Job Object", test_single_instance_mutex_and_job_object),
+        ("20 desktop headless smoke", test_desktop_headless_smoke),
     ]
     passed = 0
     for name, fn in tests:

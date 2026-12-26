@@ -75,6 +75,7 @@ def _build_isolated_env(
         "PATHEXT": ".COM;.EXE;.BAT;.CMD",
         "NUMBER_OF_PROCESSORS": os.environ.get("NUMBER_OF_PROCESSORS", "4"),
         "PROCESSOR_ARCHITECTURE": os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"),
+        "USERNAME": os.environ.get("USERNAME", "CleanRoomUser"),
         "USERPROFILE": str(user_profile),
         "HOME": str(user_profile),
         "HOMEDRIVE": drive or "C:",
@@ -763,6 +764,9 @@ tb_rep = track_b_process(
     audio_path=clip15,
     ss2_dir=work / "tb_ss2",
     out_dir=work / "tb_out",
+    vocal_octave_shift="auto",
+    no_pdf=False,
+    no_wav=False,
 )
 assert tb_rep["roundtrip"]["piano"]["ok"], tb_rep["roundtrip"]
 assert tb_rep["outputs"]["piano_pdf"]["ok"], tb_rep["outputs"]["piano_pdf"]
@@ -774,8 +778,13 @@ ta_p = track_a_process(
     title="Smoke Track A Piano GPU",
     audio_path=clip10,
     sep_mode="piano",
+    ss2_dir=None,
+    stage0_json=None,
     out_dir=work / "ta_out",
+    min_velocity=20,
     device="cuda",
+    no_pdf=False,
+    no_wav=False,
     force=True,
 )
 assert ta_p["roundtrip"]["piano"]["ok"], ta_p["roundtrip"]
@@ -789,8 +798,13 @@ ta_i = track_a_process(
     title="Smoke Track A Inst GPU",
     audio_path=clip10,
     sep_mode="instrumental",
+    ss2_dir=None,
+    stage0_json=None,
     out_dir=work / "ta_out",
+    min_velocity=20,
     device="cuda",
+    no_pdf=False,
+    no_wav=False,
     force=True,
 )
 assert ta_i["roundtrip"]["piano"]["ok"], ta_i["roundtrip"]
@@ -881,6 +895,9 @@ tb_rep = track_b_process(
     audio_path=clip15,
     ss2_dir=work / "tb_ss2",
     out_dir=work / "tb_out",
+    vocal_octave_shift="auto",
+    no_pdf=False,
+    no_wav=False,
 )
 assert tb_rep["roundtrip"]["piano"]["ok"], tb_rep["roundtrip"]
 assert tb_rep["outputs"]["piano_pdf"]["ok"], tb_rep["outputs"]["piano_pdf"]
@@ -929,10 +946,9 @@ print(json.dumps({
         _assert_proc_ok(proc, "Gate 4 CPU offline pipeline")
         res = _extract_last_json(proc.stdout)
         return (
-            "PASS",
             f"device={res['device']}, TrackB(15s)={res['tb_pdf_pages']}p/{res['tb_wav_dur']}s, "
             f"BeatThis={res['beats']}b/{res['downbeats']}db, Transkun={res['tk_notes']}n, "
-            f"MMS_FA={res['lyrics_syls']}syl({res['lyrics_device']})",
+            f"MMS_FA={res['lyrics_syls']}syl({res['lyrics_device']})"
         )
 
 

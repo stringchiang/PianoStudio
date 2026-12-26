@@ -1,0 +1,634 @@
+"""Self-tests for score_assets.py and song_pack.py (.pianosheet.zip Schema v1).
+
+Usage:
+    python -m pianosheet.selftest_pack
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+import wave
+import zipfile
+
+from pianosheet.common import APP_VERSION, PianoSheetError, subprocess_text_kwargs
+
+
+def _write_tone_wav(path: Path, freq: float = 440.0, duration_s: float = 0.25, sr: int = 16000) -> None:
+    """Write a short valid mono PCM16 WAV file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n_frames = int(duration_s * sr)
+    frames = bytearray()
+    for i in range(n_frames):
+        sample = int(8000.0 * math.sin(2.0 * math.pi * freq * (i / sr)))
+        frames.extend(struct.pack("<h", sample))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(frames))
+
+
+_MINIMAL_MUSICXML = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type><staff>1</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+""".encode("utf-8")
+
+
+def _write_fake_pdf(path: Path, tag: str = "pdf") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(f"%PDF-1.4\n%{tag}\n%%EOF\n".encode("ascii"))
+
+
+def _write_fake_mp3(path: Path, tag: str = "mp3") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + tag.encode("ascii"))
+
+
+def _write_fake_mid(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0")
+
+
+def _make_sample_lyrics(revision: int = 2, grid_source: str = "track_b") -> dict:
+    return {
+        "schema_version": 1,
+        "revision": revision,
+        "grid_source": grid_source,
+        "mode": grid_source,
+        "syllables": [
+            {
+                "id": "sy_0",
+                "line_id": "ln_0",
+                "measure_index": 0,
+                "slot_on": 0,
+                "text": "Hel",
+                "syllabic": "begin",
+                "start_s": 0.0,
+                "end_s": 0.5,
+            },
+            {
+                "id": "sy_1",
+                "line_id": "ln_0",
+                "measure_index": 0,
+                "slot_on": 4,
+                "text": f"lo{revision}",
+                "syllabic": "end",
+                "start_s": 0.5,
+                "end_s": 1.0,
+            },
+        ],
+        "cue_phrases": [
+            {
+                "line_id": "ln_0",
+                "measure_index": 0,
+                "slot_on": 0,
+                "start_s": 0.0,
+                "end_s": 1.0,
+                "text": f"Hello rev {revision}",
+            }
+        ],
+    }
+
+
+def _create_full_song_fixture(
+    results_root: Path,
+    song_id: str = "demo_song",
+    *,
+    include_track_b: bool = True,
+    include_sync_map: bool = True,
+    include_variants: bool = True,
+    include_stems: bool = True,
+    include_lyrics: bool = True,
+    lyrics_revision: int = 2,
+) -> None:
+    # Track A
+    ta_dir = results_root / "v2-track-a" / song_id
+    ta_dir.mkdir(parents=True, exist_ok=True)
+    _write_tone_wav(ta_dir / f"{song_id}.piano.wav", 440.0)
+    _write_tone_wav(ta_dir / f"{song_id}.compare.wav", 523.25)
+    (ta_dir / f"{song_id}.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
+    _write_fake_pdf(ta_dir / f"{song_id}.piano.pdf", "ta_piano")
+    _write_fake_mid(ta_dir / f"{song_id}.piano.mid")
+    if include_sync_map:
+        (ta_dir / "sync_map.json").write_text(
+            json.dumps(
+                {
+                    "bpm": 120,
+                    "bpm_raw": 120.0,
+                    "compare_shift_s": 0.0,
+                    "measures": [
+                        {
+                            "index": 0,
+                            "score_start_wn": 0.0,
+                            "score_end_wn": 1.0,
+                            "active_start_wn": 0.0,
+                            "active_end_wn": 1.0,
+                            "audio_start_s": 0.0,
+                            "audio_end_s": 2.0,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+    (ta_dir / "report.json").write_text(
+        json.dumps(
+            {
+                "title": "Demo Song",
+                "key": "C major",
+                "bpm": 120,
+                "bpm_raw": 120.0,
+                "meter": "4/4",
+                "n_measures": 1,
+                "violations": [],
+                "roundtrip": {"piano": {"ok": True}},
+                "separation": {"rms_ratio": 0.42, "mode": "piano"},
+                "grid_source": "sheetsage2",
+                "hand_split": {"lh_notes": 4, "rh_notes": 8},
+                "outputs": {"piano_pdf": {"pages": 2}, "compare_wav": {"shift_s": 0.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Track B
+    if include_track_b:
+        tb_dir = results_root / "v2-track-b" / song_id
+        tb_dir.mkdir(parents=True, exist_ok=True)
+        _write_tone_wav(tb_dir / f"{song_id}.piano.wav", 330.0)
+        _write_tone_wav(tb_dir / f"{song_id}.compare.wav", 392.0)
+        (tb_dir / f"{song_id}.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
+        (tb_dir / f"{song_id}.leadsheet.musicxml").write_bytes(_MINIMAL_MUSICXML)
+        _write_fake_pdf(tb_dir / f"{song_id}.piano.pdf", "tb_piano")
+        _write_fake_pdf(tb_dir / f"{song_id}.leadsheet.pdf", "tb_lead")
+        _write_fake_mid(tb_dir / f"{song_id}.piano.mid")
+        _write_fake_mid(tb_dir / f"{song_id}.leadsheet.mid")
+        if include_sync_map:
+            (tb_dir / "sync_map.json").write_text(
+                json.dumps(
+                    {
+                        "bpm": 120,
+                        "bpm_raw": 120.0,
+                        "compare_shift_s": 0.0,
+                        "measures": [
+                            {
+                                "index": 0,
+                                "score_start_wn": 0.0,
+                                "score_end_wn": 1.0,
+                                "active_start_wn": 0.0,
+                                "active_end_wn": 1.0,
+                                "audio_start_s": 0.0,
+                                "audio_end_s": 2.0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        (tb_dir / "report.json").write_text(
+            json.dumps(
+                {
+                    "title": "Demo Song",
+                    "key": "C major",
+                    "bpm": 120,
+                    "bpm_raw": 120.0,
+                    "meter": "4/4",
+                    "n_measures": 1,
+                    "violations": [{"code": "v1"}],
+                    "roundtrip": {"leadsheet": {"ok": True}, "piano": {"ok": True}},
+                    "vocal_octave_shift": -1,
+                    "n_slash_chords": 3,
+                    "sections": ["Verse", "Chorus"],
+                    "outputs": {
+                        "piano_pdf": {"pages": 3},
+                        "leadsheet_pdf": {"pages": 1},
+                        "compare_wav": {"shift_s": 0.0},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Variants
+    if include_variants:
+        vkey = "solo_novice__C__f0"
+        vdir = results_root / "v2-variants" / song_id / vkey
+        vdir.mkdir(parents=True, exist_ok=True)
+        _write_tone_wav(vdir / f"{song_id}.piano.wav", 493.88)
+        _write_tone_wav(vdir / f"{song_id}.compare.wav", 587.33)
+        (vdir / f"{song_id}.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
+        _write_fake_pdf(vdir / f"{song_id}.piano.pdf", "var_piano")
+        _write_fake_mid(vdir / f"{song_id}.piano.mid")
+        (vdir / "sync_map.json").write_text(
+            json.dumps(
+                {
+                    "bpm": 110,
+                    "bpm_raw": 110.0,
+                    "compare_shift_s": 0.0,
+                    "measures": [
+                        {
+                            "index": 0,
+                            "score_start_wn": 0.0,
+                            "score_end_wn": 1.0,
+                            "active_start_wn": 0.0,
+                            "active_end_wn": 1.0,
+                            "audio_start_s": 0.0,
+                            "audio_end_s": 2.2,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (vdir / "report.json").write_text(
+            json.dumps(
+                {
+                    "profile": "solo_novice",
+                    "key_mode": "C",
+                    "fingering": False,
+                    "key": "C major",
+                    "original_key": "G major",
+                    "transpose_semitones": 5,
+                    "meter": "4/4",
+                    "bpm": 110,
+                    "solo_source": "track_b_vocal",
+                    "notes_lh": 2,
+                    "notes_rh": 4,
+                    "violations": [],
+                    "roundtrip": {"piano": {"ok": True}},
+                    "outputs": {
+                        "piano_pdf": {"pages": 1},
+                        "compare_wav": {"skipped": False},
+                    },
+                    "aliased_track_a": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Stems
+    if include_stems:
+        stems_dir = results_root / "v2-track-a" / song_id / "stems"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        _write_fake_mp3(stems_dir / "vocals.mp3", "vocals")
+        _write_fake_mp3(stems_dir / "piano.mp3", "piano")
+        _write_fake_mp3(stems_dir / "band.mp3", "band")
+        _write_fake_mp3(stems_dir / "no_piano.mp3", "no_piano")
+        _write_fake_mp3(stems_dir / "no_vocals.mp3", "no_vocals")
+        (stems_dir / "stems.json").write_text(
+            json.dumps({"mode": "piano+band", "duration_s": 12.5, "has_band": True}),
+            encoding="utf-8",
+        )
+
+    # Lyrics + revision-matched / stale PDFs
+    if include_lyrics:
+        lyr_dir = results_root / "v2-lyrics" / song_id
+        pdf_cache = lyr_dir / "pdf_cache"
+        pdf_cache.mkdir(parents=True, exist_ok=True)
+        (lyr_dir / "lyrics.json").write_text(
+            json.dumps(_make_sample_lyrics(revision=lyrics_revision, grid_source="track_b"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        _write_fake_pdf(pdf_cache / f"a_piano_r{lyrics_revision}_l1.pdf", "a_lyr_current")
+        _write_fake_pdf(pdf_cache / f"b_piano_r{max(0, lyrics_revision - 1)}_l1.pdf", "b_lyr_stale")
+        _write_fake_pdf(pdf_cache / f"variant_solo_novice__C__f0_r{lyrics_revision}_l1.pdf", "v_lyr_current")
+
+
+class SongPackTests(unittest.TestCase):
+    def test_export_schema_v1_and_relative_paths(self) -> None:
+        from pianosheet.song_pack import SCHEMA_VERSION, export_song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "demo_song")
+            res = export_song_pack("demo_song", root, audio_bitrate="160k")
+            zip_path = Path(res["zip_path"])
+            self.assertTrue(zip_path.is_file())
+            self.assertFalse(res["cache_hit"])
+
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("manifest.json", names)
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+
+                # Top-level contract
+                self.assertEqual(manifest["schema_version"], SCHEMA_VERSION)
+                self.assertEqual(manifest["schema_version"], 1)
+                self.assertEqual(manifest["app_version"], APP_VERSION)
+                self.assertTrue(manifest["exported_at"])
+                self.assertGreater(manifest["assets_total_bytes"], 0)
+
+                song = manifest["song"]
+                self.assertEqual(song["song_id"], "demo_song")
+                self.assertEqual(song["title"], "Demo Song")
+                self.assertTrue(song["has_track_a"])
+                self.assertTrue(song["has_track_b"])
+                self.assertTrue(song["has_lyrics"])
+                self.assertEqual(song["lyrics_revision"], 2)
+                self.assertEqual(song["lyrics_grid_source"], "track_b")
+                self.assertEqual(song["lyrics_file"], "lyrics/lyrics.json")
+                self.assertIn("lyrics/lyrics.json", names)
+
+                # Track A metadata parity
+                ta = song["track_a"]
+                self.assertEqual(ta["rms_ratio"], 0.42)
+                self.assertEqual(ta["sep_mode"], "piano")
+                self.assertEqual(ta["grid_source"], "sheetsage2")
+                self.assertEqual(ta["notes_lh"], 4)
+                self.assertEqual(ta["notes_rh"], 8)
+                self.assertEqual(ta["pdf_pages"], 2)
+                self.assertTrue(ta["roundtrip_ok"])
+                self.assertIn("piano_wav", ta["files"])
+                self.assertIn("compare_wav", ta["files"])
+                self.assertIn("sync_map", ta["files"])
+
+                # Track B metadata parity
+                tb = song["track_b"]
+                self.assertEqual(tb["violations_count"], 1)
+                self.assertEqual(tb["vocal_octave_shift"], -1)
+                self.assertEqual(tb["n_slash_chords"], 3)
+                self.assertEqual(tb["sections"], ["Verse", "Chorus"])
+                self.assertEqual(tb["pdf_pages"], 3)
+                self.assertEqual(tb["leadsheet_pages"], 1)
+                self.assertTrue(tb["roundtrip_ok"])
+
+                # Variant metadata parity
+                vkey = "solo_novice__C__f0"
+                self.assertIn(vkey, song["variants"])
+                ve = song["variants"][vkey]
+                self.assertEqual(ve["profile"], "solo_novice")
+                self.assertEqual(ve["original_key"], "G major")
+                self.assertEqual(ve["transpose_semitones"], 5)
+                self.assertEqual(ve["solo_source"], "track_b_vocal")
+                self.assertEqual(ve["compare_skipped"], False)
+                self.assertEqual(ve["aliased_track_a"], False)
+
+                # Stems policy: excludes no_piano / no_vocals
+                stems = song["stems"]
+                self.assertEqual(stems["mode"], "piano+band")
+                self.assertEqual(stems["duration_s"], 12.5)
+                self.assertTrue(stems["has_band"])
+                self.assertEqual(set(stems["files"].keys()), {"vocals", "piano", "band"})
+                for forbidden in ("stems/no_piano.mp3", "stems/no_vocals.mp3"):
+                    self.assertNotIn(forbidden, names)
+
+                # All referenced paths are safe relative paths and exist in zip
+                for name in names:
+                    self.assertNotIn(":", name)
+                    self.assertNotIn("\\", name)
+                    self.assertFalse(name.startswith("/"))
+                    self.assertNotIn("..", name.split("/"))
+
+                def check_files_dict(files_dict: dict[str, str]) -> None:
+                    for rel in files_dict.values():
+                        self.assertIn(rel, names)
+                        self.assertNotIn(":", rel)
+                        self.assertNotIn("\\", rel)
+                        self.assertFalse(rel.startswith("/"))
+                        self.assertNotIn("..", rel.split("/"))
+
+                check_files_dict(ta["files"])
+                check_files_dict(tb["files"])
+                check_files_dict(ve["files"])
+                check_files_dict(stems["files"])
+
+    def test_synthesize_sync_map_when_missing(self) -> None:
+        from pianosheet.song_pack import export_song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "nosync", include_sync_map=False)
+            res = export_song_pack("nosync", root)
+            with zipfile.ZipFile(res["zip_path"], "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("track_a/sync_map.json", names)
+                self.assertIn("track_b/sync_map.json", names)
+                sm_a = json.loads(zf.read("track_a/sync_map.json").decode("utf-8"))
+                sm_b = json.loads(zf.read("track_b/sync_map.json").decode("utf-8"))
+                self.assertGreaterEqual(len(sm_a.get("measures", [])), 1)
+                self.assertGreaterEqual(len(sm_b.get("measures", [])), 1)
+
+    def test_shared_lyrics_injection_byte_identical_and_revision_pdf(self) -> None:
+        from pianosheet.score_assets import inject_lyrics_for_score
+        from pianosheet.song_pack import export_song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "lyr_song", lyrics_revision=2)
+            res = export_song_pack("lyr_song", root)
+            expected_ta = inject_lyrics_for_score(
+                _MINIMAL_MUSICXML,
+                "track-a",
+                "lyr_song.piano.musicxml",
+                "lyr_song",
+                root,
+            )
+            self.assertIsNotNone(expected_ta)
+            with zipfile.ZipFile(res["zip_path"], "r") as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                song = manifest["song"]
+                actual_ta = zf.read("track_a/piano_lyrics.musicxml")
+                self.assertEqual(actual_ta, expected_ta)
+                text_ta = actual_ta.decode("utf-8")
+                self.assertTrue("<lyric" in text_ta or "Hello2" in text_ta)
+
+                # Revision-matched PDFs included, stale r1 excluded
+                self.assertEqual(song["track_a"]["files"].get("piano_pdf_lyrics"), "track_a/piano_lyrics.pdf")
+                self.assertIn("track_a/piano_lyrics.pdf", zf.namelist())
+                self.assertNotIn("piano_pdf_lyrics", song["track_b"]["files"])
+                self.assertNotIn("track_b/piano_lyrics.pdf", zf.namelist())
+                vkey = "solo_novice__C__f0"
+                self.assertEqual(
+                    song["variants"][vkey]["files"].get("piano_pdf_lyrics"),
+                    f"variants/{vkey}/piano_lyrics.pdf",
+                )
+                self.assertIn(f"variants/{vkey}/piano_lyrics.pdf", zf.namelist())
+
+    def test_compare_mp3_uses_joint_stereo_0(self) -> None:
+        from pianosheet.song_pack import export_song_pack
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            recorded_cmds.append(list(cmd))
+            out_path = Path(cmd[-1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"ID3FAKE")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(
+                root,
+                "mp3_flags",
+                include_track_b=False,
+                include_variants=False,
+                include_stems=False,
+                include_lyrics=False,
+            )
+            with mock.patch("pianosheet.song_pack.subprocess.run", side_effect=fake_run):
+                export_song_pack("mp3_flags", root, audio_bitrate="160k")
+
+        compare_cmds = [c for c in recorded_cmds if "compare" in c[-1]]
+        piano_cmds = [c for c in recorded_cmds if "piano" in c[-1]]
+        self.assertGreaterEqual(len(compare_cmds), 1)
+        self.assertGreaterEqual(len(piano_cmds), 1)
+        for cmd in compare_cmds:
+            self.assertIn("-codec:a", cmd)
+            self.assertIn("libmp3lame", cmd)
+            self.assertIn("-b:a", cmd)
+            self.assertIn("160k", cmd)
+            idx = cmd.index("-joint_stereo")
+            self.assertEqual(cmd[idx + 1], "0")
+
+    def test_fingerprint_cache_hit_and_invalidation(self) -> None:
+        from pianosheet import song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "cache_song", lyrics_revision=1)
+
+            r1 = song_pack.export_song_pack("cache_song", root)
+            self.assertFalse(r1["cache_hit"])
+
+            r2 = song_pack.export_song_pack("cache_song", root)
+            self.assertTrue(r2["cache_hit"])
+            self.assertEqual(r1["fingerprint"], r2["fingerprint"])
+
+            # Delete variant dir -> invalidates fingerprint & rebuilds without variant
+            import shutil
+
+            shutil.rmtree(root / "v2-variants" / "cache_song" / "solo_novice__C__f0")
+            r3 = song_pack.export_song_pack("cache_song", root)
+            self.assertFalse(r3["cache_hit"])
+            self.assertNotEqual(r2["fingerprint"], r3["fingerprint"])
+            with zipfile.ZipFile(r3["zip_path"], "r") as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["song"]["variants"], {})
+
+            # Bump lyrics.json revision -> invalidates fingerprint & updates injected files
+            time.sleep(0.02)
+            lyr_path = root / "v2-lyrics" / "cache_song" / "lyrics.json"
+            lyr_path.write_text(
+                json.dumps(_make_sample_lyrics(revision=2, grid_source="track_b"), ensure_ascii=False),
+                encoding="utf-8",
+            )
+            _write_fake_pdf(
+                root / "v2-lyrics" / "cache_song" / "pdf_cache" / "a_piano_r2_l1.pdf",
+                "a_lyr_r2",
+            )
+            r4 = song_pack.export_song_pack("cache_song", root)
+            self.assertFalse(r4["cache_hit"])
+            self.assertNotEqual(r3["fingerprint"], r4["fingerprint"])
+            with zipfile.ZipFile(r4["zip_path"], "r") as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["song"]["lyrics_revision"], 2)
+                self.assertIn("Hello2", zf.read("track_a/piano_lyrics.musicxml").decode("utf-8"))
+                self.assertIn("track_a/piano_lyrics.pdf", zf.namelist())
+
+            # Change APP_VERSION -> invalidates cache
+            with mock.patch.object(song_pack, "APP_VERSION", "9.9.9"):
+                r5 = song_pack.export_song_pack("cache_song", root)
+                self.assertFalse(r5["cache_hit"])
+                self.assertNotEqual(r4["fingerprint"], r5["fingerprint"])
+
+    def test_song_pack_has_zero_werkzeug_import(self) -> None:
+        code = (
+            "import sys; "
+            "import pianosheet.song_pack; "
+            "bad = [m for m in ('werkzeug', 'pianosheet.ui') if m in sys.modules]; "
+            "assert not bad, f'Forbidden imports loaded: {bad}'; "
+            "print('OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            check=False,
+            **subprocess_text_kwargs(),
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr} stdout={proc.stdout}")
+        self.assertIn("OK", proc.stdout)
+
+    def test_missing_optional_parts_and_no_tracks_error(self) -> None:
+        from pianosheet.song_pack import export_song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(
+                root,
+                "only_a",
+                include_track_b=False,
+                include_variants=False,
+                include_stems=False,
+                include_lyrics=False,
+            )
+            res = export_song_pack("only_a", root)
+            with zipfile.ZipFile(res["zip_path"], "r") as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                song = manifest["song"]
+                self.assertTrue(song["has_track_a"])
+                self.assertFalse(song["has_track_b"])
+                self.assertFalse(song["has_lyrics"])
+                self.assertIsNone(song["track_b"])
+                self.assertIsNone(song["stems"])
+                self.assertIsNone(song["lyrics_file"])
+                self.assertEqual(song["variants"], {})
+
+            with self.assertRaises(PianoSheetError):
+                export_song_pack("does_not_exist", root)
+
+    def test_atomic_output_leaves_no_tmp(self) -> None:
+        from pianosheet.song_pack import export_song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(
+                root,
+                "atomic_song",
+                include_track_b=False,
+                include_variants=False,
+                include_stems=False,
+                include_lyrics=False,
+            )
+            export_song_pack("atomic_song", root)
+            packs_dir = root / "v2-packs"
+            leftover = [
+                p.name
+                for p in packs_dir.iterdir()
+                if p.name.endswith(".tmp.zip") or p.name.endswith(".tmp.meta.json") or ".tmp" in p.name
+            ]
+            self.assertEqual(leftover, [])
+
+
+def run_self_test() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(SongPackTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_self_test())

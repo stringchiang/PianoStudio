@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+
+APP_VERSION: str = "2.0.0"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MUSESCORE_EXE = Path(r"C:\Program Files\MuseScore 4\bin\MuseScore4.exe")
@@ -11,6 +17,171 @@ SS2_SNAPSHOT_DIR = REPO_ROOT / "Datasets" / "sheetsage2" / "SheetSage2"
 TRACK_A_VENV_PYTHON = REPO_ROOT / ".venv-track-a" / "Scripts" / "python.exe"
 TRACK_A_MODELS_DIR = REPO_ROOT / "Datasets" / "track-a-models"
 LYRICS_VENV_PYTHON = REPO_ROOT / ".venv-lyrics" / "Scripts" / "python.exe"
+
+
+def _env_path(var_name: str, default: Path) -> Path:
+    val = os.environ.get(var_name, "").strip()
+    return Path(val) if val else default
+
+
+def get_app_dir() -> Path:
+    """Return the application root directory (env PIANOSHEET_APP_DIR else REPO_ROOT)."""
+    return _env_path("PIANOSHEET_APP_DIR", REPO_ROOT)
+
+
+def get_data_dir() -> Path:
+    """Return the writable data directory (env PIANOSHEET_DATA_DIR else REPO_ROOT/results)."""
+    return _env_path("PIANOSHEET_DATA_DIR", REPO_ROOT / "results")
+
+
+def get_guide_dir() -> Path:
+    """Return the guide assets directory (env PIANOSHEET_GUIDE_DIR else REPO_ROOT/Docs/guide)."""
+    return _env_path("PIANOSHEET_GUIDE_DIR", REPO_ROOT / "Docs" / "guide")
+
+
+def get_python_exe(role: str) -> Path:
+    """Return the worker Python executable for the given role."""
+    role_map = {
+        "track_a": TRACK_A_VENV_PYTHON,
+        "sheetsage2": SS2_VENV_PYTHON,
+        "lyrics": LYRICS_VENV_PYTHON,
+    }
+    if role not in role_map:
+        raise ValueError(f"Unknown python role {role!r}; expected one of {tuple(role_map)}")
+    return _env_path("PIANOSHEET_PYTHON_EXE", role_map[role])
+
+
+def get_musescore_exe() -> Path:
+    """Return the MuseScore 4 executable path."""
+    return _env_path("PIANOSHEET_MUSESCORE_EXE", MUSESCORE_EXE)
+
+
+def get_ss2_snapshot_dir() -> Path:
+    """Return the SheetSage2 model snapshot directory."""
+    return _env_path("PIANOSHEET_SS2_DIR", SS2_SNAPSHOT_DIR)
+
+
+def get_track_a_models_dir() -> Path:
+    """Return the Track A models directory."""
+    return _env_path("PIANOSHEET_TRACK_A_MODELS_DIR", TRACK_A_MODELS_DIR)
+
+
+def get_ffmpeg_exe() -> str:
+    """Return ffmpeg command or bundled executable path."""
+    env_val = os.environ.get("PIANOSHEET_FFMPEG_EXE", "").strip()
+    if env_val:
+        return env_val
+    bundled = get_app_dir() / "runtime" / "ffmpeg" / "ffmpeg.exe"
+    if bundled.is_file():
+        return str(bundled)
+    return "ffmpeg"
+
+
+def subprocess_windowless_kwargs() -> dict[str, int]:
+    """Return subprocess kwargs suppressing Windows console windows."""
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def subprocess_text_kwargs() -> dict[str, object]:
+    """Return UTF-8 text decoding and windowless kwargs for subprocess.run."""
+    return {"encoding": "utf-8", "errors": "replace", **subprocess_windowless_kwargs()}
+
+
+def detect_torch_device(requested: str = "auto", torch_mod=None) -> str:
+    """Resolve 'cuda' or 'cpu' safely with cached-env fast path and CUDA smoke check."""
+    req = (requested or "auto").strip().lower()
+    if req == "cpu":
+        return "cpu"
+    if req == "auto" and torch_mod is None:
+        cached = os.environ.get("PIANOSHEET_RESOLVED_DEVICE", "").strip().lower()
+        if cached in ("cuda", "cpu"):
+            return cached
+    if torch_mod is None:
+        try:
+            import torch as torch_mod  # type: ignore[no-redef]
+        except Exception as exc:
+            print(f"[warn] torch unavailable ({exc}); falling back to cpu", file=sys.stderr)
+            return "cpu"
+    try:
+        if torch_mod.cuda.is_available():
+            torch_mod.zeros(1, device="cuda")
+            return "cuda"
+    except Exception as exc:
+        print(f"[warn] CUDA smoke check failed ({exc}); falling back to cpu", file=sys.stderr)
+    return "cpu"
+
+
+def probe_hardware_subprocess(python_exe: Path | None = None, timeout_s: int = 20) -> dict[str, object]:
+    """Probe CUDA availability and GPU name in a short-lived child process."""
+    exe = str(python_exe) if python_exe is not None else sys.executable
+    offline_mode = os.environ.get("HF_HUB_OFFLINE", "").strip() == "1"
+    probe_code = (
+        "import json\n"
+        "dev, name = 'cpu', None\n"
+        "try:\n"
+        "    import torch\n"
+        "    if torch.cuda.is_available():\n"
+        "        torch.zeros(1, device='cuda')\n"
+        "        dev = 'cuda'\n"
+        "        name = torch.cuda.get_device_name(0)\n"
+        "except Exception:\n"
+        "    dev, name = 'cpu', None\n"
+        "print(json.dumps({'device': dev, 'gpu_name': name}))\n"
+    )
+    device = "cpu"
+    gpu_name: str | None = None
+    try:
+        proc = subprocess.run(
+            [exe, "-c", probe_code],
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+            **subprocess_text_kwargs(),
+        )
+        raw_out = (proc.stdout or "").strip()
+        if proc.returncode == 0 and raw_out:
+            payload = None
+            try:
+                payload = json.loads(raw_out)
+            except json.JSONDecodeError:
+                for line in reversed(raw_out.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{") and line.endswith("}"):
+                        payload = json.loads(line)
+                        break
+            if isinstance(payload, dict) and payload.get("device") == "cuda":
+                device = "cuda"
+                raw_name = payload.get("gpu_name")
+                gpu_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
+    except Exception:
+        device = "cpu"
+        gpu_name = None
+    return {"device": device, "gpu_name": gpu_name, "offline_mode": offline_mode}
+
+
+def get_hardware_info(torch_mod=None) -> dict[str, object]:
+    """Return resolved hardware/offline info, reading cached env vars without importing torch."""
+    offline_mode = os.environ.get("HF_HUB_OFFLINE", "").strip() == "1"
+    if torch_mod is None:
+        cached = os.environ.get("PIANOSHEET_RESOLVED_DEVICE", "").strip().lower()
+        if cached in ("cuda", "cpu"):
+            raw_name = os.environ.get("PIANOSHEET_GPU_NAME", "").strip()
+            gpu_name = raw_name if (cached == "cuda" and raw_name) else None
+            return {"device": cached, "gpu_name": gpu_name, "offline_mode": offline_mode}
+    device = detect_torch_device("auto", torch_mod=torch_mod)
+    gpu_name: str | None = None
+    if device == "cuda":
+        mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+        if mod is not None:
+            try:
+                name = mod.cuda.get_device_name(0)
+                if isinstance(name, str) and name.strip():
+                    gpu_name = name
+            except Exception:
+                gpu_name = None
+    return {"device": device, "gpu_name": gpu_name, "offline_mode": offline_mode}
 
 SLOTS_PER_BEAT = 4  # 16th-note grid: 4 slots = 1 quarter-note beat
 VOCAL_OCTAVE_AUTO_THRESHOLD = 71  # Median MIDI > B4 (71) -> shift down 1 octave (-12)

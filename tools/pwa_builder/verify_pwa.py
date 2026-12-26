@@ -211,7 +211,7 @@ def _verify_wav_mp3_alignment(song_id: str, results_root: Path, zip_path: Path, 
         names = set(zf.namelist())
         song = manifest.get("song") or {}
         track_a = song.get("track_a") or {}
-        mp3_entry = track_a.get("piano_mp3") or track_a.get("audio_mp3")
+        mp3_entry = (track_a.get("files") or {}).get("piano_wav") or track_a.get("piano_mp3") or track_a.get("audio_mp3")
         if not mp3_entry or mp3_entry not in names:
             for cand in ("track_a/piano.mp3", "stems/piano.mp3"):
                 if cand in names:

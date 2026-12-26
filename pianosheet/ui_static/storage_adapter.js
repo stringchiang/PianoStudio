@@ -10,9 +10,10 @@
   var _dbPromise = null;
   var _activeBlobUrls = [];
   var _activeBlobUrlSet = new Set();
+  var _activateSeq = 0;
 
   function isOfflinePwa() {
-    return Boolean(root && (root.PIANO_OFFLINE_PWA === true || root.PIANOSTUDIO_OFFLINE_PWA === true));
+    return Boolean(root && root.PIANOSTUDIO_OFFLINE_PWA === true);
   }
 
   function isStandaloneMode() {
@@ -46,6 +47,7 @@
     if (songId.indexOf("\0") !== -1) return false;
     if (songId.indexOf("/") !== -1 || songId.indexOf("\\") !== -1) return false;
     if (songId.indexOf("..") !== -1) return false;
+    if (songId.indexOf("::") !== -1) return false;
     for (var i = 0; i < songId.length; i++) {
       var code = songId.charCodeAt(i);
       if (code < 32 || code === 127) return false;
@@ -323,6 +325,7 @@
   }
 
   function revokeActiveSongAssets() {
+    _activateSeq += 1;
     for (var i = 0; i < _activeBlobUrls.length; i++) {
       var u = _activeBlobUrls[i];
       if (_activeBlobUrlSet.has(u)) {
@@ -349,6 +352,7 @@
     if (!song || !isOfflinePwa()) {
       return Promise.resolve(song);
     }
+    var seq = _activateSeq;
     var songId = song.song_id;
     var paths = _collectDeclaredPaths(song);
     var seen = new Set();
@@ -377,6 +381,18 @@
       });
 
       return Promise.all(promises).then(function () {
+        if (seq !== _activateSeq) {
+          for (var j = 0; j < created.length; j++) {
+            try {
+              if (root && root.URL && root.URL.revokeObjectURL) {
+                root.URL.revokeObjectURL(created[j]);
+              }
+            } catch (_err) {
+              // Ignore revoke errors
+            }
+          }
+          return null;
+        }
         _activeBlobUrls = created;
         _activeBlobUrlSet = new Set(created);
         return buildOfflineSongObject(song, function (rel) {
@@ -426,18 +442,42 @@
       });
     }
     return _openDb().then(function (db) {
-      var tx = db.transaction([STORE_SONGS, STORE_ASSETS], "readonly");
-      return _reqToPromise(tx.objectStore(STORE_SONGS).get(songId)).then(function (song) {
-        if (!song || !song.lyrics_file) return null;
-        return _reqToPromise(tx.objectStore(STORE_ASSETS).get(_assetKey(songId, song.lyrics_file)));
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction([STORE_SONGS, STORE_ASSETS], "readonly");
+        var settled = false;
+        var fail = function (err) {
+          if (settled) return;
+          settled = true;
+          reject(err || new Error("讀取離線歌詞失敗。"));
+        };
+        tx.onerror = function () { fail(tx.error); };
+        tx.onabort = function () { fail(tx.error); };
+        var songReq = tx.objectStore(STORE_SONGS).get(songId);
+        songReq.onerror = function () { fail(songReq.error); };
+        songReq.onsuccess = function () {
+          var song = songReq.result;
+          if (!song || !song.lyrics_file) {
+            if (!settled) {
+              settled = true;
+              resolve(null);
+            }
+            return;
+          }
+          var assetReq = tx.objectStore(STORE_ASSETS).get(_assetKey(songId, song.lyrics_file));
+          assetReq.onerror = function () { fail(assetReq.error); };
+          assetReq.onsuccess = function () {
+            if (!settled) {
+              settled = true;
+              resolve(assetReq.result || null);
+            }
+          };
+        };
       });
     }).then(function (blob) {
       if (!blob) return null;
       return blob.text().then(function (txt) {
         return JSON.parse(txt);
       });
-    }).catch(function () {
-      return null;
     });
   }
 

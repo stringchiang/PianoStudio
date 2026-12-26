@@ -255,6 +255,7 @@
   let activeAudioMode = "piano"; // "piano" | "compare" | "stems"
   let audioCtx = null;
   const stemBufferCache = {}; // songId -> { vocals, piano, band, blobUrls, ownedBlobUrls, media, duration }
+  let stemCacheGen = 0;
   let stemSources = null;
   let stemGains = null;
   let stemMediaActive = null; // { vocals?, piano?, band? } -> { el, src, gain } when speed !== 1.0
@@ -333,6 +334,7 @@
     return songs.find((s) => s.song_id === activeSongId) || null;
   }
   function disposeStemBufferCache(songId) {
+    stemCacheGen += 1;
     if (!songId) return;
     const cached = stemBufferCache[songId];
     if (!cached) return;
@@ -718,7 +720,9 @@
       return rawSong;
     }
     const activated = await window.PianoStorage.activateSongAssets(rawSong);
-    activeSongObj = activated;
+    if (activated && rawSong.song_id === activeSongId) {
+      activeSongObj = activated;
+    }
     return activated;
   }
 
@@ -755,6 +759,7 @@
         }
         const rawActive = songs.find((s) => s.song_id === activeSongId) || null;
         if (OFFLINE_PWA) {
+          stopAllPlayback(false);
           disposeStemBufferCache(activeSongId);
           await activateSongForPlayback(rawActive);
         } else {
@@ -1099,14 +1104,18 @@
 
   async function ensureStemBuffers(song) {
     if (!song?.stems?.urls) return null;
-    if (stemBufferCache[song.song_id]) return stemBufferCache[song.song_id];
+    const reqSongId = song.song_id;
+    const reqGen = stemCacheGen;
+    if (stemBufferCache[reqSongId]) return stemBufferCache[reqSongId];
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
     }
     if (audioCtx.state === "suspended") await audioCtx.resume();
+    if (reqSongId !== activeSongId || reqGen !== stemCacheGen) return null;
     stemLoading = true;
     if (stemStatus) stemStatus.textContent = "載入分軌中...";
+    const ownedCreatedUrls = [];
     try {
       const urls = song.stems.urls;
       const keys = ["vocals", "piano", ...(urls.band ? ["band"] : [])];
@@ -1123,13 +1132,21 @@
             blobUrls[k] = urls[k];
             ownsAllBlobUrls = false;
           } else {
-            blobUrls[k] = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
+            const objUrl = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
+            blobUrls[k] = objUrl;
+            ownedCreatedUrls.push(objUrl);
           }
           const audioBuf = await audioCtx.decodeAudioData(buf);
           loaded[k] = audioBuf;
           if (audioBuf.duration > maxDur) maxDur = audioBuf.duration;
         })
       );
+      if (reqSongId !== activeSongId || reqGen !== stemCacheGen) {
+        for (const u of ownedCreatedUrls) {
+          try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+        }
+        return null;
+      }
       const entry = {
         vocals: loaded.vocals || null,
         piano: loaded.piano || null,
@@ -1139,14 +1156,21 @@
         media: null,
         duration: maxDur || song.stems.duration_s || 0,
       };
-      stemBufferCache[song.song_id] = entry;
+      stemBufferCache[reqSongId] = entry;
       if (stemStatus) stemStatus.textContent = "";
       return entry;
     } catch (err) {
-      if (stemStatus) stemStatus.textContent = `分軌載入失敗：${err.message}`;
+      for (const u of ownedCreatedUrls) {
+        try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+      }
+      if (reqSongId === activeSongId && reqGen === stemCacheGen && stemStatus) {
+        stemStatus.textContent = `分軌載入失敗：${err.message}`;
+      }
       return null;
     } finally {
-      stemLoading = false;
+      if (reqGen === stemCacheGen) {
+        stemLoading = false;
+      }
     }
   }
 
@@ -1927,9 +1951,15 @@
   profilePills?.querySelectorAll(".vp-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const song = getActiveSong();
-      if (!song || btn.disabled) return;
+      if (!song || btn.disabled || btn.classList.contains("is-unbundled")) return;
       activeProfile = btn.dataset.profile;
-      activeFingering = activeProfile !== "original";
+      if (OFFLINE_PWA && activeProfile !== "original") {
+        const hasF1 = Boolean(song.variants?.[makeVariantKey(activeProfile, activeKeyMode, true)]);
+        const hasF0 = Boolean(song.variants?.[makeVariantKey(activeProfile, activeKeyMode, false)]);
+        activeFingering = hasF1 ? true : hasF0 ? false : true;
+      } else {
+        activeFingering = activeProfile !== "original";
+      }
       activeViewKey = song.has_track_a ? "a_piano" : "variant_solo";
       persistSongPrefs(song.song_id);
       renderVariantToolbar(song);
@@ -1939,7 +1969,7 @@
   document.querySelectorAll(".vk-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const song = getActiveSong();
-      if (!song) return;
+      if (!song || btn.disabled || btn.classList.contains("is-unbundled")) return;
       activeKeyMode = btn.dataset.key;
       if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
       persistSongPrefs(song.song_id);
@@ -1956,6 +1986,18 @@
     ensureAndRenderVariant(song);
   });
 
+  function hasBundledVariant(variants, profile, keyMode) {
+    if (profile === "original" && keyMode === "original") return true;
+    if (!variants) return false;
+    if (profile === "original") {
+      return Boolean(variants[makeVariantKey(profile, keyMode, false)]);
+    }
+    return Boolean(
+      variants[makeVariantKey(profile, keyMode, true)] ||
+      variants[makeVariantKey(profile, keyMode, false)]
+    );
+  }
+
   function renderVariantToolbar(song) {
     if (!variantToolbar) return;
     const show = activeViewKey === "a_piano" || activeViewKey === "variant_solo" || (!song.has_track_a && song.has_track_b);
@@ -1969,13 +2011,11 @@
     profilePills.querySelectorAll(".vp-btn").forEach((btn) => {
       const p = btn.dataset.profile;
       const missingA = !song.has_track_a && needsA.has(p);
-      const testVkey = makeVariantKey(p, activeKeyMode, p !== "original");
       const unbundled =
         OFFLINE_PWA &&
         !missingA &&
-        testVkey !== "original__original__f0" &&
-        !song.variants?.[testVkey];
-      btn.disabled = missingA;
+        !hasBundledVariant(song.variants, p, activeKeyMode);
+      btn.disabled = missingA || unbundled;
       btn.classList.toggle("is-unbundled", unbundled);
       btn.title = missingA
         ? "此曲目尚無 Track A 原曲鋼琴分析"
@@ -1991,6 +2031,7 @@
         OFFLINE_PWA &&
         testVkey !== "original__original__f0" &&
         !song.variants?.[testVkey];
+      btn.disabled = unbundled;
       btn.classList.toggle("is-unbundled", unbundled);
       btn.title = unbundled ? "此難度未包含在曲包中" : "";
       btn.classList.toggle("active", k === activeKeyMode);

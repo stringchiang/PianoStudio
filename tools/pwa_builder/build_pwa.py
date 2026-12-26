@@ -71,8 +71,9 @@ SW_REGISTER_SNIPPET = """  <script>
       }
 
       let refreshing = false;
+      const hadController = Boolean(navigator.serviceWorker.controller);
       navigator.serviceWorker.addEventListener("controllerchange", function () {
-        if (refreshing) return;
+        if (!hadController || refreshing) return;
         refreshing = true;
         window.location.reload();
       });

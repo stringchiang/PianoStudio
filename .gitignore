@@ -36,3 +36,7 @@ Docs/guide/*.pdf
 Docs/guide/*.srt
 Docs/guide/subtitles/
 Docs/guide/PianoStudio-User-Guide.html
+
+# Windows portable desktop packaging outputs
+dist/
+tools/windows_pkg/build/

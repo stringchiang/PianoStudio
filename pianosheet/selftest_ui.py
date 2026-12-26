@@ -75,6 +75,11 @@ def _test_1_static_assets() -> str:
         assert r_css.status_code == 200 and b"--primary" in r_css.data
         assert r_js.status_code == 200 and b"/api/convert" in r_js.data
         assert b"pianosheet_last_song_id" in r_js.data
+        assert b"pianosheet_zoom" in r_js.data
+        assert b"pianosheet_split_top" in r_js.data
+        assert b"pianosheet_auto_scroll" in r_js.data
+        assert b"pianosheet_transport_prefs" in r_js.data
+        assert b"pianosheet_song_prefs" in r_js.data
     return "HTML/CSS/JS 200 OK"
 
 

@@ -131,6 +131,14 @@
   let pianoBarLabelMode = "solfege"; // "solfege" | "note" | "fingering" | "none"
   let pianoLabelMode = "solfege"; // "solfege" | "note" | "none"
   let songHeaderCollapsed = false;
+  let zoomPct = 95;
+  let splitTopPct = 50;
+  let autoScrollEnabled = true;
+  let preferredTransportSource = "stems"; // "stems" | "piano"
+  let savedStemGains = { v: 100, p: 0, b: 100 };
+  let songPrefsMap = {};
+  let preferredViewKey = null;
+  let hydratedSongId = null;
   try {
     const savedTheme = localStorage.getItem("pianosheet_sheet_theme");
     if (savedTheme === "dark" || savedTheme === "light") sheetTheme = savedTheme;
@@ -145,6 +153,51 @@
     songHeaderCollapsed = localStorage.getItem("pianosheet_header_collapsed") === "1";
     const savedSongId = localStorage.getItem("pianosheet_last_song_id");
     if (savedSongId) activeSongId = savedSongId;
+    const savedZoom = Number(localStorage.getItem("pianosheet_zoom"));
+    if (Number.isFinite(savedZoom) && savedZoom >= 65 && savedZoom <= 130) {
+      zoomPct = Math.round(savedZoom);
+    }
+    const savedSplit = Number(localStorage.getItem("pianosheet_split_top"));
+    if (Number.isFinite(savedSplit) && savedSplit >= 22 && savedSplit <= 78) {
+      splitTopPct = savedSplit;
+    }
+    const savedAutoScroll = localStorage.getItem("pianosheet_auto_scroll");
+    if (savedAutoScroll === "0" || savedAutoScroll === "1") {
+      autoScrollEnabled = savedAutoScroll === "1";
+    }
+    const rawTransport = localStorage.getItem("pianosheet_transport_prefs");
+    if (rawTransport) {
+      try {
+        const tp = JSON.parse(rawTransport);
+        if (tp && typeof tp === "object") {
+          if (tp.source === "stems" || tp.source === "piano") preferredTransportSource = tp.source;
+          const clampGain = (val, fb) => {
+            const n = Number(val);
+            return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : fb;
+          };
+          savedStemGains = {
+            v: clampGain(tp.v, savedStemGains.v),
+            p: clampGain(tp.p, savedStemGains.p),
+            b: clampGain(tp.b, savedStemGains.b),
+          };
+        }
+      } catch {
+        /* ignore invalid transport prefs */
+      }
+    }
+    const rawSongPrefs = localStorage.getItem("pianosheet_song_prefs");
+    if (rawSongPrefs) {
+      try {
+        const sp = JSON.parse(rawSongPrefs);
+        if (sp && typeof sp === "object" && !Array.isArray(sp)) songPrefsMap = sp;
+      } catch {
+        /* ignore invalid song prefs */
+      }
+    }
+    const savedViewKey = localStorage.getItem("pianosheet_last_view_key");
+    if (["a_piano", "variant_solo", "b_piano", "b_leadsheet"].includes(savedViewKey)) {
+      preferredViewKey = savedViewKey;
+    }
   } catch {
     /* ignore storage errors */
   }
@@ -159,6 +212,13 @@
   if (pianoRangeSelect) pianoRangeSelect.value = pianoRangeMode;
   if (pianoBarLabelSelect) pianoBarLabelSelect.value = pianoBarLabelMode;
   if (pianoLabelSelect) pianoLabelSelect.value = pianoLabelMode;
+  if (zoomSlider) zoomSlider.value = String(zoomPct);
+  if (zoomVal) zoomVal.textContent = `${zoomPct}%`;
+  if (autoScrollCheck) autoScrollCheck.checked = autoScrollEnabled;
+  if (stageWorkspace) stageWorkspace.style.setProperty("--split-top", `${splitTopPct.toFixed(1)}%`);
+  if (sliderVocals) sliderVocals.value = String(savedStemGains.v);
+  if (sliderPiano) sliderPiano.value = String(savedStemGains.p);
+  if (sliderBand) sliderBand.value = String(savedStemGains.b);
   let pendingOsmdXml = null;
   let osmdRenderedKey = "";
   let pendingDeleteId = null;
@@ -218,6 +278,80 @@
       else localStorage.removeItem("pianosheet_last_song_id");
     } catch {
       /* ignore */
+    }
+  }
+  function persistTransportPrefs() {
+    savedStemGains = {
+      v: Number(sliderVocals?.value ?? savedStemGains.v),
+      p: Number(sliderPiano?.value ?? savedStemGains.p),
+      b: Number(sliderBand?.value ?? savedStemGains.b),
+    };
+    try {
+      localStorage.setItem(
+        "pianosheet_transport_prefs",
+        JSON.stringify({ source: preferredTransportSource, ...savedStemGains })
+      );
+    } catch {
+      /* ignore */
+    }
+  }
+  function persistSongPrefs(songId) {
+    if (!songId) return;
+    songPrefsMap[songId] = {
+      viewKey: activeViewKey,
+      profile: activeProfile,
+      keyMode: activeKeyMode,
+      fingering: Boolean(activeFingering),
+    };
+    if (["a_piano", "variant_solo", "b_piano", "b_leadsheet"].includes(activeViewKey)) {
+      preferredViewKey = activeViewKey;
+    }
+    try {
+      localStorage.setItem("pianosheet_song_prefs", JSON.stringify(songPrefsMap));
+      if (preferredViewKey) localStorage.setItem("pianosheet_last_view_key", preferredViewKey);
+    } catch {
+      /* ignore */
+    }
+  }
+  function removeSongPrefs(songId) {
+    if (!songId || !(songId in songPrefsMap)) return;
+    delete songPrefsMap[songId];
+    try {
+      localStorage.setItem("pianosheet_song_prefs", JSON.stringify(songPrefsMap));
+    } catch {
+      /* ignore */
+    }
+  }
+  function hydrateSongPrefs(song) {
+    hydratedSongId = song ? song.song_id : null;
+    activeProfile = "original";
+    activeKeyMode = "original";
+    activeFingering = false;
+    activeViewKey = null;
+    if (!song) return;
+
+    const validProfiles = new Set(["original", "accomp_novice", "accomp_beginner", "solo_novice", "solo_beginner"]);
+    const validViewKeys = new Set(["a_piano", "variant_solo", "b_piano", "b_leadsheet"]);
+    const saved = songPrefsMap[song.song_id];
+    let restoredExistingVariant = false;
+    if (saved && typeof saved === "object" && validProfiles.has(saved.profile)) {
+      const km = saved.keyMode === "c_am" ? "c_am" : "original";
+      const fg = Boolean(saved.fingering);
+      const vkey = makeVariantKey(saved.profile, km, fg);
+      if (vkey === "original__original__f0" || Boolean(song.variants?.[vkey])) {
+        activeProfile = saved.profile;
+        activeKeyMode = km;
+        activeFingering = fg;
+        restoredExistingVariant = vkey !== "original__original__f0";
+      }
+    }
+    const candidateView = saved?.viewKey || preferredViewKey;
+    if (validViewKeys.has(candidateView)) {
+      if (candidateView === "variant_solo" && !song.track_a && song.track_b && !restoredExistingVariant) {
+        activeViewKey = "b_piano";
+      } else {
+        activeViewKey = candidateView;
+      }
     }
   }
   function getSpeed() {
@@ -473,11 +607,17 @@
       songCount.textContent = String(songs.length);
       if (!songs.length) {
         activeSongId = null;
+        hydratedSongId = null;
         persistLastSongId(null);
         drawerUpload?.classList.remove("hidden");
-      } else if (!songs.some((s) => s.song_id === activeSongId)) {
-        activeSongId = songs[0].song_id;
-        persistLastSongId(activeSongId);
+      } else {
+        if (!songs.some((s) => s.song_id === activeSongId)) {
+          activeSongId = songs[0].song_id;
+          persistLastSongId(activeSongId);
+        }
+        if (activeSongId !== hydratedSongId) {
+          hydrateSongPrefs(getActiveSong());
+        }
       }
       renderSongStrip();
       renderViewer();
@@ -515,12 +655,9 @@
         stopAllPlayback(true);
         activeSongId = btn.dataset.id;
         persistLastSongId(activeSongId);
-        activeViewKey = null;
-        activeProfile = "original";
-        activeKeyMode = "original";
-        activeFingering = false;
         const picked = getActiveSong();
-        transportSource = picked?.stems ? "stems" : "piano";
+        hydrateSongPrefs(picked);
+        transportSource = preferredTransportSource === "stems" && picked?.stems ? "stems" : "piano";
         if (stemExtractMsg) stemExtractMsg.classList.add("hidden");
         closeDrawers();
         renderSongStrip();
@@ -554,7 +691,11 @@
       if (!resp.ok) {
         alert(data.error || `刪除失敗 (HTTP ${resp.status})`);
       } else {
-        if (activeSongId === idToDelete) stopAllPlayback(true);
+        if (activeSongId === idToDelete) {
+          stopAllPlayback(true);
+          hydratedSongId = null;
+        }
+        removeSongPrefs(idToDelete);
         delete stemBufferCache[idToDelete];
         await loadSongs();
       }
@@ -947,7 +1088,13 @@
     }
   });
 
-  [sliderVocals, sliderPiano, sliderBand].forEach((sl) => sl?.addEventListener("input", applyStemGains));
+  [sliderVocals, sliderPiano, sliderBand].forEach((sl) =>
+    sl?.addEventListener("input", () => {
+      applyStemGains();
+      highlightPresetButtons();
+      persistTransportPrefs();
+    })
+  );
 
   function highlightPresetButtons() {
     stemPresets?.querySelectorAll("button").forEach((btn) => {
@@ -996,6 +1143,8 @@
         const wasPlaying = isCurrentlyPlaying();
         stopStemNodes(false);
         transportSource = "piano";
+        preferredTransportSource = "piano";
+        persistTransportPrefs();
         highlightPresetButtons();
         if (wasPlaying) playActiveTransport();
       } else {
@@ -1005,6 +1154,8 @@
         applyStemGains();
         const switchingFromPiano = transportSource !== "stems";
         transportSource = "stems";
+        preferredTransportSource = "stems";
+        persistTransportPrefs();
         highlightPresetButtons();
         if (switchingFromPiano && !audioPiano.paused) {
           audioPiano.pause();
@@ -1230,6 +1381,7 @@
       const rect = stageWorkspace.getBoundingClientRect();
       if (rect.height <= 0) return;
       const pct = Math.max(22, Math.min(78, ((e.clientY - rect.top) / rect.height) * 100));
+      splitTopPct = pct;
       stageWorkspace.style.setProperty("--split-top", `${pct.toFixed(1)}%`);
     };
     const onUp = () => {
@@ -1239,6 +1391,7 @@
       document.body.style.cursor = "";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      try { localStorage.setItem("pianosheet_split_top", splitTopPct.toFixed(1)); } catch { /* ignore */ }
       pianoRoll?.resize();
     };
     stageSplitter.addEventListener("pointerdown", (e) => {
@@ -1263,7 +1416,16 @@
   });
   applyStageLayout(stageLayout);
 
-  zoomSlider.addEventListener("input", () => { zoomVal.textContent = `${zoomSlider.value}%`; });
+  autoScrollCheck?.addEventListener("change", () => {
+    autoScrollEnabled = Boolean(autoScrollCheck.checked);
+    try { localStorage.setItem("pianosheet_auto_scroll", autoScrollEnabled ? "1" : "0"); } catch { /* ignore */ }
+  });
+
+  zoomSlider.addEventListener("input", () => {
+    zoomPct = Number(zoomSlider.value);
+    zoomVal.textContent = `${zoomPct}%`;
+    try { localStorage.setItem("pianosheet_zoom", String(zoomPct)); } catch { /* ignore */ }
+  });
   zoomSlider.addEventListener("change", () => {
     if (!osmd || !currentXmlKey || stageLayout === "piano") return;
     osmd.zoom = Number(zoomSlider.value) / 100.0;
@@ -1383,6 +1545,7 @@
       activeProfile = btn.dataset.profile;
       activeFingering = activeProfile !== "original";
       activeViewKey = song.has_track_a ? "a_piano" : "variant_solo";
+      persistSongPrefs(song.song_id);
       renderVariantToolbar(song);
       ensureAndRenderVariant(song);
     });
@@ -1393,6 +1556,7 @@
       if (!song) return;
       activeKeyMode = btn.dataset.key;
       if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
+      persistSongPrefs(song.song_id);
       renderVariantToolbar(song);
       ensureAndRenderVariant(song);
     });
@@ -1402,6 +1566,7 @@
     if (!song) return;
     activeFingering = fingeringCheck.checked;
     if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
+    persistSongPrefs(song.song_id);
     ensureAndRenderVariant(song);
   });
 
@@ -1592,6 +1757,7 @@
     viewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeViewKey = btn.dataset.view;
+        persistSongPrefs(song.song_id);
         if (activeViewKey === "variant_solo") {
           renderVariantToolbar(song);
           ensureAndRenderVariant(song);
@@ -1612,7 +1778,13 @@
     const info = useVariant ? song.variants[vkey] : isA ? song.track_a : song.track_b;
     const urls = info?.urls || {};
     const isTransposed = Boolean(useVariant && info.transpose_semitones);
-    if (isTransposed && transportSource === "stems") {
+    const canUseStems = Boolean(song.stems?.urls) && !isTransposed;
+    if (!canUseStems && transportSource === "stems") {
+      if (stemPlaying) stopStemNodes(false);
+      transportSource = "piano";
+    } else if (canUseStems && preferredTransportSource === "stems" && !isCurrentlyPlaying()) {
+      transportSource = "stems";
+    } else if (preferredTransportSource === "piano" && !isCurrentlyPlaying()) {
       transportSource = "piano";
     }
 

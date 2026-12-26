@@ -113,7 +113,7 @@ def detect_torch_device(requested: str = "auto", torch_mod=None) -> str:
     return "cpu"
 
 
-def probe_hardware_subprocess(python_exe: Path | None = None, timeout_s: int = 20) -> dict[str, object]:
+def probe_hardware_subprocess(python_exe: Path | None = None, timeout_s: int = 45) -> dict[str, object]:
     """Probe CUDA availability and GPU name in a short-lived child process."""
     exe = str(python_exe) if python_exe is not None else sys.executable
     offline_mode = os.environ.get("HF_HUB_OFFLINE", "").strip() == "1"
@@ -141,7 +141,20 @@ def probe_hardware_subprocess(python_exe: Path | None = None, timeout_s: int = 2
             **subprocess_text_kwargs(),
         )
         raw_out = (proc.stdout or "").strip()
-        if proc.returncode == 0 and raw_out:
+        if proc.returncode != 0:
+            err_lines = (proc.stderr or "").strip().splitlines()
+            detail = err_lines[-1][:200] if err_lines else ""
+            suffix = f" ({detail})" if detail else ""
+            print(
+                f"[warn] hardware probe failed: exit code {proc.returncode}{suffix}; falling back to cpu",
+                file=sys.stderr,
+            )
+        elif not raw_out:
+            print(
+                "[warn] hardware probe failed: empty output; falling back to cpu",
+                file=sys.stderr,
+            )
+        else:
             payload = None
             try:
                 payload = json.loads(raw_out)
@@ -149,13 +162,39 @@ def probe_hardware_subprocess(python_exe: Path | None = None, timeout_s: int = 2
                 for line in reversed(raw_out.splitlines()):
                     line = line.strip()
                     if line.startswith("{") and line.endswith("}"):
-                        payload = json.loads(line)
-                        break
-            if isinstance(payload, dict) and payload.get("device") == "cuda":
+                        try:
+                            payload = json.loads(line)
+                            break
+                        except json.JSONDecodeError:
+                            continue
+            if not isinstance(payload, dict):
+                print(
+                    "[warn] hardware probe failed: could not parse JSON output; falling back to cpu",
+                    file=sys.stderr,
+                )
+            elif payload.get("device") == "cuda":
                 device = "cuda"
                 raw_name = payload.get("gpu_name")
                 gpu_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
-    except Exception:
+    except subprocess.TimeoutExpired:
+        print(
+            f"[warn] hardware probe failed: timed out after {timeout_s}s; falling back to cpu",
+            file=sys.stderr,
+        )
+        device = "cpu"
+        gpu_name = None
+    except FileNotFoundError:
+        print(
+            f"[warn] hardware probe failed: executable not found ({exe}); falling back to cpu",
+            file=sys.stderr,
+        )
+        device = "cpu"
+        gpu_name = None
+    except Exception as exc:
+        print(
+            f"[warn] hardware probe failed: {type(exc).__name__}: {exc}; falling back to cpu",
+            file=sys.stderr,
+        )
         device = "cpu"
         gpu_name = None
     return {"device": device, "gpu_name": gpu_name, "offline_mode": offline_mode}

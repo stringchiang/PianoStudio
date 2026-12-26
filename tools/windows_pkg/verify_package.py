@@ -952,6 +952,38 @@ print(json.dumps({
         )
 
 
+def _build_bare_desktop_env(iso_tmp: Path) -> dict[str, str]:
+    """Build a bare double-click OS env with isolated user dirs and offline flags only."""
+    user_profile = iso_tmp / "user"
+    local_appdata = iso_tmp / "localappdata"
+    appdata = iso_tmp / "appdata"
+    temp_dir = iso_tmp / "temp"
+    for d in (user_profile, local_appdata, appdata, temp_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    sys_root = r"C:\Windows"
+    drive, home_path = os.path.splitdrive(str(user_profile))
+    return {
+        "SYSTEMROOT": sys_root,
+        "SYSTEMDRIVE": "C:",
+        "WINDIR": sys_root,
+        "COMSPEC": os.path.join(sys_root, "System32", "cmd.exe"),
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+        "USERNAME": os.environ.get("USERNAME", "CleanRoomUser"),
+        "PATH": os.pathsep.join([os.path.join(sys_root, "System32"), sys_root]),
+        "USERPROFILE": str(user_profile),
+        "HOME": str(user_profile),
+        "HOMEDRIVE": drive or "C:",
+        "HOMEPATH": home_path or str(user_profile),
+        "LOCALAPPDATA": str(local_appdata),
+        "APPDATA": str(appdata),
+        "TEMP": str(temp_dir),
+        "TMP": str(temp_dir),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+    }
+
+
 def gate5_live_gui_check(pkg_dir: Path) -> str:
     """Gate 5: Launch PianoStudio.exe, verify no console + single-instance Mutex + clean WM_CLOSE teardown."""
     exe_path = pkg_dir / "PianoStudio.exe"
@@ -968,7 +1000,7 @@ def gate5_live_gui_check(pkg_dir: Path) -> str:
     log_tail = ""
     try:
         with tempfile.TemporaryDirectory(prefix="ps_v5_") as td:
-            env = _build_isolated_env(pkg_dir, Path(td))
+            env = _build_bare_desktop_env(Path(td))
             launcher1 = subprocess.Popen(
                 [str(exe_path)],
                 cwd=str(pkg_dir),

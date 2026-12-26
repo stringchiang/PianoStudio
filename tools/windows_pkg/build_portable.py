@@ -885,6 +885,7 @@ def stage_launcher_and_redist(dist_root: Path) -> None:
     subprocess.run(
         [
             str(CSC_EXE),
+            "/codepage:65001",
             "/target:winexe",
             f"/win32icon:{ico_path}",
             "/reference:System.Windows.Forms.dll",

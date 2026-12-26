@@ -2084,7 +2084,7 @@
     },
   });
 
-  async function checkHealth(allowRetry = true) {
+  async function checkHealth(retriesLeft = 10) {
     if (!hwBadge) return;
     try {
       const resp = await fetch("/api/health");
@@ -2092,8 +2092,8 @@
       const data = await resp.json();
       if (data.device === "probing") {
         hwBadge.classList.add("hidden");
-        if (allowRetry) {
-          setTimeout(() => checkHealth(false), 3000);
+        if (retriesLeft > 0) {
+          setTimeout(() => checkHealth(retriesLeft - 1), 3000);
         }
         return;
       }
@@ -2123,5 +2123,5 @@
   refreshBtn?.addEventListener("click", loadSongs);
   loadSongs();
   pollJobs();
-  checkHealth(true);
+  checkHealth(10);
 })();

@@ -229,17 +229,52 @@ def test_probe_hardware_subprocess_and_get_hardware_info() -> str:
             res = probe_hardware_subprocess()
             assert res == {"device": "cuda", "gpu_name": "Test GPU", "offline_mode": True}, res
             kwargs = mock_run.call_args.kwargs
+            assert kwargs.get("timeout") == 45, kwargs
             assert kwargs.get("encoding") == "utf-8", kwargs
             assert kwargs.get("errors") == "replace", kwargs
             if sys.platform == "win32":
                 assert kwargs.get("creationflags") == subprocess.CREATE_NO_WINDOW, kwargs
 
-        with patch(
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf), patch(
             "pianosheet.common.subprocess.run",
             side_effect=subprocess.TimeoutExpired(cmd="python.exe", timeout=1),
         ):
             res_to = probe_hardware_subprocess(timeout_s=1)
             assert res_to == {"device": "cpu", "gpu_name": None, "offline_mode": True}, res_to
+        assert "[warn] hardware probe failed:" in err_buf.getvalue()
+        assert "timed out after 1s" in err_buf.getvalue()
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf), patch(
+            "pianosheet.common.subprocess.run",
+            side_effect=FileNotFoundError("no such python"),
+        ):
+            res_missing = probe_hardware_subprocess(python_exe=Path("missing_python.exe"))
+            assert res_missing == {"device": "cpu", "gpu_name": None, "offline_mode": True}, res_missing
+        assert "[warn] hardware probe failed: executable not found" in err_buf.getvalue()
+
+        err_buf = io.StringIO()
+        bad_exit = subprocess.CompletedProcess(
+            args=["python.exe", "-c", "..."], returncode=1, stdout="", stderr="boom\n"
+        )
+        with contextlib.redirect_stderr(err_buf), patch(
+            "pianosheet.common.subprocess.run", return_value=bad_exit
+        ):
+            res_rc = probe_hardware_subprocess()
+            assert res_rc == {"device": "cpu", "gpu_name": None, "offline_mode": True}, res_rc
+        assert "exit code 1 (boom)" in err_buf.getvalue()
+
+        err_buf = io.StringIO()
+        bad_json = subprocess.CompletedProcess(
+            args=["python.exe", "-c", "..."], returncode=0, stdout="not-json", stderr=""
+        )
+        with contextlib.redirect_stderr(err_buf), patch(
+            "pianosheet.common.subprocess.run", return_value=bad_json
+        ):
+            res_json = probe_hardware_subprocess()
+            assert res_json == {"device": "cpu", "gpu_name": None, "offline_mode": True}, res_json
+        assert "could not parse JSON" in err_buf.getvalue()
 
     with _clean_pianosheet_env(
         {

@@ -333,14 +333,35 @@ def verify_piano_sample_bank(
             errors.append(f"{label}: empty MP3 slice")
             continue
 
-        is_id3 = slice_data.startswith(b"ID3")
-        is_frame_sync = (
-            len(slice_data) >= 2
-            and slice_data[0] == 0xFF
-            and (slice_data[1] & 0xE0) == 0xE0
-        )
-        if not (is_id3 or is_frame_sync):
-            errors.append(f"{label}: slice does not start with valid MP3 bytes")
+        frame_pos = 0
+        if slice_data.startswith(b"ID3"):
+            if len(slice_data) < 10:
+                errors.append(f"{label}: truncated ID3v2 header")
+                continue
+            tag_size = (
+                ((slice_data[6] & 0x7F) << 21)
+                | ((slice_data[7] & 0x7F) << 14)
+                | ((slice_data[8] & 0x7F) << 7)
+                | (slice_data[9] & 0x7F)
+            )
+            frame_pos = 10 + tag_size
+        has_valid_mpeg_frame = False
+        if frame_pos + 4 <= len(slice_data):
+            b0, b1, b2 = slice_data[frame_pos], slice_data[frame_pos + 1], slice_data[frame_pos + 2]
+            mpeg_ver = (b1 >> 3) & 0x03
+            layer = (b1 >> 1) & 0x03
+            bitrate_idx = (b2 >> 4) & 0x0F
+            sr_idx = (b2 >> 2) & 0x03
+            has_valid_mpeg_frame = (
+                b0 == 0xFF
+                and (b1 & 0xE0) == 0xE0
+                and mpeg_ver != 1
+                and layer != 0
+                and bitrate_idx not in (0, 15)
+                and sr_idx != 3
+            )
+        if not has_valid_mpeg_frame:
+            errors.append(f"{label}: slice lacks valid MPEG audio frame header after ID3 tag")
 
     if bank_data is not None and not errors and expected_offset != bin_size:
         errors.append(f"Bank trailing bytes: covered {expected_offset} of {bin_size} bytes")

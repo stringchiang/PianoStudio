@@ -386,7 +386,10 @@ def _has_cuda_gpu(pkg_dir: Path) -> tuple[bool, str | None]:
         )
         proc = _run_pkg_python(pkg_dir, env, code, timeout_s=60)
         if proc.returncode != 0:
-            return False, None
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise AssertionError(
+                f"CUDA GPU probe subprocess failed (rc={proc.returncode}): {err_tail}"
+            )
         info = _extract_last_json(proc.stdout)
         return info.get("device") == "cuda", info.get("gpu_name")  # type: ignore[return-value]
 

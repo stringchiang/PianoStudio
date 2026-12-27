@@ -211,7 +211,7 @@ def compute_build_hash(files: Iterable[Path], out_dir: Path) -> str:
     return hasher.hexdigest()[:8]
 
 
-def build_pwa(out_dir: Path) -> str:
+def build_pwa(out_dir: Path, *, force: bool = False) -> str:
     """Build the pure static PWA shell into out_dir and return the generated cache name."""
     if not UI_STATIC_DIR.is_dir():
         raise FileNotFoundError(f"UI static directory not found: {UI_STATIC_DIR}")
@@ -221,6 +221,12 @@ def build_pwa(out_dir: Path) -> str:
         raise FileNotFoundError(f"SW template not found: {SW_TEMPLATE_SRC}")
 
     if out_dir.exists():
+        has_entries = any(out_dir.iterdir())
+        looks_like_pwa = (out_dir / "sw.js").is_file() and (out_dir / "manifest.webmanifest").is_file()
+        if has_entries and not looks_like_pwa and not force:
+            raise RuntimeError(
+                f"Refusing to delete non-empty non-PWA directory: {out_dir} (pass --force to override)"
+            )
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -334,6 +340,8 @@ def verify_dist(out_dir: Path) -> list[str]:
                 got_midis = [n.get("midi") for n in notes if isinstance(n, dict)]
                 if got_midis != expected_midis:
                     errors.append(f"Sample manifest anchor MIDIs mismatch: got {got_midis}")
+                bank_bytes = sample_bank_path.read_bytes()
+                expected_off = 0
                 for idx, n in enumerate(notes):
                     if not isinstance(n, dict):
                         errors.append(f"Sample manifest note[{idx}] is not an object")
@@ -350,6 +358,40 @@ def verify_dist(out_dir: Path) -> list[str]:
                         errors.append(
                             f"Sample manifest note[{idx}] slice out of bounds: offset={off}, length={length}, bin_size={bin_size}"
                         )
+                        continue
+                    if off != expected_off:
+                        errors.append(
+                            f"Sample manifest note[{idx}] non-contiguous/overlapping slice: expected offset={expected_off}, got {off}"
+                        )
+                    expected_off = off + length
+                    sl = bank_bytes[off : off + length]
+                    fpos = 0
+                    if sl.startswith(b"ID3"):
+                        if len(sl) < 10:
+                            errors.append(f"Sample manifest note[{idx}] truncated ID3v2 header")
+                            continue
+                        tsize = (
+                            ((sl[6] & 0x7F) << 21)
+                            | ((sl[7] & 0x7F) << 14)
+                            | ((sl[8] & 0x7F) << 7)
+                            | (sl[9] & 0x7F)
+                        )
+                        fpos = 10 + tsize
+                    valid_frame = False
+                    if fpos + 4 <= len(sl):
+                        b0, b1, b2 = sl[fpos], sl[fpos + 1], sl[fpos + 2]
+                        valid_frame = (
+                            b0 == 0xFF
+                            and (b1 & 0xE0) == 0xE0
+                            and ((b1 >> 3) & 0x03) != 1
+                            and ((b1 >> 1) & 0x03) != 0
+                            and ((b2 >> 4) & 0x0F) not in (0, 15)
+                            and ((b2 >> 2) & 0x03) != 3
+                        )
+                    if not valid_frame:
+                        errors.append(f"Sample manifest note[{idx}] lacks valid MPEG audio frame header")
+                if not errors and expected_off != bin_size:
+                    errors.append(f"Sample bank trailing/uncovered bytes: covered {expected_off} of {bin_size}")
 
     # 2. Scan ALL .html, .js, .css, .webmanifest files for forbidden /static/ references
     for path in all_files:
@@ -426,6 +468,12 @@ def verify_dist(out_dir: Path) -> list[str]:
         else:
             if not re.fullmatch(r"pianostudio-pwa-[0-9a-f]{8}", cache_name):
                 errors.append(f"Unexpected CACHE_NAME format: {cache_name!r}")
+            else:
+                expected_cache = f"pianostudio-pwa-{compute_build_hash(all_files, out_dir)}"
+                if cache_name != expected_cache:
+                    errors.append(
+                        f"sw.js CACHE_NAME hash mismatch: sw.js has {cache_name!r}, disk content hashes to {expected_cache!r}"
+                    )
             if "./" not in precache_urls:
                 errors.append("sw.js PRECACHE_URLS must include './'")
             if "./sw.js" in precache_urls:

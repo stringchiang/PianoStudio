@@ -1685,6 +1685,74 @@ def _test_20_lan_share_modal_and_routes() -> str:
     return "LAN QR share modal, topbar pill & API route wiring markers PASS"
 
 
+def _test_21_practice_tools_wiring() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        try:
+            c = Client(app, Response)
+
+            r_js = c.get("/static/practice_tools.js")
+            assert r_js.status_code == 200, f"Expected 200 for practice_tools.js, got {r_js.status_code}"
+            pt_js = r_js.data.decode("utf-8")
+            assert "PianoPractice" in pt_js
+            assert "/static/" not in pt_js, "Forbidden '/static/' literal in practice_tools.js"
+
+            html = c.get("/").data.decode("utf-8")
+            for marker in (
+                "osmd-stage-inner",
+                "practice-ab-overlay",
+                "practice-countin-overlay",
+                "practice-bar",
+                "practice-countin-btn",
+                "practice-ab-a-btn",
+                "practice-ab-b-btn",
+                "practice-ab-toggle-btn",
+                "practice-ab-clear-btn",
+                "practice-ab-label",
+                "practice-sections-bar",
+                "stand-focus-btn",
+                "stand-focus-bar",
+                "stand-focus-play-btn",
+                "stand-focus-stop-btn",
+                "stand-focus-speed-select",
+                "stand-focus-countin-btn",
+                "stand-focus-ab-toggle-btn",
+                "stand-section-select",
+                "stand-focus-exit-btn",
+            ):
+                assert marker in html, f"index.html missing practice marker: {marker}"
+
+            idx_pt = html.find("/static/practice_tools.js")
+            idx_app = html.find("/static/app.js")
+            assert 0 <= idx_pt < idx_app, "practice_tools.js must be loaded before app.js"
+
+            # Verify #practice-ab-overlay is inside #osmd-stage-inner and NOT inside #osmd-container
+            inner_start = html.find('id="osmd-stage-inner"')
+            container_start = html.find('id="osmd-container"')
+            overlay_start = html.find('id="practice-ab-overlay"')
+            assert 0 <= inner_start < container_start < overlay_start, (
+                "#practice-ab-overlay must be a sibling AFTER #osmd-container inside #osmd-stage-inner"
+            )
+            container_close = html.find("</div>", container_start)
+            assert container_close != -1 and container_close < overlay_start, (
+                "#practice-ab-overlay must NOT be nested inside #osmd-container"
+            )
+
+            css = c.get("/static/style.css").data.decode("utf-8")
+            for marker in ("stand-focus-mode", "#stand-focus-bar", ".practice-ab-overlay", "pointer-events: none"):
+                assert marker in css, f"style.css missing practice selector: {marker}"
+            assert "/static/" not in css, "Forbidden '/static/' literal in style.css"
+        finally:
+            if hasattr(app, "close_lan_share"):
+                app.close_lan_share()
+
+    return "practice_tools.js 200 OK, dark-mode-safe overlay, practice bar & stand focus CSS PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1707,6 +1775,7 @@ def run_self_test() -> int:
         ("18 Song rename, lock & sort stability", _test_18_song_rename_lock_and_sort_stability),
         ("19 Library search & rename UI markers", _test_19_library_search_and_rename_ui_markers),
         ("20 LAN QR share modal & routes", _test_20_lan_share_modal_and_routes),
+        ("21 Practice tools wiring", _test_21_practice_tools_wiring),
     ]
     passed = 0
     for name, fn in tests:

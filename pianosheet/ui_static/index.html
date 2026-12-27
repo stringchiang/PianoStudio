@@ -377,7 +377,43 @@
             <span id="val-band" class="muted small">100%</span>
           </label>
         </div>
+
+        <!-- Practice Tools Bar: Count-in, A-B Loop, Sections, Stand Focus -->
+        <div id="practice-bar" class="practice-bar">
+          <div class="practice-group">
+            <button id="practice-countin-btn" type="button" class="vp-btn" title="播放前數一小節預備拍 (C)" aria-pressed="false">🥁 預備拍</button>
+          </div>
+          <div class="practice-group practice-ab-group">
+            <button id="practice-ab-a-btn" type="button" class="vp-btn" title="設循環起點 A ([)">A</button>
+            <button id="practice-ab-b-btn" type="button" class="vp-btn" title="設循環終點 B (])">B</button>
+            <button id="practice-ab-toggle-btn" type="button" class="vp-btn" title="啟用或暫停 A–B 循環 (L)" disabled>🔁</button>
+            <button id="practice-ab-clear-btn" type="button" class="vp-btn" title="清除 A–B 循環" disabled>✕</button>
+            <span id="practice-ab-label" class="practice-ab-label muted small"></span>
+          </div>
+          <div id="practice-sections-bar" class="practice-sections-bar" aria-label="段落快速跳轉"></div>
+          <div class="practice-group practice-focus-group">
+            <button id="stand-focus-btn" type="button" class="btn btn-ghost small" title="譜架專注模式 (F)">🎼 譜架專注</button>
+          </div>
+        </div>
       </section>
+
+      <!-- Minimal Floating Control Bar for Stand Focus Mode -->
+      <div id="stand-focus-bar" class="stand-focus-bar hidden" role="toolbar" aria-label="譜架專注控制列">
+        <button id="stand-focus-play-btn" type="button" class="btn btn-primary small">▶/⏸</button>
+        <button id="stand-focus-stop-btn" type="button" class="btn btn-ghost small">⏹</button>
+        <select id="stand-focus-speed-select" class="compact-select" aria-label="播放速度">
+          <option value="0.6">0.6x</option>
+          <option value="0.75">0.75x</option>
+          <option value="0.85">0.85x</option>
+          <option value="1" selected>1.0x</option>
+        </select>
+        <button id="stand-focus-countin-btn" type="button" class="vp-btn" aria-pressed="false" title="預備拍">🥁</button>
+        <button id="stand-focus-ab-toggle-btn" type="button" class="vp-btn" disabled title="切換 A–B 循環">🔁</button>
+        <select id="stand-section-select" class="compact-select" aria-label="段落跳轉">
+          <option value="">段落跳轉…</option>
+        </select>
+        <button id="stand-focus-exit-btn" type="button" class="btn btn-ghost small">✕ 退出專注</button>
+      </div>
 
       <!-- Sheet Controls Bar -->
       <div class="preview-mode-bar">
@@ -447,7 +483,10 @@
         <div id="sheet-pane" class="sheet-pane">
           <div id="osmd-wrap" class="osmd-wrap sheet-light">
             <div id="osmd-status" class="osmd-status hidden"></div>
-            <div id="osmd-container"></div>
+            <div id="osmd-stage-inner" class="osmd-stage-inner">
+              <div id="osmd-container"></div>
+              <div id="practice-ab-overlay" class="practice-ab-overlay" aria-hidden="true"></div>
+            </div>
           </div>
           <div id="pdf-wrap" class="pdf-wrap hidden">
             <iframe id="pdf-frame" title="PDF 樂譜預覽"></iframe>
@@ -576,11 +615,15 @@
   <!-- Non-blocking Lyrics Toast -->
   <div id="lyrics-toast" class="lyrics-toast hidden"></div>
 
+  <!-- Count-in Big Countdown Overlay (non-interactive) -->
+  <div id="practice-countin-overlay" class="practice-countin-overlay hidden" aria-hidden="true"></div>
+
   <script src="/static/opensheetmusicdisplay.min.js"></script>
   <script src="/static/vendor/fflate.min.js"></script>
   <script src="/static/storage_adapter.js"></script>
   <script src="/static/piano_roll.js"></script>
   <script src="/static/lyrics_ui.js"></script>
+  <script src="/static/practice_tools.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

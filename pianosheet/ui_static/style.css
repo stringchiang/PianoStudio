@@ -1266,7 +1266,10 @@ body.offline-pwa .osmd-lyric-editable {
   .vp-btn,
   .vk-btn,
   .rename-song-btn,
-  .del-song-btn {
+  .del-song-btn,
+  .practice-bar button,
+  #stand-focus-bar button,
+  #stand-focus-bar select {
     min-height: 44px;
     min-width: 44px;
   }
@@ -1342,6 +1345,136 @@ body.offline-pwa .osmd-lyric-editable {
   .dropdown-menu {
     max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
   }
+}
+
+/* Practice Tools Bar (Count-in, A-B Loop, Sections, Stand Focus) */
+.practice-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.practice-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+.practice-ab-label {
+  min-width: 0;
+  white-space: nowrap;
+  color: var(--primary);
+  font-weight: 600;
+}
+.practice-sections-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.practice-sec-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.practice-focus-group {
+  margin-left: auto;
+}
+
+/* Dark-Mode-Safe Stage Inner & A-B Highlight Overlay */
+.osmd-stage-inner {
+  position: relative;
+  width: 100%;
+  min-height: 100%;
+}
+.practice-ab-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+.practice-ab-rect {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1.5px solid rgba(56, 189, 248, 0.55);
+  box-sizing: border-box;
+}
+.practice-ab-rect.practice-ab-paused {
+  background: rgba(148, 163, 184, 0.12);
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.5);
+}
+
+/* Big Count-in Countdown Overlay */
+.practice-countin-overlay {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 950;
+  pointer-events: none;
+  min-width: 132px;
+  min-height: 132px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 3px solid var(--primary);
+  color: #f8fafc;
+  font-size: 64px;
+  font-weight: 800;
+  line-height: 1;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+}
+.practice-countin-overlay.hidden {
+  display: none;
+}
+
+/* Stand Focus Mode (Continuous Scroll Minimalist View) */
+#stand-focus-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: max(6px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left));
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  z-index: 20;
+  flex: 0 0 auto;
+}
+#stand-focus-bar.hidden {
+  display: none;
+}
+#stand-section-select {
+  max-width: 180px;
+}
+body.stand-focus-mode .topbar,
+body.stand-focus-mode #song-header-card,
+body.stand-focus-mode #stem-mixer-card,
+body.stand-focus-mode .preview-mode-bar {
+  display: none !important;
+}
+body.stand-focus-mode .stage-main {
+  max-width: none;
+  height: 100dvh;
+  padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+body.stand-focus-mode .viewer-stack {
+  height: 100%;
+  gap: 6px;
+}
+body.stand-focus-mode #stage-workspace {
+  flex: 1 1 0;
+  min-height: 0;
 }
 
 

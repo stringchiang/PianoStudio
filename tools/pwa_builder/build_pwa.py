@@ -299,6 +299,58 @@ def verify_dist(out_dir: Path) -> list[str]:
         if path.suffix.lower() in FORBIDDEN_SUFFIXES:
             errors.append(f"Forbidden file extension in dist: {path.relative_to(out_dir).as_posix()}")
 
+    # 1b. Validate bundled 30-key piano sample bank (samples/piano/manifest.json + piano_bank.bin)
+    sample_manifest_path = out_dir / "samples" / "piano" / "manifest.json"
+    sample_bank_path = out_dir / "samples" / "piano" / "piano_bank.bin"
+    if not sample_manifest_path.is_file():
+        errors.append("Missing samples/piano/manifest.json")
+    if not sample_bank_path.is_file():
+        errors.append("Missing samples/piano/piano_bank.bin")
+    if sample_manifest_path.is_file() and sample_bank_path.is_file():
+        bin_size = sample_bank_path.stat().st_size
+        max_bank_bytes = int(2.5 * 1024 * 1024)
+        if bin_size <= 0 or bin_size > max_bank_bytes:
+            errors.append(
+                f"samples/piano/piano_bank.bin size out of bounds: {bin_size} B (limit {max_bank_bytes} B)"
+            )
+        try:
+            sm = json.loads(sample_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"Invalid samples/piano/manifest.json: {exc}")
+        else:
+            expected_midis = list(range(21, 109, 3))
+            if sm.get("version") != 1:
+                errors.append(f"Unexpected sample manifest version: {sm.get('version')!r}")
+            if sm.get("format") != "audio/mpeg":
+                errors.append(f"Unexpected sample manifest format: {sm.get('format')!r}")
+            if sm.get("bank") != "piano_bank.bin":
+                errors.append(f"Unexpected sample manifest bank: {sm.get('bank')!r}")
+            notes = sm.get("notes")
+            if not isinstance(notes, list) or len(notes) != len(expected_midis):
+                errors.append(
+                    f"Sample manifest must list {len(expected_midis)} anchor notes, got {len(notes) if isinstance(notes, list) else type(notes).__name__}"
+                )
+            else:
+                got_midis = [n.get("midi") for n in notes if isinstance(n, dict)]
+                if got_midis != expected_midis:
+                    errors.append(f"Sample manifest anchor MIDIs mismatch: got {got_midis}")
+                for idx, n in enumerate(notes):
+                    if not isinstance(n, dict):
+                        errors.append(f"Sample manifest note[{idx}] is not an object")
+                        continue
+                    off = n.get("offset")
+                    length = n.get("length")
+                    if (
+                        not isinstance(off, int)
+                        or not isinstance(length, int)
+                        or off < 0
+                        or length <= 0
+                        or off + length > bin_size
+                    ):
+                        errors.append(
+                            f"Sample manifest note[{idx}] slice out of bounds: offset={off}, length={length}, bin_size={bin_size}"
+                        )
+
     # 2. Scan ALL .html, .js, .css, .webmanifest files for forbidden /static/ references
     for path in all_files:
         if path.suffix.lower() not in SCAN_SUFFIXES:

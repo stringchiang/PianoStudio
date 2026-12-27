@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "format": "audio/mpeg",
+  "sample_rate": 44100,
+  "bank": "piano_bank.bin",
+  "notes": [
+    {
+      "midi": 21,
+      "offset": 0,
+      "length": 21358
+    },
+    {
+      "midi": 24,
+      "offset": 21358,
+      "length": 21358
+    },
+    {
+      "midi": 27,
+      "offset": 42716,
+      "length": 21358
+    },
+    {
+      "midi": 30,
+      "offset": 64074,
+      "length": 21358
+    },
+    {
+      "midi": 33,
+      "offset": 85432,
+      "length": 21358
+    },
+    {
+      "midi": 36,
+      "offset": 106790,
+      "length": 21358
+    },
+    {
+      "midi": 39,
+      "offset": 128148,
+      "length": 21358
+    },
+    {
+      "midi": 42,
+      "offset": 149506,
+      "length": 21358
+    },
+    {
+      "midi": 45,
+      "offset": 170864,
+      "length": 21358
+    },
+    {
+      "midi": 48,
+      "offset": 192222,
+      "length": 21358
+    },
+    {
+      "midi": 51,
+      "offset": 213580,
+      "length": 21358
+    },
+    {
+      "midi": 54,
+      "offset": 234938,
+      "length": 21358
+    },
+    {
+      "midi": 57,
+      "offset": 256296,
+      "length": 21358
+    },
+    {
+      "midi": 60,
+      "offset": 277654,
+      "length": 21358
+    },
+    {
+      "midi": 63,
+      "offset": 299012,
+      "length": 21358
+    },
+    {
+      "midi": 66,
+      "offset": 320370,
+      "length": 21358
+    },
+    {
+      "midi": 69,
+      "offset": 341728,
+      "length": 21358
+    },
+    {
+      "midi": 72,
+      "offset": 363086,
+      "length": 21358
+    },
+    {
+      "midi": 75,
+      "offset": 384444,
+      "length": 21358
+    },
+    {
+      "midi": 78,
+      "offset": 405802,
+      "length": 21358
+    },
+    {
+      "midi": 81,
+      "offset": 427160,
+      "length": 21358
+    },
+    {
+      "midi": 84,
+      "offset": 448518,
+      "length": 21358
+    },
+    {
+      "midi": 87,
+      "offset": 469876,
+      "length": 21358
+    },
+    {
+      "midi": 90,
+      "offset": 491234,
+      "length": 21358
+    },
+    {
+      "midi": 93,
+      "offset": 512592,
+      "length": 21358
+    },
+    {
+      "midi": 96,
+      "offset": 533950,
+      "length": 21358
+    },
+    {
+      "midi": 99,
+      "offset": 555308,
+      "length": 21358
+    },
+    {
+      "midi": 102,
+      "offset": 576666,
+      "length": 21358
+    },
+    {
+      "midi": 105,
+      "offset": 598024,
+      "length": 21358
+    },
+    {
+      "midi": 108,
+      "offset": 619382,
+      "length": 21358
+    }
+  ]
+}

@@ -715,7 +715,7 @@
       }
 
       const leadWallSec =
-        path === "stems_wa" || path === "piano_wa" ? 0.03 : 0.08;
+        path === "stems_wa" || path === "piano_wa" || path === "piano_sampler" ? 0.03 : 0.08;
       const sourceLead = Math.max(
         0.015,
         leadWallSec * Math.max(0.25, Number(speed) || 1.0)

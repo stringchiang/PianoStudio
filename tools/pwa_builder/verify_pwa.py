@@ -42,6 +42,7 @@ MIME_TYPES = {
     ".wasm": "application/wasm",
     ".mp3": "audio/mpeg",
     ".pdf": "application/pdf",
+    ".bin": "application/octet-stream",
 }
 
 VIEWPORTS = [
@@ -171,21 +172,102 @@ def _prepare_two_song_bundle(tmp_dir: Path, song_id_1: str, zip_path_1: Path) ->
     return bundle_zip, "Nocturne"
 
 
+def _augment_pack_for_project3(src_zip: Path, out_zip: Path) -> Path:
+    """Ensure temp test pack includes a c_am variant + matching stems.shifted for offline E2E."""
+    with zipfile.ZipFile(src_zip, "r") as zin:
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        song = manifest.get("song") or {}
+        stems = song.get("stems")
+        variants = song.get("variants") or {}
+        track_a = song.get("track_a")
+
+        # Check if pack already has a c_am variant with matching shifted stems
+        has_wk_shifted = False
+        if stems and isinstance(stems.get("shifted"), dict):
+            for v in variants.values():
+                if v.get("key_mode") == "c_am" and v.get("transpose_semitones"):
+                    if str(v["transpose_semitones"]) in stems["shifted"]:
+                        has_wk_shifted = True
+                        break
+        if has_wk_shifted or not stems or not track_a:
+            out_zip.write_bytes(src_zip.read_bytes())
+            return out_zip
+
+        # Pick existing c_am variant's shift if present, else synthesize original__c_am__f0 with -2
+        target_shift = -2
+        target_vkey = "original__c_am__f0"
+        if target_vkey in variants and variants[target_vkey].get("transpose_semitones"):
+            target_shift = int(variants[target_vkey]["transpose_semitones"])
+        else:
+            ta_files = dict(track_a.get("files") or {})
+            variants[target_vkey] = {
+                "variant_key": target_vkey,
+                "profile": "original",
+                "key_mode": "c_am",
+                "fingering": False,
+                "key": "C major",
+                "original_key": track_a.get("key") or "D major",
+                "transpose_semitones": target_shift,
+                "meter": track_a.get("meter") or "4/4",
+                "bpm": track_a.get("bpm") or 100,
+                "notes_lh": track_a.get("notes_lh") or 10,
+                "notes_rh": track_a.get("notes_rh") or 10,
+                "violations_count": 0,
+                "roundtrip_ok": True,
+                "files": ta_files,
+            }
+            song["variants"] = variants
+
+        tag = f"shift_p{target_shift}" if target_shift > 0 else f"shift_m{abs(target_shift)}"
+        shifted_map = dict(stems.get("shifted") or {})
+        sh_files: dict[str, str] = {}
+        extra_blobs: dict[str, bytes] = {}
+        for k in ("vocals", "piano", "band"):
+            orig_rel = (stems.get("files") or {}).get(k)
+            if orig_rel and orig_rel in zin.namelist():
+                arc = f"stems/{tag}/{k}.mp3"
+                sh_files[k] = arc
+                extra_blobs[arc] = zin.read(orig_rel)
+        shifted_map[str(target_shift)] = {
+            "semitones": target_shift,
+            "duration_s": float(stems.get("duration_s") or 0.0),
+            "has_band": "band" in sh_files,
+            "files": sh_files,
+        }
+        stems["shifted"] = shifted_map
+
+        with zipfile.ZipFile(out_zip, "w") as zout:
+            for item in zin.infolist():
+                if item.filename == "manifest.json":
+                    continue
+                zout.writestr(item, zin.read(item.filename))
+            for arc, data in extra_blobs.items():
+                zout.writestr(arc, data, compress_type=zipfile.ZIP_STORED)
+            zout.writestr(
+                "manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+    return out_zip
+
+
 def _prepare_song_pack(tmp_dir: Path) -> tuple[str, Path, Path]:
     real_results = REPO_ROOT / "results"
     real_song_id = "taeyang-nun-ko-ib"
     real_dir = real_results / "v2-track-a" / real_song_id
+    raw_zip = tmp_dir / f"{real_song_id}.raw.pianosheet.zip"
     out_zip = tmp_dir / f"{real_song_id}.pianosheet.zip"
 
     if real_dir.is_dir():
-        export_song_pack(real_song_id, real_results, out_zip_path=out_zip, force=True)
+        export_song_pack(real_song_id, real_results, out_zip_path=raw_zip, force=True)
+        _augment_pack_for_project3(raw_zip, out_zip)
         return real_song_id, real_results, out_zip
 
     fixture_id = "fixture-song"
     fixture_results = tmp_dir / "results"
     _write_minimal_fixture(fixture_results, fixture_id)
-    out_zip = tmp_dir / f"{fixture_id}.pianosheet.zip"
-    export_song_pack(fixture_id, fixture_results, out_zip_path=out_zip, force=True)
+    export_song_pack(fixture_id, fixture_results, out_zip_path=raw_zip, force=True)
+    _augment_pack_for_project3(raw_zip, out_zip)
     return fixture_id, fixture_results, out_zip
 
 
@@ -524,19 +606,27 @@ def _run_viewport_check(
                     const b = ctrl.getMeasureBoxes()[i];
                     const wrap = document.getElementById("osmd-wrap");
                     const stage = document.getElementById("osmd-stage-inner");
+                    if (typeof wrap.scrollIntoView === "function") {
+                        wrap.scrollIntoView({ block: "end", behavior: "instant" });
+                    }
                     const wrapRect = wrap.getBoundingClientRect();
-                    const targetTop = Math.max(0, b.y - wrapRect.height * 0.35);
+                    const centerY = b.y + b.height / 2;
+                    const targetTop = Math.max(0, centerY - wrapRect.height * 0.5);
                     if (typeof wrap.scrollTo === "function") {
                         wrap.scrollTo({ top: targetTop, behavior: "instant" });
                     } else {
                         wrap.scrollTop = targetTop;
                     }
                     const sr = stage.getBoundingClientRect();
-                    return { x: sr.left + b.x + b.width / 2, y: sr.top + b.y + b.height / 2 };
+                    const wr = wrap.getBoundingClientRect();
+                    const rawY = sr.top + centerY;
+                    const clampedY = Math.max(wr.top + 10, Math.min(wr.bottom - 10, rawY));
+                    const clampedX = Math.max(wr.left + 10, Math.min(wr.right - 10, sr.left + b.x + b.width / 2));
+                    return { x: clampedX, y: clampedY };
                 }""",
                 idx,
             )
-            page.wait_for_timeout(50)
+            page.wait_for_timeout(60)
             page.mouse.click(pt["x"], pt["y"])
             page.wait_for_timeout(150)
 
@@ -624,6 +714,225 @@ def _run_viewport_check(
             timeout=3000,
         )
         print(f"  [OK] Stand focus mode entered, no overflow ({overflow}), and exited")
+
+        # 6c. Project 3 Offline E2E: Hand-mute sampler transitions, speed ratio, stems<->single-hand, white-key shifted stems, movable-do
+        page.locator("#btn-stop").click()
+        page.wait_for_timeout(100)
+
+        def _wait_osmd_settled() -> None:
+            page.wait_for_timeout(120)
+            page.wait_for_function(
+                """() => {
+                    const st = document.getElementById("osmd-status");
+                    const svg = document.querySelector("#osmd-container svg");
+                    const ctrl = window.PianoPractice?.getActiveController?.();
+                    return Boolean(st && st.classList.contains("hidden") && svg && ctrl && ctrl.getMeasureBoxes().length >= 1);
+                }""",
+                timeout=30000,
+            )
+
+        # Ensure we are on piano view with original__original__f0 for clean 2-staff hand split
+        orig_prof_btn = page.locator('#profile-pills .vp-btn[data-profile="original"]')
+        if orig_prof_btn.count() and orig_prof_btn.is_enabled():
+            orig_prof_btn.click()
+            _wait_osmd_settled()
+        orig_key_btn = page.locator('.vk-btn[data-key="original"]')
+        if orig_key_btn.count() and orig_key_btn.is_enabled():
+            orig_key_btn.click()
+            _wait_osmd_settled()
+
+        dbg0 = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        assert dbg0["canSplitHands"] is True, f"Expected canSplitHands=true on 2-staff piano score, got {dbg0}"
+
+        # (1) Single-hand LH playback + muted RH legend + A-B loop wrap on piano_sampler path
+        page.locator('#practice-hand-group button[data-hand="lh"]').click()
+        page.wait_for_timeout(80)
+        assert "is-muted" in (page.locator("#hand-legend-rh").get_attribute("class") or ""), "RH legend must show muted in LH mode"
+
+        # Pick A-B measures (m.2..m.4) before playback so auto-scroll cannot shift coordinates during click
+        page.locator("#practice-ab-a-btn").click()
+        page.wait_for_timeout(50)
+        _click_measure_box(2)
+        _click_measure_box(4)
+        ab_diag = page.evaluate(
+            """() => {
+                const ctrl = window.PianoPractice.getActiveController();
+                const boxes = ctrl ? ctrl.getMeasureBoxes() : [];
+                const wrap = document.getElementById("osmd-wrap");
+                const stage = document.getElementById("osmd-stage-inner");
+                const sr = stage ? stage.getBoundingClientRect() : null;
+                const b2 = boxes[2] || null;
+                const pt2 = b2 && sr ? { x: sr.left + b2.x + b2.width / 2, y: sr.top + b2.y + b2.height / 2 } : null;
+                const hitEl = pt2 ? document.elementFromPoint(pt2.x, pt2.y) : null;
+                return {
+                    rects: document.querySelectorAll("#practice-ab-overlay .practice-ab-rect").length,
+                    abLabel: (document.getElementById("practice-ab-label")?.textContent || "").trim(),
+                    aBtnCls: document.getElementById("practice-ab-a-btn")?.className || "",
+                    boxes: boxes.length,
+                    b2,
+                    pt2,
+                    hitTag: hitEl ? `${hitEl.tagName}#${hitEl.id}.${hitEl.className}` : null,
+                    wrapTop: wrap?.getBoundingClientRect()?.top,
+                };
+            }"""
+        )
+        assert ab_diag["rects"] >= 1, f"Expected A-B highlight rects for sampler check, diag={ab_diag}"
+
+        page.locator("#btn-play").click()
+        page.wait_for_function(
+            """() => {
+                const s = window.PianoStudioDebug.getPlaybackState();
+                return s.path === "piano_sampler" && s.samplerPlaying && s.t > 0.15;
+            }""",
+            timeout=15000,
+        )
+        st_lh = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        assert st_lh["pianoHtmlPlaying"] is False and st_lh["pianoWaPlaying"] is False and st_lh["stemPlaying"] is False, (
+            f"Other audio sources must be silent during piano_sampler: {st_lh}"
+        )
+        wrap_sampler = page.evaluate(
+            """() => {
+                const ctrl = window.PianoPractice.getActiveController();
+                const sm = ctrl.getEffectiveSyncMap();
+                const endSec = window.PianoPractice.measureToTransportSec(sm, 4, "piano", "end");
+                const wrapped = ctrl.checkAbLoopWrap({ t: endSec, mode: "piano", path: "piano_sampler", playing: true });
+                ctrl.setWrapInProgress(false);
+                return wrapped;
+            }"""
+        )
+        assert wrap_sampler is True, "Expected A-B loop wrap to work on piano_sampler path"
+        page.locator("#practice-ab-clear-btn").click()
+        page.wait_for_timeout(50)
+        print(f"  [OK] Single-hand LH piano_sampler active offline (t={st_lh['t']:.2f}s, A-B wrap OK)")
+
+        # (2) Live mid-playback speed change 1.0x -> 0.75x with quantitative advancement ratio check
+        page.locator("#speed-select").select_option("0.75")
+        page.wait_for_timeout(80)
+        st_sp0 = page.evaluate("() => ({ t: window.PianoStudioDebug.getPlaybackState().t, rate: window.PianoStudioDebug.getPlaybackState().samplerRate, playing: window.PianoStudioDebug.getPlaybackState().samplerPlaying, wall: performance.now() })")
+        assert st_sp0["playing"] is True and abs(st_sp0["rate"] - 0.75) < 1e-6, f"Expected samplerRate=0.75, got {st_sp0}"
+        page.wait_for_timeout(600)
+        st_sp1 = page.evaluate("() => ({ t: window.PianoStudioDebug.getPlaybackState().t, wall: performance.now() })")
+        wall_sec = (st_sp1["wall"] - st_sp0["wall"]) / 1000.0
+        adv_ratio = (st_sp1["t"] - st_sp0["t"]) / max(0.05, wall_sec)
+        assert 0.62 <= adv_ratio <= 0.88, f"Expected ~0.75x speed advancement ratio in [0.62, 0.88], got {adv_ratio:.3f} (dt={st_sp1['t']-st_sp0['t']:.3f}s, wall={wall_sec:.3f}s)"
+        page.locator("#speed-select").select_option("1")
+        page.wait_for_timeout(60)
+        print(f"  [OK] Live speed change 1.0x -> 0.75x verified quantitatively (ratio={adv_ratio:.2f}x)")
+
+        # (3) Single-hand Pause / Resume preserves pause position (does not reset to 0)
+        page.locator("#btn-pause").click()
+        page.wait_for_timeout(80)
+        st_p0 = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        assert st_p0["samplerPlaying"] is False and st_p0["samplerVoices"] == 0 and st_p0["t"] > 0.3, f"Unexpected pause state: {st_p0}"
+        paused_t = st_p0["t"]
+        page.wait_for_timeout(160)
+        st_p1 = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        assert abs(st_p1["t"] - paused_t) < 0.05, f"Clock drifted while paused: {paused_t} -> {st_p1['t']}"
+        page.locator("#btn-play").click()
+        page.wait_for_function("() => window.PianoStudioDebug.getPlaybackState().samplerPlaying === true", timeout=5000)
+        st_resumed = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        assert st_resumed["t"] >= paused_t - 0.05, f"Resume jumped back to start: paused={paused_t}, resumed={st_resumed['t']}"
+        print(f"  [OK] Single-hand pause/resume preserved position ({paused_t:.2f}s -> {st_resumed['t']:.2f}s)")
+
+        # (4) Single-hand external seek (tap measure) advances cleanly without stale voices
+        _click_measure_box(4)
+        st_seeked = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        assert st_seeked["samplerPlaying"] is True and st_seeked["t"] > paused_t, f"Tap-measure seek failed in sampler: {st_seeked}"
+
+        # (5) Live mid-playback hand switch (lh -> rh -> both -> lh): continuous clock, NO count-in re-run, NO dual source
+        # Enable count-in first to prove mid-playback hand switch NEVER triggers count-in overlay!
+        page.locator("#practice-countin-btn").click()
+        t_before_sw = page.evaluate("() => window.PianoStudioDebug.getPlaybackState().t")
+        page.locator('#practice-hand-group button[data-hand="rh"]').click()
+        page.wait_for_timeout(120)
+        st_rh = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        overlay_hidden_1 = page.locator("#practice-countin-overlay").evaluate("el => el.classList.contains('hidden')")
+        assert overlay_hidden_1 is True, "Mid-playback hand switch must NOT re-trigger count-in"
+        assert st_rh["samplerPlaying"] is True and st_rh["handPracticeMode"] == "rh" and st_rh["t"] >= t_before_sw - 0.1, st_rh
+        assert st_rh["pianoHtmlPlaying"] is False and st_rh["pianoWaPlaying"] is False, st_rh
+
+        t_before_both = st_rh["t"]
+        page.locator('#practice-hand-group button[data-hand="both"]').click()
+        page.wait_for_timeout(150)
+        st_both = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        overlay_hidden_2 = page.locator("#practice-countin-overlay").evaluate("el => el.classList.contains('hidden')")
+        assert overlay_hidden_2 is True, "Switching rh -> both mid-playback must NOT re-trigger count-in"
+        assert st_both["samplerPlaying"] is False and st_both["samplerVoices"] == 0, f"Sampler must stop on -> both: {st_both}"
+        assert st_both["t"] >= t_before_both - 0.2, f"Clock reset on rh -> both: {t_before_both} -> {st_both['t']}"
+
+        page.locator('#practice-hand-group button[data-hand="lh"]').click()
+        page.wait_for_timeout(120)
+        st_back_lh = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+        assert st_back_lh["handPracticeMode"] == "lh" and st_back_lh["pianoHtmlPlaying"] is False and st_back_lh["pianoWaPlaying"] is False, st_back_lh
+        # Turn count-in back off
+        page.locator("#practice-countin-btn").click()
+        print("  [OK] Live hand switches (lh -> rh -> both -> lh): continuous clock, no count-in re-run, zero audio overlap")
+
+        # (6) Bidirectional Single-Hand <-> 3-Stem switching
+        stem_no_piano_btn = page.locator('#stem-presets button[data-mode="stems"]').first
+        if stem_no_piano_btn.count() and stem_no_piano_btn.is_enabled():
+            stem_no_piano_btn.click()
+            page.wait_for_timeout(150)
+            st_stems = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+            assert st_stems["transportSource"] == "stems" and st_stems["handPracticeMode"] == "both", st_stems
+            assert st_stems["samplerPlaying"] is False and st_stems["samplerVoices"] == 0, st_stems
+            assert "is-muted" not in (page.locator("#hand-legend-rh").get_attribute("class") or ""), "RH mute legend must clear on stems"
+
+            # Reverse: click RH solo from stems -> auto-switches to piano + sampler
+            page.locator('#practice-hand-group button[data-hand="rh"]').click()
+            page.wait_for_timeout(150)
+            st_rev = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+            assert st_rev["transportSource"] == "piano" and st_rev["handPracticeMode"] == "rh" and st_rev["stemPlaying"] is False, st_rev
+            print("  [OK] Bidirectional single-hand <-> 3-stem switching verified")
+
+        page.locator("#btn-stop").click()
+        page.wait_for_timeout(80)
+
+        # (7) Single-staff b_leadsheet disables single-hand buttons
+        ls_tab = page.locator('#view-tabs button[data-view="b_leadsheet"]')
+        if ls_tab.count() >= 1:
+            ls_tab.click()
+            _wait_osmd_settled()
+            assert page.locator('#practice-hand-group button[data-hand="lh"]').is_disabled(), "LH must be disabled on b_leadsheet"
+            assert page.locator('#practice-hand-group button[data-hand="rh"]').is_disabled(), "RH must be disabled on b_leadsheet"
+            assert page.locator("#stand-focus-hand-btn").is_disabled(), "Stand focus hand btn must be disabled on b_leadsheet"
+            st_ls = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+            assert st_ls["handPracticeMode"] == "both", st_ls
+            # Switch back to a_piano
+            page.locator('#view-tabs button[data-view="a_piano"]').click()
+            _wait_osmd_settled()
+            print("  [OK] Single-staff b_leadsheet disabled single-hand mode and reset to both")
+
+        # (8) White-key (c_am) shifted 3-stem unlock offline
+        wk_btn = page.locator('.vk-btn[data-key="c_am"]')
+        if wk_btn.count() >= 1 and wk_btn.is_enabled():
+            wk_btn.click()
+            _wait_osmd_settled()
+            wk_stem_btn = page.locator('#stem-presets button[data-mode="stems"]').first
+            assert wk_stem_btn.is_enabled(), "White-key shifted 3-stem button must be unlocked offline"
+            wk_stem_btn.click()
+            page.wait_for_timeout(100)
+            st_wk = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+            assert st_wk["transportSource"] == "stems" and str(st_wk["activeStemCacheKey"]).startswith("shift_"), (
+                f"Expected white-key stems using shift_* cacheKey, got {st_wk}"
+            )
+            page.locator('.vk-btn[data-key="original"]').click()
+            _wait_osmd_settled()
+            print(f"  [OK] White-key (c_am) shifted 3-stem unlocked offline ({st_wk['activeStemCacheKey']})")
+
+        # (9) Movable-do / Fixed-do toggle, key badge, localStorage persistence & non-overflow
+        page.locator("#piano-solfege-system-select").select_option("movable")
+        page.wait_for_timeout(80)
+        badge_vis = page.locator("#piano-solfege-key-badge").is_visible()
+        badge_txt = (page.locator("#piano-solfege-key-badge").text_content() or "").strip()
+        ls_val = page.evaluate("() => localStorage.getItem('pianosheet_solfege_system')")
+        assert badge_vis and badge_txt.startswith("1="), f"Expected visible movable-do badge '1=...', got vis={badge_vis} txt={badge_txt!r}"
+        assert ls_val == "movable", f"Expected localStorage pianosheet_solfege_system='movable', got {ls_val!r}"
+        ov_body = page.evaluate("() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })")
+        assert ov_body["sw"] <= ov_body["cw"] + 2, f"Viewport overflowed horizontally with Project 3 controls: {ov_body}"
+        page.locator("#piano-solfege-system-select").select_option("fixed")
+        assert page.locator("#piano-solfege-key-badge").is_hidden()
+        print(f"  [OK] Movable-do toggle & persistence verified (badge={badge_txt!r}, overflow={ov_body})")
 
         # 7. Delete song and confirm IDB emptied
         page.locator("#toggle-library-btn").click()

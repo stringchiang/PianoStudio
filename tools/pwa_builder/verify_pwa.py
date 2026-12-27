@@ -1021,6 +1021,445 @@ def _run_viewport_check(
         context.close()
 
 
+def _prepare_midi_chord_pack(tmp_dir: Path) -> Path:
+    """Create a deterministic 4-measure, 2-staff chord song pack for Project 4 MIDI E2E."""
+    song_id = "fixture-midi-chords"
+    results_root = tmp_dir / "results_midi"
+    ta_dir = results_root / "v2-track-a" / song_id
+    ta_dir.mkdir(parents=True, exist_ok=True)
+
+    # 8 seconds of 440Hz WAV (4 measures at 120 BPM = 8.0s)
+    wav_path = ta_dir / f"{song_id}.piano.wav"
+    sr = 22050
+    n_samples = int(sr * 8.0)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames = bytearray()
+        for i in range(n_samples):
+            val = int(8000 * math.sin(2 * math.pi * 440.0 * i / sr))
+            frames.extend(struct.pack("<h", val))
+        wf.writeframes(bytes(frames))
+
+    # 4 measures, 4/4, divisions=4 (1 quarter = 4, 1 measure = 16 = 2.0s at 120 BPM)
+    # m1: beat1 (0.0s) RH [C4=60, E4=64] + LH [C3=48]; beat2 (0.5s) LH [G3=55]; beat3 (1.0s) RH [G4=67] + LH [C3=48]; beat4 (1.5s) RH [C5=72]
+    # m2..m4: quarter notes for A-B loop & Live Follow testing
+    musicxml = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="3.1">
+  <work><work-title>MIDI Chord Etude</work-title></work>
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths><mode>major</mode></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><chord/><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><voice>2</voice><type>quarter</type><staff>2</staff></note>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>4</duration><voice>2</voice><type>quarter</type><staff>2</staff></note>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>8</duration><voice>2</voice><type>half</type><staff>2</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>D</step><octave>3</octave></pitch><duration>8</duration><voice>2</voice><type>half</type><staff>2</staff></note>
+      <note><pitch><step>A</step><octave>3</octave></pitch><duration>8</duration><voice>2</voice><type>half</type><staff>2</staff></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>E</step><octave>3</octave></pitch><duration>16</duration><voice>2</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+    <measure number="4">
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>2</voice><type>whole</type><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    (ta_dir / f"{song_id}.piano.musicxml").write_text(musicxml, encoding="utf-8")
+    sync_map = {
+        "bpm": 120.0,
+        "bpm_raw": 120.0,
+        "measures": [
+            {"index": i, "score_start_wn": float(i), "score_end_wn": float(i + 1), "audio_start_s": i * 2.0, "audio_end_s": (i + 1) * 2.0}
+            for i in range(4)
+        ],
+    }
+    (ta_dir / f"{song_id}.sync_map.json").write_text(json.dumps(sync_map), encoding="utf-8")
+    (ta_dir / "report.json").write_text(
+        json.dumps({"song_id": song_id, "title": "MIDI Chord Etude", "key": "C major", "meter": "4/4", "bpm": 120}),
+        encoding="utf-8",
+    )
+    out_zip = tmp_dir / f"{song_id}.pianosheet.zip"
+    export_song_pack(song_id, results_root, out_zip_path=out_zip, force=True)
+    return out_zip
+
+
+def _midi_mock_init_script(mode: str = "ok") -> str:
+    """Return Playwright add_init_script JS mocking navigator.requestMIDIAccess."""
+    if mode == "unsupported":
+        return """
+        Object.defineProperty(navigator, 'requestMIDIAccess', {
+          value: undefined,
+          configurable: true,
+          writable: true,
+        });
+        """
+    if mode == "denied":
+        return """
+        navigator.requestMIDIAccess = async function () {
+          const e = new Error('Permission denied');
+          e.name = 'SecurityError';
+          throw e;
+        };
+        """
+    return """
+    (function () {
+      const gpInput = {
+        id: 'mock-gp310',
+        name: 'CASIO GP-310',
+        manufacturer: 'CASIO',
+        state: 'connected',
+        onmidimessage: null,
+      };
+      const inputs = new Map([[gpInput.id, gpInput]]);
+      const access = { inputs, onstatechange: null };
+      navigator.requestMIDIAccess = async function () {
+        return access;
+      };
+      window.__mockMidi = {
+        send(bytes) {
+          if (gpInput.state === 'connected' && typeof gpInput.onmidimessage === 'function') {
+            gpInput.onmidimessage({ data: new Uint8Array(bytes) });
+          }
+        },
+        noteOn(midi, vel = 90) {
+          this.send([0x90, midi, vel]);
+        },
+        noteOff(midi) {
+          this.send([0x80, midi, 0]);
+        },
+        disconnect() {
+          gpInput.state = 'disconnected';
+          if (typeof access.onstatechange === 'function') {
+            access.onstatechange({ port: gpInput });
+          }
+        },
+        reconnect() {
+          gpInput.state = 'connected';
+          if (typeof access.onstatechange === 'function') {
+            access.onstatechange({ port: gpInput });
+          }
+        },
+      };
+    })();
+    """
+
+
+def _run_midi_e2e_checks(browser, base_url: str, midi_zip_path: Path, stems_zip_path: Path) -> None:
+    """Run Project 4 Mock Casio GP-310 E2E across both viewport orientations + denied/unsupported."""
+    print("\n[MIDI E2E] Running Project 4 Mock Casio GP-310 verification...")
+
+    # 1. Both viewport orientations (1024x768 & 768x1024 viewport emulation)
+    for label, viewport in VIEWPORTS:
+        context = browser.new_context(viewport=viewport)
+        context.add_init_script(_midi_mock_init_script("ok"))
+        page = context.new_page()
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        try:
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_function("() => Boolean(window.PianoMidiPractice && window.PianoStudioDebug)", timeout=15000)
+
+            # Import deterministic 2-staff chord pack
+            page.locator("#empty-import-pack-btn").wait_for(state="visible", timeout=10000)
+            page.locator("#pack-file-input").set_input_files(str(midi_zip_path))
+            page.wait_for_function(
+                "() => (window.PianoStudioDebug?.getWaitEngineState?.() !== null)",
+                timeout=20000,
+            )
+
+            # Connect Mock Casio GP-310
+            page.locator("#midi-connect-btn").click()
+            page.wait_for_function(
+                "() => window.PianoStudioDebug?.getMidiState?.()?.connected === true",
+                timeout=5000,
+            )
+            ms = page.evaluate("() => window.PianoStudioDebug.getMidiState()")
+            assert ms["selectedDeviceId"] == "mock-gp310", f"Expected mock-gp310, got {ms}"
+            assert not page.locator("#midi-mode-select").is_disabled()
+
+            # Zero horizontal overflow check in this viewport orientation
+            ov = page.evaluate("() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })")
+            assert ov["sw"] <= ov["cw"] + 2, f"{label} overflowed with MIDI controls: {ov}"
+
+            # Only run the full deep behavioral sequence once (landscape), keep portrait fast + core
+            if viewport["width"] >= 1000:
+                # 1a. Wait Mode both-hands: partial chord -> wrong -> complete -> skip
+                page.locator("#midi-mode-select").select_option("wait")
+                page.locator("#btn-play").click()
+                page.wait_for_function(
+                    "() => window.PianoStudioDebug?.getWaitEngineState?.()?.waiting === true",
+                    timeout=5000,
+                )
+                ws0 = page.evaluate("() => window.PianoStudioDebug.getWaitEngineState()")
+                assert sorted(ws0["waitingMidis"]) == [48, 60, 64], f"Expected [48,60,64], got {ws0}"
+
+                # Partial hit (60)
+                page.evaluate("() => window.__mockMidi.noteOn(60)")
+                ws1 = page.evaluate("() => window.PianoStudioDebug.getWaitEngineState()")
+                assert sorted(ws1["waitingMidis"]) == [48, 64], f"Expected [48,64] remaining, got {ws1}"
+
+                # Wrong key (62)
+                page.evaluate("() => window.__mockMidi.noteOn(62)")
+                ws2 = page.evaluate("() => window.PianoStudioDebug.getWaitEngineState()")
+                assert ws2["wrongCount"] == 1 and ws2["waiting"] is True, f"Expected wrongCount=1, got {ws2}"
+
+                # Complete chord (48, 64) -> unlocks step 0 and advances to next step (55 at 0.5s)
+                page.evaluate("() => { window.__mockMidi.noteOn(48); window.__mockMidi.noteOn(64); }")
+                page.wait_for_function(
+                    "() => window.PianoStudioDebug?.getWaitEngineState?.()?.completedSteps >= 1",
+                    timeout=5000,
+                )
+                page.wait_for_function(
+                    "() => window.PianoStudioDebug?.getWaitEngineState?.()?.waiting === true && window.PianoStudioDebug.getWaitEngineState().stepIdx === 1",
+                    timeout=5000,
+                )
+
+                # Skip step via button
+                page.locator("#midi-skip-btn").click()
+                ws_skip = page.evaluate("() => window.PianoStudioDebug.getWaitEngineState()")
+                assert ws_skip["skippedCount"] == 1 and ws_skip["stepIdx"] == 2, f"Expected skip, got {ws_skip}"
+
+                # Wait Mode A-B loop wrap (sets A=m.1, B=m.2, verifies wrap keeps waitPlaying === true)
+                page.wait_for_function(
+                    "() => (window.PianoPractice?.getActiveController?.()?.getMeasureBoxes?.()?.length || 0) >= 2",
+                    timeout=10000,
+                )
+                def _click_m(m_idx: int) -> None:
+                    pt = page.evaluate(
+                        """(idx) => {
+                            const ctrl = window.PianoPractice.getActiveController();
+                            const b = ctrl.getMeasureBoxes()[idx];
+                            const wrap = document.getElementById('osmd-wrap');
+                            const stage = document.getElementById('osmd-stage-inner');
+                            if (typeof wrap.scrollIntoView === 'function') {
+                                wrap.scrollIntoView({ block: 'end', behavior: 'instant' });
+                            }
+                            const wrapRect = wrap.getBoundingClientRect();
+                            const centerY = b.y + b.height / 2;
+                            const targetTop = Math.max(0, centerY - wrapRect.height * 0.5);
+                            if (typeof wrap.scrollTo === 'function') {
+                                wrap.scrollTo({ top: targetTop, behavior: 'instant' });
+                            } else {
+                                wrap.scrollTop = targetTop;
+                            }
+                            const sr = stage.getBoundingClientRect();
+                            const wr = wrap.getBoundingClientRect();
+                            return {
+                                x: Math.max(wr.left + 10, Math.min(wr.right - 10, sr.left + b.x + b.width / 2)),
+                                y: Math.max(wr.top + 10, Math.min(wr.bottom - 10, sr.top + centerY)),
+                            };
+                        }""",
+                        m_idx,
+                    )
+                    page.wait_for_timeout(60)
+                    page.mouse.click(pt["x"], pt["y"])
+                    page.wait_for_timeout(120)
+
+                # Pause before picking A-B measures (while playing, clicking A sets current measure immediately instead of pickMode)
+                page.locator("#btn-pause").click()
+                pb_paused = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+                assert pb_paused["waitPlaying"] is False, f"Pause must stop waitPlaying: {pb_paused}"
+
+                page.locator("#practice-ab-a-btn").click()
+                page.wait_for_timeout(40)
+                _click_m(0)
+                _click_m(1)
+                page.wait_for_function(
+                    "() => !document.getElementById('practice-ab-toggle-btn').disabled",
+                    timeout=5000,
+                )
+                page.locator("#btn-play").click()
+                page.wait_for_function("() => window.PianoStudioDebug.getPlaybackState().waitPlaying === true", timeout=3000)
+                # Seek slightly before m.2 end (endSec - 0.12) via transport-seek so waitEngine advances into wrap zone while waitPlaying stays true
+                page.evaluate("""() => {
+                  const ctrl = window.PianoPractice.getActiveController();
+                  const sm = ctrl.getEffectiveSyncMap();
+                  const endSec = window.PianoPractice.measureToTransportSec(sm, 1, 'piano', 'end');
+                  const ap = document.getElementById('audio-piano');
+                  const dur = (ap && Number.isFinite(ap.duration) && ap.duration > 0) ? ap.duration : 8.5;
+                  const sk = document.getElementById('transport-seek');
+                  sk.value = String(Math.max(1, Math.round(((endSec - 0.12) / dur) * 1000)));
+                  sk.dispatchEvent(new Event('change', { bubbles: true }));
+                }""")
+                page.wait_for_function(
+                    "() => window.PianoStudioDebug.getPlaybackState().waitPlaying === true && window.PianoStudioDebug.getPlaybackState().t < 0.5",
+                    timeout=5000,
+                )
+                page.locator("#practice-ab-clear-btn").click()
+                page.locator("#btn-pause").click()
+
+                # Hot-plug disconnect & reconnect
+                page.locator("#btn-play").click()
+                page.wait_for_function("() => window.PianoStudioDebug.getPlaybackState().waitPlaying === true", timeout=3000)
+                page.evaluate("() => window.__mockMidi.noteOn(60)")
+                page.evaluate("() => window.__mockMidi.disconnect()")
+                ms_disc = page.evaluate("() => window.PianoStudioDebug.getMidiState()")
+                assert ms_disc["connected"] is False and ms_disc["waitPlaying"] is False and ms_disc["pressedMidis"] == [], f"Disconnect cleanup failed: {ms_disc}"
+                page.evaluate("() => window.__mockMidi.reconnect()")
+                ms_re = page.evaluate("() => window.PianoStudioDebug.getMidiState()")
+                assert ms_re["connected"] is True and ms_re["selectedDeviceId"] == "mock-gp310", f"Reconnect failed: {ms_re}"
+
+                # Audio-less song pack bypass (Review Focus #2)
+                page.evaluate("""() => {
+                  const ap = document.getElementById('audio-piano');
+                  ap.dataset.origSrcBackup = ap.dataset.src || '';
+                  delete ap.dataset.src;
+                  ap.removeAttribute('src');
+                }""")
+                page.locator("#btn-stop").click()
+                page.locator("#btn-play").click()
+                page.wait_for_function(
+                    "() => window.PianoStudioDebug.getPlaybackState().waitPlaying === true && window.PianoStudioDebug.getWaitEngineState().waiting === true",
+                    timeout=5000,
+                )
+                page.locator("#btn-stop").click()
+                # Restore audio-piano src
+                page.evaluate("""() => {
+                  const ap = document.getElementById('audio-piano');
+                  if (ap.dataset.origSrcBackup) {
+                    ap.dataset.src = ap.dataset.origSrcBackup;
+                    ap.src = ap.dataset.origSrcBackup;
+                  }
+                }""")
+
+                # 1b. Single-hand Wait Mode (lh) + Count-in gating (Review Focus #3)
+                page.locator("#practice-hand-group button[data-hand='lh']").click()
+                page.locator("#practice-countin-btn").click()
+                page.locator("#btn-play").click()
+                # Immediately send RH chord during Count-in -> must NOT latch step 0 and samplerVoices must be 0
+                page.wait_for_timeout(120)
+                page.evaluate("() => { window.__mockMidi.noteOn(60); window.__mockMidi.noteOn(64); window.__mockMidi.noteOff(60); window.__mockMidi.noteOff(64); }")
+                ci_check = page.evaluate("""() => ({
+                  ws: window.PianoStudioDebug.getWaitEngineState(),
+                  pb: window.PianoStudioDebug.getPlaybackState(),
+                })""")
+                assert ci_check["ws"]["stepIdx"] == 0 and ci_check["ws"]["completedSteps"] == 0, f"Count-in leaked noteOn: {ci_check}"
+                assert ci_check["pb"]["samplerVoices"] == 0, f"Count-in triggered accomp early: {ci_check}"
+
+                # Wait for Count-in to finish (~2.1s at 120 BPM 4/4) and enter waiting for RH [60, 64]
+                page.wait_for_function(
+                    "() => window.PianoStudioDebug.getPlaybackState().waitPlaying === true && window.PianoStudioDebug.getWaitEngineState().waiting === true",
+                    timeout=8000,
+                )
+                downbeat_ctx = page.evaluate("() => window.PianoStudioDebug.getAudioCtxCurrentTime()")
+                ws_lh = page.evaluate("() => window.PianoStudioDebug.getWaitEngineState()")
+                assert sorted(ws_lh["waitingMidis"]) == [60, 64], f"Single-hand lh should wait only RH [60,64], got {ws_lh}"
+                page.evaluate("() => { window.__mockMidi.noteOn(60); window.__mockMidi.noteOn(64); }")
+                page.wait_for_function(
+                    "() => window.PianoStudioDebug.getWaitEngineState().completedSteps >= 1",
+                    timeout=3000,
+                )
+                trig_t = page.evaluate("() => window.PianoStudioDebug.getLastAccompTriggerCtxTime()")
+                assert trig_t is not None and trig_t >= downbeat_ctx - 0.05, f"Expected accomp trigger >= downbeat ({downbeat_ctx}), got {trig_t}"
+                # Turn off Count-in and stop
+                page.locator("#practice-countin-btn").click()
+                page.locator("#btn-stop").click()
+
+                # 1c. Live Follow across piano_sampler (lh) and piano (both) + mid-song hand-switch reset + summary Toast
+                page.locator("#midi-mode-select").select_option("follow")
+                # Start in lh mode (piano_sampler)
+                page.locator("#btn-play").click()
+                page.wait_for_function("() => window.PianoStudioDebug.getPlaybackState().playing === true", timeout=5000)
+                page.wait_for_timeout(150)
+                # Send deterministic target from getFollowTargets() near current unified score sec
+                hit_res = page.evaluate("""() => {
+                  const t = window.PianoStudioDebug.getUnifiedScoreSec();
+                  const targets = window.PianoStudioDebug.getFollowTargets();
+                  const near = targets.find(x => x.status === 'pending' && Math.abs(x.sec - t) <= 0.25) || targets[0];
+                  if (near) window.__mockMidi.noteOn(near.midi);
+                  window.__mockMidi.noteOn(61); // deliberate wrong key
+                  return { t, near, stats: window.PianoStudioDebug.getFollowStats() };
+                }""")
+                assert hit_res["stats"]["judged"] >= 1, f"Expected follow stats judged >= 1 on piano_sampler, got {hit_res}"
+                assert not page.locator("#midi-stats-pill").is_hidden()
+
+                # Mid-song switch hand mode lh -> both: must reset followEval cleanly (missed === 0 immediately after switch)
+                page.locator("#practice-hand-group button[data-hand='both']").click()
+                page.wait_for_timeout(120)
+                stats_after_sw = page.evaluate("() => window.PianoStudioDebug.getFollowStats()")
+                assert stats_after_sw["missed"] == 0, f"Mid-song hand switch must reset followEval without past misses: {stats_after_sw}"
+
+                # Send a note on piano mode then stop -> summary Toast appears
+                page.evaluate("""() => {
+                  const t = window.PianoStudioDebug.getUnifiedScoreSec();
+                  const targets = window.PianoStudioDebug.getFollowTargets();
+                  const near = targets.find(x => x.status === 'pending' && Math.abs(x.sec - t) <= 0.35);
+                  if (near) window.__mockMidi.noteOn(near.midi);
+                  else window.__mockMidi.noteOn(61);
+                }""")
+                page.locator("#btn-stop").click()
+                toast_txt = page.locator("#lyrics-toast").inner_text()
+                assert "跟彈結算" in toast_txt, f"Expected follow summary toast on stop, got {toast_txt!r}"
+
+                # 1d. Live Follow on stems/white-key pack
+                page.locator("#pack-file-input").set_input_files(str(stems_zip_path))
+                page.wait_for_function("() => document.querySelectorAll('.song-card').length >= 2", timeout=20000)
+                page.locator("#btn-play").click()
+                page.wait_for_timeout(200)
+                stems_u = page.evaluate("() => window.PianoStudioDebug.getUnifiedScoreSec()")
+                assert stems_u is not None and stems_u >= 0, f"Expected valid unified score sec on stems pack, got {stems_u}"
+                page.locator("#btn-stop").click()
+
+            assert not console_errors, f"MIDI E2E {label} console errors: {console_errors}"
+            assert not page_errors, f"MIDI E2E {label} page errors: {page_errors}"
+            print(f"  [OK] MIDI E2E {label} viewport emulation passed (overflow={ov})")
+        finally:
+            context.close()
+
+    # 2. Permission denied & unsupported Web MIDI degradation contexts
+    for mode, expected_substr in (("denied", "權限已被拒絕"), ("unsupported", "不支援 Web MIDI")):
+        context = browser.new_context(viewport=VIEWPORTS[0][1])
+        context.add_init_script(_midi_mock_init_script(mode))
+        page = context.new_page()
+        console_errors = []
+        page_errors = []
+        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        try:
+            page.goto(base_url, wait_until="networkidle")
+            page.locator("#pack-file-input").set_input_files(str(midi_zip_path))
+            page.wait_for_function("() => document.querySelectorAll('.song-card').length === 1", timeout=15000)
+            page.locator("#midi-connect-btn").click()
+            page.wait_for_timeout(200)
+            toast_txt = page.locator("#lyrics-toast").inner_text()
+            assert expected_substr in toast_txt, f"Expected {expected_substr!r} toast for mode={mode}, got {toast_txt!r}"
+            assert not console_errors, f"MIDI {mode} console errors: {console_errors}"
+            assert not page_errors, f"MIDI {mode} page errors: {page_errors}"
+            print(f"  [OK] MIDI {mode} graceful degradation verified (toast={toast_txt!r})")
+        finally:
+            context.close()
+
+
 def main() -> int:
     if not (DIST_DIR / "index.html").is_file():
         print(f"ERROR: {DIST_DIR / 'index.html'} not found. Run build_pwa.py first.")
@@ -1037,6 +1476,8 @@ def main() -> int:
         bad_zip.write_bytes(b"NOT A VALID ZIP ARCHIVE 1234567890")
         bundle_zip, bundle_search_term = _prepare_two_song_bundle(tmp_dir, song_id, zip_path)
         print(f"[BUNDLE] Prepared {bundle_zip.name} ({bundle_zip.stat().st_size} bytes)")
+        midi_zip = _prepare_midi_chord_pack(tmp_dir)
+        print(f"[MIDI PACK] Prepared {midi_zip.name} ({midi_zip.stat().st_size} bytes)")
 
         server, _thread, base_url = _start_server(DIST_DIR)
         print(f"[SERVER] Serving {DIST_DIR} at {base_url}")
@@ -1057,6 +1498,7 @@ def main() -> int:
                             label,
                             viewport,
                         )
+                    _run_midi_e2e_checks(browser, base_url, midi_zip, zip_path)
                 finally:
                     browser.close()
         finally:

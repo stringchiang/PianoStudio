@@ -186,31 +186,50 @@ def export_musescore_pdf(musicxml_path: Path, pdf_path: Path,
 # Round-trip 驗證(§12.7;獨立於写出路徑)
 # ---------------------------------------------------------------------------
 def canonical_counter(events: list[NoteEvent]) -> Counter:
-    return Counter((e.midi, round(e.dur, 2)) for e in events)
+    return Counter((round(e.onset, 2), e.midi, round(e.dur, 2)) for e in events)
+
+
+def canonical_staff_counter(events: list[NoteEvent]) -> Counter:
+    return Counter((e.staff, round(e.onset, 2), e.midi, round(e.dur, 2)) for e in events)
 
 
 def roundtrip_midi(mid_path: Path, events: list[NoteEvent], bpm: float) -> dict:
-    """寫出的 .mid → pretty_midi 重讀 → (pitch, dur_beats) 重數-multiset 相等?"""
+    """寫出的 .mid → pretty_midi 重讀 → (onset_beats, pitch, dur_beats) 重數-multiset 相等?"""
     import pretty_midi
     want = canonical_counter(events)
     pm = pretty_midi.PrettyMIDI(str(mid_path))
-    got = Counter((nt.pitch, round((nt.end - nt.start) * bpm / 60.0, 2))
+    got = Counter((round(nt.start * bpm / 60.0, 2), nt.pitch, round((nt.end - nt.start) * bpm / 60.0, 2))
                   for inst in pm.instruments for nt in inst.notes)
     return {"ok": got == want, "n_want": sum(want.values()), "n_got": sum(got.values()),
             "diff": "" if got == want else str(list((want - got).items())[:5])}
 
 
 def roundtrip_musicxml(xml_path: Path, events: list[NoteEvent]) -> dict:
-    """寫出的 .musicxml → music21 重解析 → (pitch.midi, quarterLength) multiset 相等?"""
+    """寫出的 .musicxml → music21 重解析 → (staff, onset_beats, pitch.midi, quarterLength) multiset 相等?"""
     from music21 import converter  # type: ignore
-    want = canonical_counter(events)
+    want = canonical_staff_counter(events)
     s = converter.parse(str(xml_path))
     got: Counter = Counter()
-    for el in s.recurse().notes:
-        if el.isChord:
-            for p in el.pitches:
-                got[(p.midi, round(float(el.quarterLength), 2))] += 1
-        else:
-            got[(el.pitch.midi, round(float(el.quarterLength), 2))] += 1
+    parts = list(s.parts)
+    if len(parts) >= 2:
+        for p_idx, part in enumerate(parts[:2]):
+            staff = "RH" if p_idx == 0 else "LH"
+            for el in part.recurse().notes:
+                onset = round(float(el.getOffsetInHierarchy(part)), 2)
+                ql = round(float(el.quarterLength), 2)
+                if el.isChord:
+                    for p in el.pitches:
+                        got[(staff, onset, p.midi, ql)] += 1
+                else:
+                    got[(staff, onset, el.pitch.midi, ql)] += 1
+    else:
+        for el in s.recurse().notes:
+            onset = round(float(el.getOffsetInHierarchy(s)), 2)
+            ql = round(float(el.quarterLength), 2)
+            if el.isChord:
+                for p in el.pitches:
+                    got[("RH", onset, p.midi, ql)] += 1
+            else:
+                got[("RH", onset, el.pitch.midi, ql)] += 1
     return {"ok": got == want, "n_want": sum(want.values()), "n_got": sum(got.values()),
             "diff": "" if got == want else str(list((want - got).items())[:5])}

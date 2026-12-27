@@ -57,10 +57,19 @@ def validate_input(data: dict, path: Path) -> None:
             f"{path.name}:smoothing.btc_recon_ok != true(輸入必须為 A2 全過産物)")
 
 
+def sanitize_stage2_song_id(raw_stem: str) -> str:
+    """Sanitize a filename stem so stage2 outputs can never escape out_dir."""
+    import re
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(raw_stem or "").strip())
+    s = re.sub(r"\.{2,}", "_", s)
+    s = re.sub(r"[\s_]+", "_", s).strip("._- ")
+    return s[:80] if s else "song"
+
+
 def arrange_song(json_path: Path, out_dir: Path, pattern: str, n_policy: str,
                  key_override: str | None, no_pdf: bool) -> dict:
     """單曲完整管線 [A]→[G]。回傳摘要 dict(含 violations/roundtrip/pdf 状態)。"""
-    song_id = json_path.stem
+    song_id = sanitize_stage2_song_id(json_path.stem)
     data = json.loads(json_path.read_text(encoding="utf-8"))
     validate_input(data, json_path)
     chords: list[dict] = data["chords"]
@@ -329,15 +338,40 @@ ARR_KEYS = ("song_id", "pattern", "n_policy", "grid", "notes", "violations",
             "roundtrip", "pdf", "slices", "counts")
 
 
-def output_is_ready(path: Path) -> bool:
-    """resume 判断:arrangement.json 存在、可解析、過 schema 檢查(§9)。"""
+def output_is_ready(
+    path: Path,
+    *,
+    pattern: str | None = None,
+    n_policy: str | None = None,
+) -> bool:
+    """resume 判断:arrangement.json 存在、可解析、過 schema、零違規、roundtrip/pdf 成功且參數相符。"""
     if not path.is_file():
         return False
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
-    return isinstance(doc, dict) and all(k in doc for k in ARR_KEYS)
+    if not isinstance(doc, dict) or not all(k in doc for k in ARR_KEYS):
+        return False
+    if pattern is not None and doc.get("pattern") != pattern:
+        return False
+    if n_policy is not None and doc.get("n_policy") != n_policy:
+        return False
+    if not isinstance(doc.get("violations"), list) or len(doc["violations"]) > 0:
+        return False
+    rt = doc.get("roundtrip")
+    if not isinstance(rt, dict):
+        return False
+    midi_rt = rt.get("midi")
+    xml_rt = rt.get("musicxml")
+    if not (isinstance(midi_rt, dict) and midi_rt.get("ok") is True):
+        return False
+    if not (isinstance(xml_rt, dict) and xml_rt.get("ok") is True):
+        return False
+    pdf = doc.get("pdf")
+    if not isinstance(pdf, dict) or not (pdf.get("ok") is True or bool(pdf.get("skipped"))):
+        return False
+    return True
 
 
 def collect_json_files(json_dirs: list[Path], only: list[str] | None,

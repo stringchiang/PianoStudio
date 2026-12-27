@@ -43,7 +43,7 @@ sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from stage2_common import ArrangeError  # noqa: E402
 from stage2_pipeline import (  # noqa: E402
-    arrange_song, collect_json_files, output_is_ready)
+    arrange_song, collect_json_files, output_is_ready, sanitize_stage2_song_id)
 from stage2_selftest import run_self_test  # noqa: E402
 
 
@@ -97,9 +97,9 @@ def main(argv: list | None = None) -> int:
     failures: dict[str, str] = {}
     n_ok = 0
     for i, jp in enumerate(picked, 1):
-        song_id = jp.stem
+        song_id = sanitize_stage2_song_id(jp.stem)
         arr_path = args.out_dir / song_id / "arrangement.json"
-        if not args.force and output_is_ready(arr_path):
+        if not args.force and output_is_ready(arr_path, pattern=args.pattern, n_policy=args.n_policy):
             print(f"[{i}/{len(picked)}] {song_id}:resume(輸出已存在且過 schema)→ 跳過")
             n_ok += 1
             continue

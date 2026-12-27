@@ -63,6 +63,7 @@ STATIC_ALLOWED_FILES = frozenset({
     "app.js",
     "piano_roll.js",
     "piano_sampler.js",
+    "midi_practice.js",
     "lyrics_ui.js",
     "practice_tools.js",
     "opensheetmusicdisplay.min.js",

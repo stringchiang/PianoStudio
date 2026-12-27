@@ -395,6 +395,17 @@
             <button id="practice-ab-clear-btn" type="button" class="vp-btn" title="清除 A–B 循環" disabled>✕</button>
             <span id="practice-ab-label" class="practice-ab-label muted small"></span>
           </div>
+          <div id="practice-midi-group" class="practice-group practice-midi-group" role="group" aria-label="USB-MIDI 鍵盤跟彈">
+            <button id="midi-connect-btn" type="button" class="vp-btn" title="連接 USB-MIDI 電鋼琴 (Casio GP-310 等)">🎹 連接 MIDI</button>
+            <select id="midi-device-select" class="compact-select midi-device-select hidden" aria-label="MIDI 輸入裝置"></select>
+            <select id="midi-mode-select" class="compact-select midi-mode-select" aria-label="MIDI 跟彈模式" title="請先連接 USB-MIDI 鍵盤" disabled>
+              <option value="off" selected>MIDI：關閉</option>
+              <option value="wait">⏸ Wait 停等</option>
+              <option value="follow">🎯 自由跟彈</option>
+            </select>
+            <button id="midi-skip-btn" type="button" class="vp-btn hidden" title="跳過目前停等步驟 (Tab)">⏭ 跳過</button>
+            <span id="midi-stats-pill" class="midi-stats-pill hidden" aria-live="polite"></span>
+          </div>
           <div id="practice-sections-bar" class="practice-sections-bar" aria-label="段落快速跳轉"></div>
           <div class="practice-group practice-focus-group">
             <button id="stand-focus-btn" type="button" class="btn btn-ghost small" title="譜架專注模式 (F)">🎼 譜架專注</button>
@@ -414,6 +425,8 @@
         </select>
         <button id="stand-focus-countin-btn" type="button" class="vp-btn" aria-pressed="false" title="預備拍">🥁</button>
         <button id="stand-focus-hand-btn" type="button" class="vp-btn" title="切換雙手／只聽左手／只聽右手">🎹 雙手</button>
+        <button id="stand-focus-wait-btn" type="button" class="vp-btn hidden" title="切換 Wait 停等模式">⏸ Wait</button>
+        <button id="stand-focus-skip-btn" type="button" class="vp-btn hidden" title="跳過目前停等步驟 (Tab)">⏭</button>
         <button id="stand-focus-ab-toggle-btn" type="button" class="vp-btn" disabled title="切換 A–B 循環">🔁</button>
         <select id="stand-section-select" class="compact-select" aria-label="段落跳轉">
           <option value="">段落跳轉…</option>
@@ -634,6 +647,7 @@
   <script src="/static/storage_adapter.js"></script>
   <script src="/static/piano_roll.js"></script>
   <script src="/static/piano_sampler.js"></script>
+  <script src="/static/midi_practice.js"></script>
   <script src="/static/lyrics_ui.js"></script>
   <script src="/static/practice_tools.js"></script>
   <script src="/static/app.js"></script>

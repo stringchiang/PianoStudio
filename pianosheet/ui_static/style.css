@@ -1507,3 +1507,52 @@ body.stand-focus-mode #stage-workspace {
 
 
 
+
+/* ---- Project 4: USB-MIDI Practice Group & Stats Pill ---- */
+.practice-midi-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.practice-midi-group .vp-btn,
+.practice-midi-group .compact-select,
+#stand-focus-wait-btn,
+#stand-focus-skip-btn {
+  min-height: 36px;
+}
+.midi-device-select {
+  max-width: 165px;
+}
+.midi-mode-select {
+  max-width: 135px;
+}
+.midi-stats-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+.midi-stats-pill.hidden,
+.midi-device-select.hidden,
+#midi-skip-btn.hidden,
+#stand-focus-wait-btn.hidden,
+#stand-focus-skip-btn.hidden {
+  display: none;
+}
+#midi-connect-btn.is-connected {
+  border-color: rgba(34, 197, 94, 0.65);
+  color: #86efac;
+}
+#stand-focus-wait-btn.active {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}

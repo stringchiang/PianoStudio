@@ -1583,6 +1583,7 @@
       highlightPresetButtons();
       updateTransportReadout(targetPianoSec, getPianoDuration());
       syncVisualsToTime(targetPianoSec, "piano", wasPlaying);
+      rebuildMidiPracticeEngines({ preserveSec: targetPianoSec });
       window.LyricsUI?.showToast?.("已切至合成琴譜單手跟練", "info", 2800);
       practiceCtrl?.notifyExternalSeek?.(targetPianoSec);
       if (wasPlaying) {
@@ -1593,9 +1594,10 @@
     }
 
     const st = getActivePlaybackState();
-    const wasPlaying = st.playing && transportSource === "piano";
-    const cur = transportSource === "piano" ? st.t : samplerOffsetSec;
+    const wasPlaying = st.playing && (transportSource === "piano" || st.path === "midi_wait");
+    const cur = transportSource === "piano" || st.path === "midi_wait" ? st.t : samplerOffsetSec;
 
+    if (waitPlaying) stopMidiWait(false);
     stopPianoSampler(false);
     stopPianoWa(false);
     if (!audioPiano.paused) audioPiano.pause();
@@ -1608,6 +1610,7 @@
       try { audioPiano.currentTime = cur; } catch { /* ignore */ }
     }
     syncHandPracticeUi();
+    rebuildMidiPracticeEngines({ preserveSec: cur });
     practiceCtrl?.notifyExternalSeek?.(cur);
     if (wasPlaying) {
       unlockAudioContextSync();
@@ -1704,9 +1707,404 @@
   }
   let playRequestGen = 0;
   let practiceCtrl = null;
+
+  // ---- Project 4: USB-MIDI Practice (Wait Mode & Live Follow) ----
+  const midiConnectBtn = document.getElementById("midi-connect-btn");
+  const midiDeviceSelect = document.getElementById("midi-device-select");
+  const midiModeSelect = document.getElementById("midi-mode-select");
+  const midiSkipBtn = document.getElementById("midi-skip-btn");
+  const midiStatsPill = document.getElementById("midi-stats-pill");
+  const standFocusWaitBtn = document.getElementById("stand-focus-wait-btn");
+  const standFocusSkipBtn = document.getElementById("stand-focus-skip-btn");
+
+  let midiPracticeMode = "off"; // "off" | "wait" | "follow"
+  let waitPlaying = false;
+  let waitEngine = null;
+  let followEval = null;
+  let waitStartCtxTime = 0;
+  let lastWaitTickMs = 0;
+  let lastAccompTriggerCtxTime = null;
+  let midiManager = null;
+
+  function getActiveBpm() {
+    if (currentSyncMap && Number.isFinite(currentSyncMap.bpm) && currentSyncMap.bpm > 0) {
+      return currentSyncMap.bpm;
+    }
+    if (pianoRoll && Number.isFinite(pianoRoll.bpm) && pianoRoll.bpm > 0) {
+      return pianoRoll.bpm;
+    }
+    return 120;
+  }
+
+  function getUnifiedScoreSec(st) {
+    if (!st || !Number.isFinite(st.t)) return null;
+    if (st.path === "midi_wait") return st.t;
+    const bpm = getActiveBpm();
+    const toPianoSec = (wn) =>
+      window.PianoSampler?.wnToPianoSec
+        ? window.PianoSampler.wnToPianoSec(wn, bpm)
+        : Math.max(0, (Number(wn) || 0) * (240 / bpm));
+    if (currentSyncMap) {
+      return toPianoSec(timeToWholeNotes(st.t, st.mode));
+    }
+    if (st.mode === "piano") return st.t;
+    const fbMap = practiceCtrl?.getEffectiveSyncMap?.();
+    if (fbMap && Array.isArray(fbMap.measures) && fbMap.measures.length > 0) {
+      const m0 = fbMap.measures[0];
+      const mLast = fbMap.measures[fbMap.measures.length - 1];
+      const aSpan = (mLast.audio_end_s || 0) - (m0.audio_start_s || 0);
+      const wnSpan = (mLast.score_end_wn || 0) - (m0.score_start_wn || 0);
+      if (aSpan > 0 && wnSpan > 0) {
+        const frac = Math.max(0, (st.t - (m0.audio_start_s || 0)) / aSpan);
+        return toPianoSec((m0.score_start_wn || 0) + frac * wnSpan);
+      }
+    }
+    return null;
+  }
+
+  function syncMidiOverlayToRoll(explicitWaitingMidis = null) {
+    if (!pianoRoll?.setMidiOverlay) return;
+    const mgrState = midiManager?.getState?.();
+    const waitingMidis =
+      explicitWaitingMidis !== null
+        ? explicitWaitingMidis
+        : midiPracticeMode === "wait" && waitEngine
+        ? waitEngine.getState().waitingMidis
+        : [];
+    pianoRoll.setMidiOverlay({
+      pressedMidis: mgrState ? mgrState.pressedMidis : new Set(),
+      waitingMidis,
+      flashes: mgrState ? mgrState.flashes : new Map(),
+    });
+  }
+
+  function updateMidiStatsUi() {
+    if (!midiStatsPill) return;
+    if (midiPracticeMode !== "follow" || !followEval) {
+      midiStatsPill.classList.add("hidden");
+      midiStatsPill.textContent = "";
+      return;
+    }
+    const stats = followEval.getStats();
+    if (!stats || stats.judged === 0) {
+      midiStatsPill.classList.add("hidden");
+      midiStatsPill.textContent = "";
+      return;
+    }
+    const missOrWrong = stats.wrong + stats.missed;
+    midiStatsPill.textContent = `✓ ${stats.hits} · ✗ ${missOrWrong} · ${stats.accuracyPct ?? 0}%`;
+    midiStatsPill.classList.remove("hidden");
+  }
+
+  function showFollowSummaryToastIfNeeded() {
+    if (midiPracticeMode !== "follow" || !followEval) return;
+    const stats = followEval.getStats();
+    if (stats && stats.judged >= 1) {
+      window.LyricsUI?.showToast?.(
+        `跟彈結算：命中 ${stats.hits} · 誤觸 ${stats.wrong} · 漏彈 ${stats.missed} · 正確率 ${stats.accuracyPct ?? 0}%`,
+        "info",
+        4500
+      );
+    }
+  }
+
+  function syncMidiControlsUi() {
+    const supported = Boolean(midiManager?.isSupported?.());
+    const st = midiManager?.getState?.() || { connected: false, devices: [], selectedDeviceId: null };
+    if (midiConnectBtn) {
+      if (!supported) {
+        midiConnectBtn.textContent = "🎹 MIDI (不支援)";
+        midiConnectBtn.classList.remove("is-connected");
+      } else if (st.connected) {
+        midiConnectBtn.textContent = "🎹 MIDI 已連線";
+        midiConnectBtn.classList.add("is-connected");
+      } else {
+        midiConnectBtn.textContent = "🎹 連接 MIDI";
+        midiConnectBtn.classList.remove("is-connected");
+      }
+    }
+    if (midiDeviceSelect) {
+      const connectedDevs = (st.devices || []).filter((d) => d.state === "connected");
+      if (connectedDevs.length > 0) {
+        midiDeviceSelect.innerHTML = "";
+        for (const d of connectedDevs) {
+          const opt = document.createElement("option");
+          opt.value = d.id;
+          opt.textContent = d.name || d.id;
+          if (d.id === st.selectedDeviceId) opt.selected = true;
+          midiDeviceSelect.appendChild(opt);
+        }
+        midiDeviceSelect.classList.remove("hidden");
+      } else {
+        midiDeviceSelect.classList.add("hidden");
+      }
+    }
+    if (midiModeSelect) {
+      midiModeSelect.disabled = !st.connected;
+      midiModeSelect.title = st.connected ? "選擇 USB-MIDI 練習模式" : "請先連接 USB-MIDI 鍵盤";
+      midiModeSelect.value = midiPracticeMode;
+    }
+    const isWait = midiPracticeMode === "wait";
+    midiSkipBtn?.classList.toggle("hidden", !isWait);
+    standFocusWaitBtn?.classList.toggle("hidden", !st.connected);
+    standFocusWaitBtn?.classList.toggle("active", isWait);
+    standFocusSkipBtn?.classList.toggle("hidden", !isWait);
+    updateMidiStatsUi();
+  }
+
+  function stopMidiWait(resetToStart = false) {
+    waitPlaying = false;
+    waitStartCtxTime = 0;
+    if (activeAudioMode === "midi_wait") {
+      stopRaf();
+    }
+    pianoSampler?.stopAllVoices?.();
+    if (resetToStart && waitEngine) {
+      waitEngine.seekToSec(0);
+    }
+    syncMidiOverlayToRoll(resetToStart ? [] : null);
+  }
+
+  function rebuildMidiPracticeEngines({ preserveSec = null } = {}) {
+    if (!window.PianoMidiPractice) {
+      waitEngine = null;
+      followEval = null;
+      return;
+    }
+    const notes = pianoRoll?.getNotes?.() || [];
+    if (!notes.length) {
+      waitEngine = null;
+      followEval = null;
+      syncMidiOverlayToRoll([]);
+      updateMidiStatsUi();
+      return;
+    }
+    const bpm = getActiveBpm();
+    const canSplit = canUseSingleHandSplit();
+    const steps = window.PianoMidiPractice.buildPracticeSteps(notes, bpm, {
+      handPracticeMode,
+      canSplitHands: canSplit,
+    });
+    const dur = getPianoDuration();
+    waitEngine = window.PianoMidiPractice.createWaitEngine({ steps, durationSec: dur });
+    followEval = window.PianoMidiPractice.createFollowEvaluator({
+      notes,
+      bpm,
+      handPracticeMode,
+      canSplitHands: canSplit,
+    });
+    if (typeof preserveSec === "number" && Number.isFinite(preserveSec) && preserveSec > 0) {
+      waitEngine.seekToSec(preserveSec);
+      followEval.reset(preserveSec);
+    }
+    syncMidiOverlayToRoll();
+    updateMidiStatsUi();
+  }
+
+  function setMidiPracticeMode(nextMode) {
+    if (!["off", "wait", "follow"].includes(nextMode)) return;
+    if (nextMode === midiPracticeMode) {
+      syncMidiControlsUi();
+      return;
+    }
+    const prevMode = midiPracticeMode;
+    if (prevMode === "wait") {
+      stopMidiWait(false);
+    } else if (prevMode === "follow") {
+      showFollowSummaryToastIfNeeded();
+    }
+    midiPracticeMode = nextMode;
+    if (nextMode === "wait") {
+      if (!waitEngine) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      const st = getActivePlaybackState();
+      const targetSec = getUnifiedScoreSec(st);
+      if (waitEngine && targetSec !== null) {
+        waitEngine.seekToSec(targetSec);
+      }
+      if (isCurrentlyPlaying()) {
+        pauseActiveTransport();
+      }
+    } else if (nextMode === "follow") {
+      if (!followEval) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      const scoreSec = getUnifiedScoreSec(getActivePlaybackState());
+      if (followEval && scoreSec !== null) {
+        followEval.reset(scoreSec);
+      }
+    } else {
+      midiManager?.clearOverlay?.();
+    }
+    syncMidiControlsUi();
+    syncMidiOverlayToRoll();
+  }
+
+  function skipWaitStep() {
+    if (midiPracticeMode !== "wait" || !waitEngine) return false;
+    const r = waitEngine.skipCurrentStep();
+    if (!r.skipped) return false;
+    if (r.triggerAccomp && r.triggerAccomp.length > 0 && pianoSampler?.isLoaded?.()) {
+      const ctx = unlockAudioContextSync();
+      if (ctx) {
+        pianoSampler.triggerNotes(r.triggerAccomp, {
+          audioCtx: ctx,
+          bpm: getActiveBpm(),
+          rate: getSpeed(),
+          anchorSec: r.acompAnchorSec,
+        });
+        lastAccompTriggerCtxTime = ctx.currentTime + 0.005;
+      }
+    }
+    lastWaitTickMs = performance.now();
+    syncMidiOverlayToRoll([]);
+    return true;
+  }
+
+  function isCountInBlockingWait() {
+    if (practiceCtrl?.isCountInActive?.()) return true;
+    if (waitStartCtxTime > 0 && audioCtx && audioCtx.currentTime < waitStartCtxTime) return true;
+    return false;
+  }
+
+  function initMidiManager() {
+    if (!window.PianoMidiPractice || typeof window.PianoMidiPractice.createMidiManager !== "function") {
+      return;
+    }
+    midiManager = window.PianoMidiPractice.createMidiManager({
+      onOverlayChange: () => {
+        syncMidiOverlayToRoll();
+      },
+      onNoteOn: (msg) => {
+        if (!msg || !Number.isFinite(msg.midi)) return;
+        if (midiPracticeMode === "wait") {
+          if (!waitPlaying || !waitEngine || isCountInBlockingWait()) return;
+          const r = waitEngine.handleNoteOn(msg.midi, { rate: getSpeed() });
+          if (r.status === "partial_hit" || r.status === "hit") {
+            midiManager.setFlash(msg.midi, "hit");
+            syncMidiOverlayToRoll(r.remainingMidis);
+          } else if (r.status === "step_complete") {
+            midiManager.setFlash(msg.midi, "hit");
+            if (r.triggerAccomp && r.triggerAccomp.length > 0 && pianoSampler?.isLoaded?.()) {
+              const ctx = unlockAudioContextSync();
+              if (ctx) {
+                pianoSampler.triggerNotes(r.triggerAccomp, {
+                  audioCtx: ctx,
+                  bpm: getActiveBpm(),
+                  rate: getSpeed(),
+                  anchorSec: r.acompAnchorSec,
+                });
+                lastAccompTriggerCtxTime = ctx.currentTime + 0.005;
+              }
+            }
+            lastWaitTickMs = performance.now();
+            syncMidiOverlayToRoll([]);
+          } else if (r.status === "wrong") {
+            midiManager.setFlash(msg.midi, "wrong");
+            syncMidiOverlayToRoll(r.remainingMidis);
+          }
+          return;
+        }
+        if (midiPracticeMode === "follow" && followEval && isCurrentlyPlaying()) {
+          const scoreSec = getUnifiedScoreSec(getActivePlaybackState());
+          if (scoreSec === null) return;
+          const r = followEval.handleNoteOn(msg.midi, scoreSec, getSpeed());
+          if (r.status === "hit") {
+            midiManager.setFlash(msg.midi, "hit");
+          } else if (r.status === "wrong") {
+            midiManager.setFlash(msg.midi, "wrong");
+          }
+          updateMidiStatsUi();
+        }
+      },
+      onDeviceStateChange: (ev) => {
+        if (ev && ev.type === "disconnected") {
+          if (waitPlaying) {
+            stopMidiWait(false);
+            syncStatus.textContent = "跟隨：已暫停";
+            releaseWakeLock();
+          }
+          window.LyricsUI?.showToast?.("MIDI 裝置已中斷連線", "info", 3500);
+        }
+        syncMidiControlsUi();
+        syncMidiOverlayToRoll();
+      },
+      onUnsupported: () => {
+        window.LyricsUI?.showToast?.(
+          "此瀏覽器不支援 Web MIDI（iPad 請使用 Web MIDI Browser 開啟，或使用電腦版 Chrome / Edge）",
+          "info",
+          5000
+        );
+      },
+    });
+
+    midiConnectBtn?.addEventListener("click", async () => {
+      midiConnectBtn.blur();
+      if (!midiManager.isSupported()) {
+        window.LyricsUI?.showToast?.(
+          "此瀏覽器不支援 Web MIDI（iPad 請使用 Web MIDI Browser 開啟，或使用電腦版 Chrome / Edge）",
+          "info",
+          5000
+        );
+        return;
+      }
+      const res = await midiManager.connect();
+      if (!res.ok) {
+        if (res.reason === "denied") {
+          window.LyricsUI?.showToast?.(
+            "MIDI 權限已被拒絕，請於瀏覽器設定允許 MIDI 存取後重試",
+            "error",
+            4500
+          );
+        } else if (res.reason === "error") {
+          window.LyricsUI?.showToast?.("無法連接 MIDI 裝置，請確認 USB 線材與瀏覽器權限", "error", 4500);
+        }
+      } else if (!res.selectedId) {
+        window.LyricsUI?.showToast?.("已取得 MIDI 權限，但目前未偵測到已連接的鍵盤", "info", 3500);
+      }
+      syncMidiControlsUi();
+    });
+
+    midiDeviceSelect?.addEventListener("change", () => {
+      midiManager.selectDevice(midiDeviceSelect.value, true);
+      syncMidiControlsUi();
+    });
+
+    midiModeSelect?.addEventListener("change", () => {
+      setMidiPracticeMode(midiModeSelect.value);
+    });
+
+    midiSkipBtn?.addEventListener("click", () => {
+      midiSkipBtn.blur();
+      skipWaitStep();
+    });
+
+    standFocusWaitBtn?.addEventListener("click", () => {
+      standFocusWaitBtn.blur();
+      setMidiPracticeMode(midiPracticeMode === "wait" ? "off" : "wait");
+    });
+
+    standFocusSkipBtn?.addEventListener("click", () => {
+      standFocusSkipBtn.blur();
+      skipWaitStep();
+    });
+
+    window.addEventListener("blur", () => {
+      midiManager?.handleWindowBlur?.();
+    });
+
+    syncMidiControlsUi();
+  }
+  initMidiManager();
+
   function getActivePlaybackState() {
     if (activeAudioMode === "compare" && !audioCompare.paused) {
       return { t: audioCompare.currentTime || 0, mode: "compare", path: "compare_html", playing: true };
+    }
+    if (midiPracticeMode === "wait" && (waitPlaying || waitEngine)) {
+      return {
+        t: waitEngine ? waitEngine.getCurrentTime() : 0,
+        mode: "piano",
+        path: "midi_wait",
+        playing: waitPlaying,
+      };
     }
     if (transportSource === "stems") {
       const path = stemMediaActive ? "stems_media" : "stems_wa";
@@ -1736,6 +2134,26 @@
     const song = getActiveSong();
     if (!song) return false;
     const reqGen = expectedGen !== null ? expectedGen : ++playRequestGen;
+    if (midiPracticeMode === "wait") {
+      if (!waitEngine) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      const hasNotes = Boolean(waitEngine && (pianoRoll?.getNotes?.()?.length || 0) > 0);
+      if (!hasNotes) return false;
+      if (handPracticeMode === "both" || !canUseSingleHandSplit()) {
+        return true;
+      }
+      if (!pianoSampler) return false;
+      const ctx = unlockAudioContextSync();
+      if (!ctx) return false;
+      try {
+        if (ctx.state !== "running") await ctx.resume();
+        if (reqGen !== playRequestGen) return false;
+        await pianoSampler.ensureLoaded(ctx);
+        if (reqGen !== playRequestGen) return false;
+      } catch (_) {
+        return false;
+      }
+      return true;
+    }
     if (transportSource === "stems") {
       const resolved = resolveActiveStemsEntry(song, activeTransposeSemitones);
       if (!resolved.entry) return false;
@@ -1806,9 +2224,17 @@
   }
   function stopAllPlayback(resetToStart = false) {
     // User-initiated stop ALWAYS takes priority over A-B wrapInProgress and Count-in
+    if (midiPracticeMode === "follow" && followEval) {
+      showFollowSummaryToastIfNeeded();
+      if (resetToStart) {
+        followEval.reset(0);
+        updateMidiStatsUi();
+      }
+    }
     playRequestGen += 1;
     practiceCtrl?.cancelCountIn?.();
     practiceCtrl?.setWrapInProgress?.(false);
+    stopMidiWait(resetToStart);
     stopRaf();
     stopStemNodes(resetToStart);
     stopPianoSampler(resetToStart);
@@ -1983,6 +2409,48 @@
       rafId = requestAnimationFrame(transportTick);
       return;
     }
+    if (activeAudioMode === "midi_wait") {
+      if (!waitPlaying || !waitEngine) { rafId = null; return; }
+      if (isCountInBlockingWait()) {
+        // Strictly freeze Wait Engine during Count-in and pre-downbeat tail (never call advance(0))
+        lastWaitTickMs = performance.now();
+        rafId = requestAnimationFrame(transportTick);
+        return;
+      }
+      const nowMs = performance.now();
+      const dtSec = Math.min(0.05, Math.max(0, (nowMs - lastWaitTickMs) / 1000));
+      lastWaitTickMs = nowMs;
+      const startCtxGuard = waitStartCtxTime;
+      waitStartCtxTime = 0;
+
+      const res = waitEngine.advance(dtSec, { rate: getSpeed(), abEndSec: null });
+      if (res.triggerAccomp && res.triggerAccomp.length > 0 && pianoSampler?.isLoaded?.()) {
+        const ctx = unlockAudioContextSync();
+        if (ctx) {
+          const effStartCtx = startCtxGuard > 0 ? Math.max(ctx.currentTime + 0.005, startCtxGuard) : ctx.currentTime + 0.005;
+          pianoSampler.triggerNotes(res.triggerAccomp, {
+            audioCtx: ctx,
+            bpm: getActiveBpm(),
+            rate: getSpeed(),
+            anchorSec: res.acompAnchorSec,
+            startAtCtxTime: startCtxGuard > 0 ? startCtxGuard : null,
+          });
+          lastAccompTriggerCtxTime = effStartCtx;
+        }
+      }
+      const dur = getPianoDuration();
+      updateTransportReadout(res.currentSec, dur);
+      syncVisualsToTime(res.currentSec, "piano", true);
+      syncMidiOverlayToRoll(res.waitingMidis);
+      if (!practiceCtrl?.isWrapInProgress?.() && res.ended) {
+        if (!practiceCtrl?.handleEndedForLoop?.(getActivePlaybackState())) {
+          stopAllPlayback(true);
+          return;
+        }
+      }
+      rafId = requestAnimationFrame(transportTick);
+      return;
+    }
     if (activeAudioMode === "stems") {
       if (!stemPlaying) { rafId = null; return; }
       const cur = getStemCurrentTime();
@@ -2029,6 +2497,13 @@
       const cur = el.currentTime || 0;
       updateTransportReadout(cur, el.duration || 0);
       syncVisualsToTime(cur, activeAudioMode, true);
+    }
+    if (midiPracticeMode === "follow" && followEval && isCurrentlyPlaying()) {
+      const scoreSec = getUnifiedScoreSec(getActivePlaybackState());
+      if (scoreSec !== null) {
+        followEval.advance(scoreSec, getSpeed());
+        updateMidiStatsUi();
+      }
     }
     rafId = requestAnimationFrame(transportTick);
   }
@@ -2164,6 +2639,55 @@
     unlockAudioContextSync();
     const song = getActiveSong();
     if (!song) return;
+
+    if (midiPracticeMode === "wait") {
+      if (!waitEngine) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      if (!waitEngine) return;
+      if (transportSource === "stems") {
+        const curAudioSec = getStemCurrentTime();
+        const wn = timeToWholeNotes(curAudioSec, "compare");
+        const bpm = getActiveBpm();
+        const targetPianoSec = window.PianoSampler?.wnToPianoSec
+          ? window.PianoSampler.wnToPianoSec(wn, bpm)
+          : Math.max(0, wn * (240 / bpm));
+        stopStemNodes(false);
+        transportSource = "piano";
+        highlightPresetButtons();
+        waitEngine.seekToSec(targetPianoSec);
+      }
+      stopPianoSampler(false);
+      stopPianoWa(false);
+      if (!audioPiano.paused) audioPiano.pause();
+      if (!audioCompare.paused) audioCompare.pause();
+      if (handPracticeMode !== "both" && canUseSingleHandSplit() && pianoSampler && !pianoSampler.isLoaded()) {
+        const ctx = unlockAudioContextSync();
+        if (ctx) {
+          try {
+            if (ctx.state !== "running") await ctx.resume();
+            await pianoSampler.ensureLoaded(ctx);
+          } catch (_) { /* ignore */ }
+        }
+      }
+      activeAudioMode = "midi_wait";
+      waitStartCtxTime = startAtCtxTime || 0;
+      waitPlaying = true;
+      lastWaitTickMs = performance.now();
+      syncStatus.textContent = "⏸ Wait 跟彈中";
+      stopRaf();
+      rafId = requestAnimationFrame(transportTick);
+      acquireWakeLock();
+      syncMidiOverlayToRoll();
+      return;
+    }
+
+    if (midiPracticeMode === "follow" && followEval && !isCurrentlyPlaying()) {
+      const startScoreSec = getUnifiedScoreSec(getActivePlaybackState());
+      if (startScoreSec !== null) {
+        followEval.reset(startScoreSec);
+        updateMidiStatsUi();
+      }
+    }
+
     const resolvedStems = resolveActiveStemsEntry(song, activeTransposeSemitones);
     if (transportSource === "stems" && resolvedStems.entry) {
       stopPianoSampler(false);
@@ -2225,7 +2749,13 @@
     playRequestGen += 1;
     practiceCtrl?.cancelCountIn?.();
     practiceCtrl?.setWrapInProgress?.(false);
-    if (stemPlaying) {
+    if (waitPlaying) {
+      stopMidiWait(false);
+      if (waitEngine) {
+        pianoRoll?.setTime(timeToWholeNotes(waitEngine.getCurrentTime(), "piano"), false);
+      }
+      syncStatus.textContent = "跟隨：已暫停";
+    } else if (stemPlaying) {
       stopRaf();
       stopStemNodes(false);
       pianoRoll?.setTime(timeToWholeNotes(stemOffsetSec, "compare"), false);
@@ -2253,6 +2783,18 @@
   function seekActiveTransport(targetSec) {
     const song = getActiveSong();
     if (!song) return;
+    if (midiPracticeMode === "wait" && waitEngine) {
+      const dur = getPianoDuration();
+      const clamped = Math.max(0, Math.min(dur || targetSec, targetSec));
+      // Preserve waitPlaying so A-B loop wrap (fromLoop: true) & playing seek continue seamlessly
+      waitEngine.seekToSec(clamped);
+      pianoSampler?.stopAllVoices?.();
+      lastWaitTickMs = performance.now();
+      updateTransportReadout(clamped, dur);
+      syncVisualsToTime(clamped, "piano", waitPlaying);
+      syncMidiOverlayToRoll();
+      return;
+    }
     const resolvedStems = resolveActiveStemsEntry(song, activeTransposeSemitones);
     if (transportSource === "stems" && resolvedStems.entry) {
       const clamped = Math.max(0, Math.min(stemDurationSec || 0, targetSec));
@@ -2290,10 +2832,28 @@
         syncVisualsToTime(clamped, "piano", !audioPiano.paused);
       }
     }
+    if (midiPracticeMode === "follow" && followEval) {
+      const scoreSec = getUnifiedScoreSec({
+        t: targetSec,
+        mode: transportSource === "stems" ? "compare" : "piano",
+        path: "",
+      });
+      if (scoreSec !== null) {
+        followEval.reset(scoreSec);
+        updateMidiStatsUi();
+      }
+    }
   }
 
   function isCurrentlyPlaying() {
-    return stemPlaying || Boolean(pianoSampler?.isPlaying?.()) || pianoWa.playing || !audioPiano.paused || !audioCompare.paused;
+    return (
+      waitPlaying ||
+      stemPlaying ||
+      Boolean(pianoSampler?.isPlaying?.()) ||
+      pianoWa.playing ||
+      !audioPiano.paused ||
+      !audioCompare.paused
+    );
   }
 
   btnPlay?.addEventListener("click", () => {
@@ -2540,6 +3100,7 @@
     }
   });
   audioPiano.addEventListener("play", () => {
+    if (waitPlaying) stopMidiWait(false);
     if (stemPlaying) stopStemNodes(false);
     if (pianoSampler?.isPlaying?.()) stopPianoSampler(false);
     if (handPracticeMode !== "both") {
@@ -2564,11 +3125,13 @@
     }
   });
   audioPiano.addEventListener("seeked", () => {
+    if (activeAudioMode === "midi_wait") return;
     practiceCtrl?.setWrapInProgress?.(false);
     syncVisualsToTime(audioPiano.currentTime || 0, "piano", !audioPiano.paused);
   });
 
   audioCompare.addEventListener("play", () => {
+    if (waitPlaying) stopMidiWait(false);
     if (stemPlaying) stopStemNodes(false);
     if (pianoSampler?.isPlaying?.()) stopPianoSampler(false);
     if (!audioPiano.paused) audioPiano.pause();
@@ -2625,6 +3188,11 @@
       } else {
         stopAllPlayback(true);
       }
+      return;
+    }
+    if (e.code === "Tab" && midiPracticeMode === "wait" && waitPlaying && waitEngine?.getState?.().waiting) {
+      e.preventDefault();
+      skipWaitStep();
       return;
     }
     if (e.code === "Space") {
@@ -2856,11 +3424,18 @@
     currentXmlKey = key;
     osmdRenderedKey = "";
     pendingOsmdXml = null;
+    if (waitPlaying) {
+      stopMidiWait(false);
+    }
     if (pianoSampler?.isPlaying?.()) {
       stopPianoSampler(false);
       stopRaf();
     }
     currentSyncMap = null;
+    waitEngine = null;
+    followEval = null;
+    syncMidiOverlayToRoll([]);
+    updateMidiStatsUi();
     practiceCtrl?.onScoreReset?.();
     const token = ++renderToken;
     clearHighlights();
@@ -2891,6 +3466,7 @@
 
       pianoRoll?.setScore(xmlText, currentSyncMap?.bpm || 100);
       syncHandPracticeUi();
+      rebuildMidiPracticeEngines({ preserveSec: 0 });
       updateSolfegeKeyBadge(0);
       pendingOsmdXml = xmlText;
 
@@ -4105,6 +4681,8 @@
         transportSource,
         activeAudioMode,
         handPracticeMode,
+        midiPracticeMode,
+        waitPlaying: Boolean(waitPlaying),
         canSplitHands: canUseSingleHandSplit(),
         samplerPlaying: Boolean(pianoSampler?.isPlaying?.()),
         samplerRate: pianoSampler?.getRate?.() ?? 1.0,
@@ -4120,6 +4698,28 @@
         activeStemCacheKey,
       };
     },
+    getMidiState: () => {
+      const ms = midiManager?.getState?.();
+      return {
+        mode: midiPracticeMode,
+        waitPlaying: Boolean(waitPlaying),
+        supported: Boolean(ms?.supported),
+        connected: Boolean(ms?.connected),
+        selectedDeviceId: ms?.selectedDeviceId || null,
+        selectedDeviceName: ms?.selectedDeviceName || "",
+        pressedMidis: ms ? Array.from(ms.pressedMidis) : [],
+        sustainDown: Boolean(ms?.sustainDown),
+        rollOverlay: pianoRoll?.getMidiOverlay?.() || null,
+      };
+    },
+    setMidiPracticeMode: (mode) => setMidiPracticeMode(mode),
+    getWaitEngineState: () => (waitEngine ? waitEngine.getState() : null),
+    getFollowStats: () => (followEval ? followEval.getStats() : null),
+    getFollowTargets: () => (followEval ? followEval.getTargets() : []),
+    getUnifiedScoreSec: () => getUnifiedScoreSec(getActivePlaybackState()),
+    getLastAccompTriggerCtxTime: () => lastAccompTriggerCtxTime,
+    getWaitStartCtxTime: () => waitStartCtxTime,
+    getAudioCtxCurrentTime: () => (audioCtx ? audioCtx.currentTime : 0),
   };
 
   refreshBtn?.addEventListener("click", loadSongs);

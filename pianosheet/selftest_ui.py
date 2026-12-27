@@ -1409,6 +1409,7 @@ def _test_16_dual_mode_pwa_wiring() -> str:
             "/static/app.js",
             "/static/lyrics_ui.js",
             "/static/storage_adapter.js",
+            "/static/midi_practice.js",
             "/static/style.css",
         ):
             body = c.get(static_path).data.decode("utf-8")
@@ -1959,6 +1960,51 @@ def _test_23_project3_ui_wiring() -> str:
     return "Project 3 UI markers, script order, /static/ cleanliness, and app.js hooks PASS"
 
 
+def _test_24_midi_practice_wiring() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+        try:
+            resp = c.get("/static/midi_practice.js")
+            assert resp.status_code == 200, f"/static/midi_practice.js returned {resp.status_code}"
+            midi_js = resp.data.decode("utf-8")
+            assert "/static/" not in midi_js, "Forbidden '/static/' literal in midi_practice.js"
+            for sym in (
+                "PianoMidiPractice",
+                "createWaitEngine",
+                "createFollowEvaluator",
+                "createMidiManager",
+            ):
+                assert sym in midi_js, f"midi_practice.js missing symbol: {sym}"
+
+            html = c.get("/").data.decode("utf-8")
+            for marker in (
+                "midi-connect-btn",
+                "midi-device-select",
+                "midi-mode-select",
+                "midi-skip-btn",
+                "midi-stats-pill",
+                "stand-focus-wait-btn",
+                "stand-focus-skip-btn",
+            ):
+                assert marker in html, f"index.html missing Project 4 marker: {marker}"
+
+            idx_sampler = html.find("/static/piano_sampler.js")
+            idx_midi = html.find("/static/midi_practice.js")
+            idx_app = html.find("/static/app.js")
+            assert 0 <= idx_sampler < idx_midi < idx_app, (
+                "midi_practice.js must load after piano_sampler.js and before app.js"
+            )
+        finally:
+            if hasattr(app, "close_lan_share"):
+                app.close_lan_share()
+    return "Project 4 MIDI practice asset, script order, DOM markers & /static/ cleanliness PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1984,6 +2030,7 @@ def run_self_test() -> int:
         ("21 Practice tools wiring", _test_21_practice_tools_wiring),
         ("22 Shifted stems API & static sample bank", _test_22_shifted_stems_api_and_static_bank),
         ("23 Project 3 UI wiring", _test_23_project3_ui_wiring),
+        ("24 MIDI practice wiring", _test_24_midi_practice_wiring),
     ]
     passed = 0
     for name, fn in tests:

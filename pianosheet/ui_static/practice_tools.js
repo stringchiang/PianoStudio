@@ -1620,7 +1620,9 @@
       syncButtonsUi();
     }
 
-    return {
+    let lastActiveController = null;
+
+    const controller = {
       onScoreReset,
       onScoreRendered,
       onLayoutChanged,
@@ -1641,7 +1643,15 @@
       toggleAbLoop,
       toggleCountIn,
       getEffectiveSyncMap,
+      getMeasureBoxes: () => measureBoxes.slice(),
     };
+    _activePracticeController = controller;
+    return controller;
+  }
+
+  let _activePracticeController = null;
+  function getActiveController() {
+    return _activePracticeController;
   }
 
   return {
@@ -1658,5 +1668,6 @@
     extractOsmdMeasureBoxes,
     createCountInScheduler,
     initPracticeController,
+    getActiveController,
   };
 });

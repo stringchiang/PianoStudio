@@ -1432,10 +1432,10 @@
     const st = getActivePlaybackState();
     return { t: st.t, mode: st.mode, playing: st.playing };
   }
-  async function prepareActiveTransportForCountIn() {
+  async function prepareActiveTransportForCountIn(expectedGen = null) {
     const song = getActiveSong();
     if (!song) return false;
-    const reqGen = ++playRequestGen;
+    const reqGen = expectedGen !== null ? expectedGen : ++playRequestGen;
     if (transportSource === "stems" && song.stems) {
       const bufs = await ensureStemBuffers(song);
       if (reqGen !== playRequestGen) return false;
@@ -1484,7 +1484,7 @@
       await playActiveTransport();
       return;
     }
-    const prepared = await prepareActiveTransportForCountIn();
+    const prepared = await prepareActiveTransportForCountIn(reqGen);
     if (reqGen !== playRequestGen) return;
     if (!prepared) return;
     practiceCtrl.startCountInThenPlay();

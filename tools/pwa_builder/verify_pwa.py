@@ -332,7 +332,7 @@ def _run_viewport_check(
     offline_state = {"offline": False}
 
     def on_request(req) -> None:
-        if "/api/" in req.url:
+        if "/api/" in req.url or "/files/" in req.url:
             api_requests.append(req.url)
 
     def on_response(resp) -> None:
@@ -484,6 +484,146 @@ def _run_viewport_check(
         ktv_bar = page.locator("#piano-karaoke-bar")
         if ktv_bar.is_visible():
             print("  [OK] KTV karaoke bar visible")
+
+        # 6b. Practice Tools behavior verification (sections, tap-measure seek, A-B loop & wrap, count-in cancel, stand focus)
+        page.locator("#practice-bar").wait_for(state="visible", timeout=5000)
+        sec_btns = page.locator("#practice-sections-bar button")
+        sec_count = sec_btns.count()
+        assert sec_count >= 1, f"Expected >= 1 section jump buttons, got {sec_count}"
+        print(f"  [OK] Practice sections rendered ({sec_count} buttons)")
+
+        # Section jump test (click 2nd button if available)
+        if sec_count >= 2:
+            before_seek = int(page.locator("#transport-seek").input_value() or "0")
+            sec_btns.nth(1).click()
+            page.wait_for_timeout(150)
+            after_seek = int(page.locator("#transport-seek").input_value() or "0")
+            assert after_seek >= before_seek and (after_seek > 0 or before_seek > 0), (
+                f"Expected section jump to advance seek: before={before_seek}, after={after_seek}"
+            )
+            print(f"  [OK] Section jump moved transport seek {before_seek} -> {after_seek}")
+
+        # Measure geometry, tap-measure seek, A-B loop pick/overlay/wrap/clear
+        boxes_info = page.evaluate(
+            """() => {
+                const ctrl = window.PianoPractice?.getActiveController?.();
+                const boxes = ctrl ? ctrl.getMeasureBoxes() : [];
+                return { count: boxes.length, first: boxes[0] || null, second: boxes[1] || null };
+            }"""
+        )
+        assert boxes_info["count"] >= 2, f"Expected >= 2 OSMD measure boxes, got {boxes_info}"
+        print(f"  [OK] extractOsmdMeasureBoxes returned {boxes_info['count']} boxes")
+
+        # Reset seek to 0 and test real tap-measure seek on measure[1]
+        page.locator("#btn-stop").click()
+        page.wait_for_timeout(100)
+        def _click_measure_box(idx: int) -> None:
+            pt = page.evaluate(
+                """(i) => {
+                    const ctrl = window.PianoPractice.getActiveController();
+                    const b = ctrl.getMeasureBoxes()[i];
+                    const wrap = document.getElementById("osmd-wrap");
+                    const stage = document.getElementById("osmd-stage-inner");
+                    const wrapRect = wrap.getBoundingClientRect();
+                    const targetTop = Math.max(0, b.y - wrapRect.height * 0.35);
+                    if (typeof wrap.scrollTo === "function") {
+                        wrap.scrollTo({ top: targetTop, behavior: "instant" });
+                    } else {
+                        wrap.scrollTop = targetTop;
+                    }
+                    const sr = stage.getBoundingClientRect();
+                    return { x: sr.left + b.x + b.width / 2, y: sr.top + b.y + b.height / 2 };
+                }""",
+                idx,
+            )
+            page.wait_for_timeout(50)
+            page.mouse.click(pt["x"], pt["y"])
+            page.wait_for_timeout(150)
+
+        _click_measure_box(1)
+        tapped_seek = int(page.locator("#transport-seek").input_value() or "0")
+        assert tapped_seek > 0, f"Expected tap-measure seek > 0, got {tapped_seek}"
+        print(f"  [OK] Tap measure[1] updated transport seek -> {tapped_seek}")
+
+        # A-B loop pick (measures 0..1), verify highlight rects, wrap check, and clear
+        sibling_ok = page.evaluate(
+            """() => {
+                const container = document.getElementById("osmd-container");
+                const overlay = document.getElementById("practice-ab-overlay");
+                return Boolean(container && overlay && !container.contains(overlay) && container.parentElement === overlay.parentElement);
+            }"""
+        )
+        assert sibling_ok, "#practice-ab-overlay must be a sibling outside #osmd-container"
+
+        page.locator("#practice-ab-a-btn").click()
+        page.wait_for_timeout(50)
+        _click_measure_box(2)
+        _click_measure_box(4)
+        rect_count = page.locator("#practice-ab-overlay .practice-ab-rect").count()
+        ab_label = (page.locator("#practice-ab-label").text_content() or "").strip()
+        assert rect_count >= 1, f"Expected >= 1 A-B highlight rect, got {rect_count}"
+        assert "m." in ab_label, f"Expected A-B label containing 'm.', got {ab_label!r}"
+
+        wrap_ok = page.evaluate(
+            """() => {
+                const ctrl = window.PianoPractice.getActiveController();
+                const sm = ctrl.getEffectiveSyncMap();
+                const endSec = window.PianoPractice.measureToTransportSec(sm, 4, "piano", "end");
+                const wrapped = ctrl.checkAbLoopWrap({ t: endSec, mode: "piano", path: "piano_html", playing: true });
+                ctrl.setWrapInProgress(false);
+                return wrapped;
+            }"""
+        )
+        assert wrap_ok is True, f"Expected checkAbLoopWrap to return True at B end, got {wrap_ok}"
+
+        page.locator("#practice-ab-clear-btn").click()
+        assert page.locator("#practice-ab-overlay .practice-ab-rect").count() == 0
+        print(f"  [OK] A-B loop highlight ({rect_count} rects, {ab_label}), wrap trigger & clear verified")
+
+        # Count-in toggle & cancel test (verify overlay shows & Stop cancels without lingering)
+        # Switch to piano mode so prepareActiveTransportForCountIn completes instantly offline
+        piano_mode_btn = page.locator('#stem-presets button[data-mode="piano"]')
+        if piano_mode_btn.count() >= 1:
+            piano_mode_btn.click()
+        countin_btn = page.locator("#practice-countin-btn")
+        countin_btn.click()
+        assert "active" in (countin_btn.get_attribute("class") or "").split(), "Count-in button must activate"
+        page.locator("#btn-play").click()
+        page.locator("#practice-countin-overlay").wait_for(state="visible", timeout=10000)
+        page.locator("#btn-stop").click()
+        page.wait_for_function(
+            """() => document.getElementById("practice-countin-overlay").classList.contains("hidden")""",
+            timeout=3000,
+        )
+        page.wait_for_timeout(400)
+        sync_txt = (page.locator("#sync-status").text_content() or "").strip()
+        assert "▶" not in sync_txt, f"Expected stopped state after cancelling count-in, got {sync_txt!r}"
+        # Restore count-in off
+        countin_btn.click()
+        assert "active" not in (countin_btn.get_attribute("class") or "").split()
+        print("  [OK] Count-in overlay appeared and Stop cancelled cleanly")
+
+        # Stand focus mode enter, non-overflow check, and exit
+        page.locator("#stand-focus-btn").click()
+        page.wait_for_function(
+            """() => document.body.classList.contains("stand-focus-mode")""",
+            timeout=3000,
+        )
+        focus_bar = page.locator("#stand-focus-bar")
+        focus_bar.wait_for(state="visible", timeout=3000)
+        overflow = page.evaluate(
+            """() => {
+                const bar = document.getElementById("stand-focus-bar");
+                return { sw: bar.scrollWidth, cw: bar.clientWidth };
+            }"""
+        )
+        assert overflow["sw"] <= overflow["cw"] + 2, f"Stand focus bar overflowed: {overflow}"
+        page.locator("#stand-focus-exit-btn").click()
+        page.wait_for_function(
+            """() => !document.body.classList.contains("stand-focus-mode")""",
+            timeout=3000,
+        )
+        print(f"  [OK] Stand focus mode entered, no overflow ({overflow}), and exited")
 
         # 7. Delete song and confirm IDB emptied
         page.locator("#toggle-library-btn").click()

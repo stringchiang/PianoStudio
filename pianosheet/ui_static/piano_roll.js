@@ -15,6 +15,20 @@
   const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
   const SOLFEGE_MAP = { 0: "1", 2: "2", 4: "3", 5: "4", 7: "5", 9: "6", 11: "7" };
   const SOLFEGE_BAR_LABELS = ["1", "#1", "2", "#2", "3", "4", "#4", "5", "#5", "6", "#6", "7"];
+  const SHARP_ORDER = ["F", "C", "G", "D", "A", "E", "B"];
+  const FLAT_ORDER = ["B", "E", "A", "D", "G", "C", "F"];
+  const SHARP_CHROM = { 1: "#1", 3: "#2", 6: "#4", 8: "#5", 10: "#6" };
+  const FLAT_CHROM = { 1: "b2", 3: "b3", 6: "b5", 8: "b6", 10: "b7" };
+  const FLAT_NAMES = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+  const SHARP_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  const NATURAL_MAJOR_FIFTHS = { C: 0, D: 2, E: 4, F: -1, G: 1, A: 3, B: 5 };
+  const METRONOME_BEAT_FACTORS = {
+    whole: 4,
+    half: 2,
+    quarter: 1,
+    eighth: 0.5,
+    "16th": 0.25,
+  };
   // Offset ratio of black key left edge relative to the boundary between adjacent white keys.
   const BLACK_OFFSET_RATIO = { 1: 0.60, 3: 0.40, 6: 0.62, 8: 0.50, 10: 0.38 };
 
@@ -22,6 +36,106 @@
     LH: { white: "#f08cf8", black: "#c85ad8", border: "#ffd6ff", glow: "rgba(240, 140, 248, 0.72)", activeKeyBlack: "#e879f9" },
     RH: { white: "#79b8ff", black: "#3b82f6", border: "#dbeafe", glow: "rgba(121, 184, 255, 0.72)", activeKeyBlack: "#60a5fa" },
   };
+
+  function defaultKeyInfo() {
+    return { wnStart: 0, fifths: 0, mode: "major", doPc: 0 };
+  }
+
+  function defaultHandSplitMeta() {
+    return {
+      staves: 1,
+      hasExplicitStaff1: false,
+      hasExplicitStaff2: false,
+      rhCount: 0,
+      lhCount: 0,
+      canSplitHands: false,
+    };
+  }
+
+  function keyAlterForStep(step, fifths) {
+    const s = String(step || "").toUpperCase();
+    const f = Number(fifths) || 0;
+    if (f > 0 && SHARP_ORDER.slice(0, f).includes(s)) return 1;
+    if (f < 0 && FLAT_ORDER.slice(0, -f).includes(s)) return -1;
+    return 0;
+  }
+
+  function parseKeyStringToInfo(keyStr) {
+    if (typeof keyStr !== "string") return null;
+    const match = keyStr.trim().match(/^([A-Ga-g])([#b]?)(?:\s*(major|minor|m))?$/i);
+    if (!match) return null;
+
+    const letter = match[1].toUpperCase();
+    const accidental = match[2];
+    const modeTxt = (match[3] || "major").toLowerCase();
+    const mode = modeTxt === "minor" || modeTxt === "m" ? "minor" : "major";
+
+    let tonicPc = STEP_PC[letter];
+    if (accidental === "#") tonicPc += 1;
+    else if (accidental === "b") tonicPc -= 1;
+    tonicPc = ((tonicPc % 12) + 12) % 12;
+
+    let fifths = NATURAL_MAJOR_FIFTHS[letter];
+    if (accidental === "#") fifths += 7;
+    else if (accidental === "b") fifths -= 7;
+    if (mode === "minor") fifths -= 3;
+
+    return {
+      fifths,
+      mode,
+      doPc: mode === "minor" ? (tonicPc + 3) % 12 : tonicPc,
+    };
+  }
+
+  function formatSolfegeLabel(midi, opts = {}) {
+    const system = opts.system || "fixed";
+    if (system !== "movable") {
+      return SOLFEGE_BAR_LABELS[((midi % 12) + 12) % 12];
+    }
+
+    const effDoPc = (((Number(opts.doPc) || 0) % 12) + 12) % 12;
+    const relPc = (((midi - effDoPc) % 12) + 12) % 12;
+    if (SOLFEGE_MAP[relPc]) return SOLFEGE_MAP[relPc];
+
+    const alter = Number(opts.alter) || 0;
+    const fifths = Number(opts.fifths) || 0;
+    const step = String(opts.step || "").toUpperCase();
+    if (step) {
+      const relAlter = alter - keyAlterForStep(step, fifths);
+      if (relAlter < 0) return FLAT_CHROM[relPc];
+      if (relAlter > 0) return SHARP_CHROM[relPc];
+    }
+
+    if (alter < 0 || (alter === 0 && fifths < 0)) {
+      return FLAT_CHROM[relPc];
+    }
+    return SHARP_CHROM[relPc];
+  }
+
+  function formatMovableKeyBadge(keyInfo = {}) {
+    const fifths = Number(keyInfo.fifths) || 0;
+    const mode = keyInfo.mode === "minor" ? "minor" : "major";
+    const doPc = (((Number(keyInfo.doPc) || 0) % 12) + 12) % 12;
+    const names = fifths < 0 ? FLAT_NAMES : SHARP_NAMES;
+    const majorName = names[doPc];
+
+    if (mode === "minor") {
+      const minorName = names[(doPc + 9) % 12];
+      return "1=" + majorName + " (" + minorName + "m)";
+    }
+    return "1=" + majorName;
+  }
+
+  function getKeyInfoAtWn(keyChanges, wn) {
+    const fallback = defaultKeyInfo();
+    if (!Array.isArray(keyChanges) || keyChanges.length === 0) return fallback;
+    let current = keyChanges[0] || fallback;
+    const position = Number(wn) || 0;
+    for (const entry of keyChanges) {
+      if (entry && Number(entry.wnStart) <= position + 1e-6) current = entry;
+    }
+    return current;
+  }
 
   function getDirectChildrenByTag(el, tagName) {
     const out = [];
@@ -80,7 +194,17 @@
 
     const parts = getDirectChildrenByTag(rootEl, "part");
     if (!parts.length) {
-      return { notes: [], measureStartsWn: [], minMidi: 48, maxMidi: 83, totalWn: 0 };
+      return {
+        notes: [],
+        measureStartsWn: [],
+        minMidi: 48,
+        maxMidi: 83,
+        totalWn: 0,
+        keyChanges: [defaultKeyInfo()],
+        tempoEvents: [],
+        hasMidScoreTempoChange: false,
+        handSplitMeta: defaultHandSplitMeta(),
+      };
     }
 
     // Prefer the Piano part on 3-staff Piano-Vocal scores
@@ -101,6 +225,41 @@
     let beatType = 4;
     let measureStartWn = 0;
     let maxWnSeen = 0;
+    let maxStaves = 1;
+    const voiceLastStaff = new Map();
+    let hasExplicitStaff1 = false;
+    let hasExplicitStaff2 = false;
+    let rhCount = 0;
+    let lhCount = 0;
+    let firstNoteWn = null;
+    let keyChanges = [];
+    const tempoEvents = [];
+    const tempoEventKeys = new Set();
+
+    const recordTempoEvent = (bpm, wn) => {
+      bpm = Number(bpm);
+      if (!Number.isFinite(bpm) || bpm <= 0 || !Number.isFinite(wn)) return;
+      const dedupeKey = `${Math.round(wn * 1000)}:${Math.round(bpm * 10)}`;
+      if (tempoEventKeys.has(dedupeKey)) return;
+      tempoEventKeys.add(dedupeKey);
+      tempoEvents.push({ wnStart: wn, bpm });
+    };
+
+    const parseDirectionTempos = (direction, wn) => {
+      const soundEl = getFirstChildByTag(direction, "sound");
+      if (soundEl) recordTempoEvent(getAttr(soundEl, "tempo"), wn);
+
+      for (const directionType of getDirectChildrenByTag(direction, "direction-type")) {
+        const metronome = getFirstChildByTag(directionType, "metronome");
+        if (!metronome) continue;
+        const beatUnit = getChildText(metronome, "beat-unit").toLowerCase();
+        const perMinute = Number(getChildText(metronome, "per-minute"));
+        const factor = METRONOME_BEAT_FACTORS[beatUnit];
+        if (!factor || !Number.isFinite(perMinute) || perMinute <= 0) continue;
+        const hasDot = Boolean(getFirstChildByTag(metronome, "beat-unit-dot"));
+        recordTempoEvent(factor * (hasDot ? 1.5 : 1) * perMinute, wn);
+      }
+    };
 
     for (const measure of getDirectChildrenByTag(targetPart, "measure")) {
       measureStartsWn.push(measureStartWn);
@@ -120,12 +279,31 @@
             const parsed = Number(divTxt);
             if (Number.isFinite(parsed) && parsed > 0) divisions = parsed;
           }
+          const stavesTxt = getChildText(el, "staves");
+          if (stavesTxt) {
+            const parsedStaves = Number(stavesTxt);
+            if (Number.isFinite(parsedStaves) && parsedStaves > 0) {
+              maxStaves = Math.max(maxStaves, Math.floor(parsedStaves));
+            }
+          }
           const timeEl = getFirstChildByTag(el, "time");
           if (timeEl) {
             const bTxt = getChildText(timeEl, "beats");
             const btTxt = getChildText(timeEl, "beat-type");
             if (bTxt && Number(bTxt) > 0) beats = Number(bTxt);
             if (btTxt && Number(btTxt) > 0) beatType = Number(btTxt);
+          }
+
+          const keyEl = getFirstChildByTag(el, "key");
+          if (keyEl) {
+            const fifths = parseInt(getChildText(keyEl, "fifths"), 10) || 0;
+            const mode = getChildText(keyEl, "mode").toLowerCase() === "minor" ? "minor" : "major";
+            const doPc = (((fifths * 7) % 12) + 12) % 12;
+            const wnStart = measureStartWn + curTicks / (divisions * 4);
+            const entry = { wnStart, fifths, mode, doPc };
+            const existingIndex = keyChanges.findIndex((k) => Math.abs(k.wnStart - wnStart) < 1e-9);
+            if (existingIndex >= 0) keyChanges[existingIndex] = entry;
+            else keyChanges.push(entry);
           }
           continue;
         }
@@ -140,6 +318,16 @@
           const dur = Number(getChildText(el, "duration")) || 0;
           curTicks += dur;
           if (curTicks > maxEndTicks) maxEndTicks = curTicks;
+          continue;
+        }
+
+        if (tag === "sound") {
+          recordTempoEvent(getAttr(el, "tempo"), measureStartWn + curTicks / (divisions * 4));
+          continue;
+        }
+
+        if (tag === "direction") {
+          parseDirectionTempos(el, measureStartWn + curTicks / (divisions * 4));
           continue;
         }
 
@@ -171,8 +359,21 @@
         if (midi < 21 || midi > 108) continue;
 
         const staffTxt = getChildText(el, "staff");
-        const hand = staffTxt === "2" ? "LH" : "RH";
         const voice = getChildText(el, "voice") || "1";
+        let hand;
+        if (staffTxt === "1") {
+          hand = "RH";
+          hasExplicitStaff1 = true;
+          voiceLastStaff.set(voice, "RH");
+        } else if (staffTxt === "2") {
+          hand = "LH";
+          hasExplicitStaff2 = true;
+          voiceLastStaff.set(voice, "LH");
+        } else if (maxStaves >= 2 && voiceLastStaff.has(voice)) {
+          hand = voiceLastStaff.get(voice);
+        } else {
+          hand = "RH";
+        }
 
         let fingering = null;
         const notationsEl = getFirstChildByTag(el, "notations");
@@ -231,8 +432,11 @@
             openTies.delete(exactKey);
           }
         } else {
-          const nt = { midi, wnStart, wnEnd, hand, fingering };
+          const nt = { midi, wnStart, wnEnd, hand, fingering, step, alter };
           notes.push(nt);
+          firstNoteWn = firstNoteWn === null ? wnStart : Math.min(firstNoteWn, wnStart);
+          if (hand === "LH") lhCount++;
+          else rhCount++;
           if (hasTieStart) openTies.set(exactKey, nt);
         }
       }
@@ -243,6 +447,23 @@
     }
 
     notes.sort((a, b) => a.wnStart - b.wnStart || a.midi - b.midi);
+    if (keyChanges.length === 0) keyChanges = [defaultKeyInfo()];
+    tempoEvents.sort((a, b) => a.wnStart - b.wnStart);
+
+    let hasMidScoreTempoChange = false;
+    if (tempoEvents.length > 0) {
+      let minBpm = Infinity;
+      let maxBpm = -Infinity;
+      for (const event of tempoEvents) {
+        minBpm = Math.min(minBpm, event.bpm);
+        maxBpm = Math.max(maxBpm, event.bpm);
+      }
+      hasMidScoreTempoChange =
+        maxBpm - minBpm > 0.5 ||
+        (tempoEvents.length === 1 &&
+          firstNoteWn !== null &&
+          tempoEvents[0].wnStart > firstNoteWn + 1e-3);
+    }
 
     let minMidi = Infinity;
     let maxMidi = -Infinity;
@@ -261,6 +482,19 @@
       minMidi,
       maxMidi,
       totalWn: Math.max(measureStartWn, maxWnSeen),
+      keyChanges,
+      tempoEvents,
+      hasMidScoreTempoChange,
+      handSplitMeta: {
+        staves: maxStaves,
+        hasExplicitStaff1,
+        hasExplicitStaff2,
+        rhCount,
+        lhCount,
+        canSplitHands: Boolean(
+          maxStaves >= 2 && hasExplicitStaff1 && hasExplicitStaff2 && rhCount > 0 && lhCount > 0
+        ),
+      },
     };
   }
 
@@ -319,6 +553,14 @@
       this.keyLabelMode = options.keyLabelMode || "solfege";
       this.barLabelMode = options.barLabelMode || "solfege";
       this.lookaheadSec = options.lookaheadSec || 2.8;
+      this.solfegeSystem = options.solfegeSystem || "fixed";
+      this.mutedHands = { LH: false, RH: false };
+      this.keyChanges = [defaultKeyInfo()];
+      this.hasExplicitKeyInXml = false;
+      this.keyHintInfo = null;
+      this.tempoEvents = [];
+      this._hasMidScoreTempoChange = false;
+      this.handSplitMeta = defaultHandSplitMeta();
 
       this.cssWidth = 0;
       this.cssHeight = 0;
@@ -402,11 +644,21 @@
         this.measureStartsWn = parsed.measureStartsWn;
         this.minMidi = parsed.minMidi;
         this.maxMidi = parsed.maxMidi;
+        this.keyChanges = parsed.keyChanges;
+        this.hasExplicitKeyInXml = xmlText.includes("<key");
+        this.tempoEvents = parsed.tempoEvents;
+        this._hasMidScoreTempoChange = Boolean(parsed.hasMidScoreTempoChange);
+        this.handSplitMeta = parsed.handSplitMeta;
       } catch {
         this.notes = [];
         this.measureStartsWn = [];
         this.minMidi = 48;
         this.maxMidi = 83;
+        this.keyChanges = [defaultKeyInfo()];
+        this.hasExplicitKeyInXml = false;
+        this.tempoEvents = [];
+        this._hasMidScoreTempoChange = false;
+        this.handSplitMeta = defaultHandSplitMeta();
       }
       if (bpm && Number.isFinite(bpm) && bpm > 0) this.bpm = bpm;
       this.currentWn = 0;
@@ -421,6 +673,13 @@
       this.minMidi = 48;
       this.maxMidi = 83;
       this.currentWn = 0;
+      this.mutedHands = { LH: false, RH: false };
+      this.keyChanges = [defaultKeyInfo()];
+      this.hasExplicitKeyInXml = false;
+      this.keyHintInfo = null;
+      this.tempoEvents = [];
+      this._hasMidScoreTempoChange = false;
+      this.handSplitMeta = defaultHandSplitMeta();
       this._recomputeGeometry();
       this.render();
     }
@@ -429,6 +688,24 @@
       this.currentWn = Math.max(0, wn || 0);
       this.isPlaying = Boolean(playing);
       this.render();
+    }
+
+    getNotes() {
+      return this.notes;
+    }
+
+    getHandSplitMeta() {
+      return this.handSplitMeta;
+    }
+
+    hasMidScoreTempoChange() {
+      return this._hasMidScoreTempoChange;
+    }
+
+    getCurrentKeyInfo(wn) {
+      const pos = wn === undefined ? this.currentWn : wn;
+      if (this.hasExplicitKeyInXml) return getKeyInfoAtWn(this.keyChanges, pos);
+      return this.keyHintInfo || this.keyChanges[0] || defaultKeyInfo();
     }
 
     setOptions(opts = {}) {
@@ -446,6 +723,20 @@
       if (opts.bpm && Number.isFinite(opts.bpm) && opts.bpm > 0) {
         this.bpm = opts.bpm;
       }
+      if (opts.solfegeSystem === "fixed" || opts.solfegeSystem === "movable") {
+        this.solfegeSystem = opts.solfegeSystem;
+      }
+      if (opts.mutedHands) {
+        this.mutedHands = {
+          LH: Boolean(opts.mutedHands.LH),
+          RH: Boolean(opts.mutedHands.RH),
+        };
+      }
+      if (Object.prototype.hasOwnProperty.call(opts, "keyHint")) {
+        this.keyHintInfo = typeof opts.keyHint === "string"
+          ? parseKeyStringToInfo(opts.keyHint)
+          : null;
+      }
       if (this.cssWidth <= 0 || this.cssHeight <= 0) this.resize();
       if (needGeom) this._recomputeGeometry();
       this.render();
@@ -455,7 +746,6 @@
       if (!this.ctx || this.cssWidth <= 0 || this.cssHeight <= 0) return;
       const ctx = this.ctx;
       const w = this.cssWidth;
-      const h = this.cssHeight;
       const hitY = this.hitY;
       const wfH = this.waterfallH;
       const kbH = this.kbH;
@@ -501,9 +791,6 @@
       }
 
       // Collect visible falling notes & currently active keys
-      // Reserve a short visual release gap (~65ms, capped at 25% of note duration)
-      // shared by BOTH the bar top edge and the lit-key/glow state so repeated notes
-      // visibly turn off between bars and flash cleanly on re-strike.
       const releaseBaseWn = 0.065 * (this.bpm / 240);
       const activeHands = new Map(); // midi -> { hand: "LH" | "RH", elapsedWn: number }
       const whiteBars = [];
@@ -544,19 +831,42 @@
           const bw = Math.max(3, kr.w - pad * 2);
           const pal = COLORS[nt.hand] || COLORS.RH;
           const rad = Math.min(5, bw * 0.3, barH * 0.35);
+          const isMuted = Boolean(this.mutedHands && this.mutedHands[nt.hand]);
 
-          ctx.fillStyle = kr.isBlack ? pal.black : pal.white;
           drawRoundedRect(ctx, bx, yTop, bw, barH, rad);
-          ctx.fill();
+          ctx.fillStyle = kr.isBlack ? pal.black : pal.white;
+          if (isMuted) {
+            ctx.save();
+            ctx.globalAlpha = 0.38;
+            ctx.fill();
+            ctx.restore();
+          } else {
+            ctx.fill();
+          }
 
           ctx.strokeStyle = pal.border;
           ctx.lineWidth = 0.8;
-          ctx.stroke();
+          if (isMuted) {
+            ctx.save();
+            ctx.globalAlpha = 0.85;
+            ctx.setLineDash([4, 3]);
+            ctx.stroke();
+            ctx.restore();
+          } else {
+            ctx.stroke();
+          }
 
           // Note label (solfege / note name / fingering) sinks naturally with the bar bottom
           let barText = "";
           if (this.barLabelMode === "solfege") {
-            barText = SOLFEGE_BAR_LABELS[kr.pc] || "";
+            const kInfo = this.getCurrentKeyInfo(nt.wnStart);
+            barText = formatSolfegeLabel(nt.midi, {
+              system: this.solfegeSystem,
+              doPc: kInfo.doPc,
+              alter: nt.alter,
+              fifths: kInfo.fifths,
+              step: nt.step,
+            });
           } else if (this.barLabelMode === "note") {
             barText = NOTE_NAMES[kr.pc] || "";
           } else if (this.barLabelMode === "fingering" && nt.fingering) {
@@ -569,14 +879,18 @@
                 : Math.max(9, Math.min(13, Math.floor(bw * 0.65)));
             const ty = rawBottom - 3;
             if (ty > 0 && ty - fontSize < hitY) {
+              ctx.save();
+              ctx.globalAlpha = isMuted ? 0.92 : 1.0;
               ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
               ctx.textAlign = "center";
               ctx.textBaseline = "bottom";
               ctx.lineWidth = 3;
+              ctx.setLineDash([]);
               ctx.strokeStyle = "rgba(10, 12, 18, 0.88)";
               ctx.strokeText(barText, bx + bw / 2, ty);
               ctx.fillStyle = "#ffffff";
               ctx.fillText(barText, bx + bw / 2, ty);
+              ctx.restore();
             }
           }
         }
@@ -601,25 +915,32 @@
 
       // 4. Piano keyboard (white keys first, black keys on top)
       const whiteFontSize = Math.max(8, Math.min(16, Math.floor(this.whiteW * 0.50)));
+      const activeKeyInfo = this.getCurrentKeyInfo(wnNow);
       for (let m = this.minKey; m <= this.maxKey; m++) {
         const kr = this.keyRects[m];
         if (!kr || kr.isBlack) continue;
         const hand = activeHands.get(m)?.hand;
+        const isMuted = Boolean(hand && this.mutedHands && this.mutedHands[hand]);
+
+        const baseGrad = ctx.createLinearGradient(0, hitY + 1, 0, hitY + kbH);
+        baseGrad.addColorStop(0, "#f8fafc");
+        baseGrad.addColorStop(0.85, "#ffffff");
+        baseGrad.addColorStop(1, "#e2e8f0");
+        ctx.fillStyle = baseGrad;
+        ctx.fillRect(kr.x, hitY + 1, kr.w, kbH - 1);
+
         if (hand) {
           const pal = COLORS[hand];
           const kg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + kbH);
           kg.addColorStop(0, "#ffffff");
           kg.addColorStop(0.18, pal.white);
           kg.addColorStop(1, pal.black);
+          ctx.save();
+          if (isMuted) ctx.globalAlpha = 0.42;
           ctx.fillStyle = kg;
-        } else {
-          const kg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + kbH);
-          kg.addColorStop(0, "#f8fafc");
-          kg.addColorStop(0.85, "#ffffff");
-          kg.addColorStop(1, "#e2e8f0");
-          ctx.fillStyle = kg;
+          ctx.fillRect(kr.x, hitY + 1, kr.w, kbH - 1);
+          ctx.restore();
         }
-        ctx.fillRect(kr.x, hitY + 1, kr.w, kbH - 1);
         ctx.strokeStyle = "#334155";
         ctx.lineWidth = 0.75;
         ctx.strokeRect(kr.x, hitY + 1, kr.w, kbH - 1);
@@ -627,16 +948,28 @@
         // Key labels
         const cx = kr.x + kr.w / 2;
         if (this.keyLabelMode === "solfege" && this.whiteW >= 8) {
-          const lbl = SOLFEGE_MAP[kr.pc] || "";
+          let lbl = SOLFEGE_MAP[kr.pc] || "";
+          let movableDiatonic = true;
+          if (this.solfegeSystem === "movable") {
+            const relPc = (((m - activeKeyInfo.doPc) % 12) + 12) % 12;
+            lbl = SOLFEGE_MAP[relPc] || "";
+            movableDiatonic = Boolean(lbl);
+          }
           ctx.font = `700 ${whiteFontSize}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
           ctx.fillStyle = "#0f172a";
-          ctx.fillText(lbl, cx, hitY + kbH - 6);
+          if (lbl) {
+            ctx.fillText(lbl, cx, hitY + kbH - 6);
+          }
           if (m === 60 && this.whiteW >= 14) {
             ctx.font = `700 ${Math.max(8, Math.floor(whiteFontSize * 0.68))}px system-ui, sans-serif`;
             ctx.fillStyle = hand ? "#0f172a" : "#0284c7";
-            ctx.fillText("C4", cx, hitY + kbH - whiteFontSize - 8);
+            if (this.solfegeSystem !== "movable" || movableDiatonic) {
+              ctx.fillText("C4", cx, hitY + kbH - whiteFontSize - 8);
+            } else {
+              ctx.fillText("C4", cx, hitY + kbH - 6);
+            }
           }
         } else if (this.keyLabelMode === "note" && this.whiteW >= 8) {
           const lbl = kr.pc === 0 ? `C${kr.octave}` : NOTE_NAMES[kr.pc];
@@ -654,32 +987,59 @@
         const kr = this.keyRects[m];
         if (!kr || !kr.isBlack) continue;
         const hand = activeHands.get(m)?.hand;
+        const isMuted = Boolean(hand && this.mutedHands && this.mutedHands[hand]);
+
+        const idleBg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + blackH);
+        idleBg.addColorStop(0, "#27272a");
+        idleBg.addColorStop(0.82, "#09090b");
+        idleBg.addColorStop(1, "#18181b");
+        ctx.fillStyle = idleBg;
+        drawRoundedRect(ctx, kr.x, hitY + 1, kr.w, blackH, 3);
+        ctx.fill();
+
         if (hand) {
           const pal = COLORS[hand];
           const bg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + blackH);
           bg.addColorStop(0, pal.white);
           bg.addColorStop(0.35, pal.activeKeyBlack);
           bg.addColorStop(1, pal.black);
+          ctx.save();
+          if (isMuted) ctx.globalAlpha = 0.42;
           ctx.fillStyle = bg;
           drawRoundedRect(ctx, kr.x, hitY + 1, kr.w, blackH, 3);
           ctx.fill();
           ctx.strokeStyle = pal.border;
           ctx.lineWidth = 1;
           ctx.stroke();
+          ctx.restore();
         } else {
-          const bg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + blackH);
-          bg.addColorStop(0, "#27272a");
-          bg.addColorStop(0.82, "#09090b");
-          bg.addColorStop(1, "#18181b");
-          ctx.fillStyle = bg;
-          drawRoundedRect(ctx, kr.x, hitY + 1, kr.w, blackH, 3);
-          ctx.fill();
           ctx.strokeStyle = "#000000";
           ctx.lineWidth = 0.8;
           ctx.stroke();
           // Glossy inner edge highlight
           ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
           ctx.fillRect(kr.x + 2, hitY + 2, Math.max(1, kr.w - 4), Math.max(4, blackH - 12));
+        }
+
+        if (
+          this.keyLabelMode === "solfege" &&
+          this.solfegeSystem === "movable" &&
+          this.blackW >= 9
+        ) {
+          const relPc = (((m - activeKeyInfo.doPc) % 12) + 12) % 12;
+          const lbl = SOLFEGE_MAP[relPc];
+          if (lbl) {
+            ctx.save();
+            ctx.font = `700 ${Math.max(8, Math.min(12, Math.floor(this.blackW * 0.58)))}px system-ui, sans-serif`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "bottom";
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = "rgba(0, 0, 0, 0.92)";
+            ctx.strokeText(lbl, kr.x + kr.w / 2, hitY + blackH - 5);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText(lbl, kr.x + kr.w / 2, hitY + blackH - 5);
+            ctx.restore();
+          }
         }
       }
 
@@ -700,7 +1060,7 @@
           const grad = ctx.createRadialGradient(gx, hitY, 1, gx, hitY, r);
           grad.addColorStop(0, `rgba(255, 255, 255, ${(0.95 * intensity).toFixed(3)})`);
           grad.addColorStop(0.32, pal.glow);
-          ctx.globalAlpha = intensity;
+          ctx.globalAlpha = intensity * (this.mutedHands && this.mutedHands[info.hand] ? 0.42 : 1);
           grad.addColorStop(1, "rgba(0, 0, 0, 0)");
           ctx.fillStyle = grad;
           ctx.fillRect(gx - r, hitY - r, r * 2, r * 2);
@@ -712,5 +1072,14 @@
     }
   }
 
-  return { parseMusicXml, computeKeyRange, PianoRollView };
+  return {
+    parseMusicXml,
+    computeKeyRange,
+    PianoRollView,
+    keyAlterForStep,
+    parseKeyStringToInfo,
+    formatSolfegeLabel,
+    formatMovableKeyBadge,
+    getKeyInfoAtWn,
+  };
 });

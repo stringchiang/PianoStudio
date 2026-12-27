@@ -49,6 +49,27 @@
   const renameCancelBtn = document.getElementById("rename-cancel-btn");
   const renameConfirmBtn = document.getElementById("rename-confirm-btn");
 
+  // ---- LAN QR Share Modal & Topbar Pill ----
+  const lanSharePill = document.getElementById("lan-share-pill");
+  const lanShareModal = document.getElementById("lan-share-modal");
+  const lanShareSummary = document.getElementById("lan-share-summary");
+  const lanModalCloseBtn = document.getElementById("lan-modal-close-btn");
+  const lanOptAccompNovice = document.getElementById("lan-opt-accomp-novice");
+  const lanOptAccompBeginner = document.getElementById("lan-opt-accomp-beginner");
+  const lanOptSolo = document.getElementById("lan-opt-solo");
+  const lanOptWhiteKey = document.getElementById("lan-opt-white-key");
+  const lanOptLyricsPdf = document.getElementById("lan-opt-lyrics-pdf");
+  const lanRepackBtn = document.getElementById("lan-repack-btn");
+  const lanIpSelect = document.getElementById("lan-ip-select");
+  const lanNoIpHint = document.getElementById("lan-no-ip-hint");
+  const lanQrBox = document.getElementById("lan-qr-box");
+  const lanShareUrl = document.getElementById("lan-share-url");
+  const lanCopyUrlBtn = document.getElementById("lan-copy-url-btn");
+  const lanProgressText = document.getElementById("lan-progress-text");
+  const lanErrorText = document.getElementById("lan-error-text");
+  const lanLocalDlBtn = document.getElementById("lan-local-dl-btn");
+  const lanStopShareBtn = document.getElementById("lan-stop-share-btn");
+
   // ---- Viewer Header, Download Menu & Verify Panel ----
   const songHeaderCard = document.getElementById("song-header-card");
   const toggleSongHeaderBtn = document.getElementById("toggle-song-header-btn");
@@ -2735,7 +2756,8 @@
 
     downloadMenu.querySelector("#export-pack-btn")?.addEventListener("click", (e) => {
       e.preventDefault();
-      exportSongPack(song, e.currentTarget);
+      downloadMenu?.classList.add("hidden");
+      openLanShareModal([song.song_id]);
     });
     downloadMenu.querySelectorAll(".dl-lyrics-pdf-btn").forEach((btn) => {
       btn.addEventListener("click", (e) => {
@@ -3015,6 +3037,330 @@
     if (window.pywebview?.api?.open_guide) {
       ev.preventDefault();
       window.pywebview.api.open_guide();
+    }
+  });
+
+  // ---- LAN QR Share Controller (PC Server Only) ----
+  const LAN_PREFS_KEY = "pianosheet_ipad_pack_prefs";
+  let lanShareSongIds = [];
+  let lanSharePollTimer = null;
+  let lanShareLastStatus = null;
+
+  function loadLanPackPrefs() {
+    const defaults = {
+      accomp_novice: true,
+      accomp_beginner: true,
+      solo_simplified: false,
+      white_key: false,
+      lyrics_pdf: true,
+    };
+    try {
+      const raw = localStorage.getItem(LAN_PREFS_KEY);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      return {
+        accomp_novice: parsed.accomp_novice !== undefined ? Boolean(parsed.accomp_novice) : defaults.accomp_novice,
+        accomp_beginner: parsed.accomp_beginner !== undefined ? Boolean(parsed.accomp_beginner) : defaults.accomp_beginner,
+        solo_simplified: parsed.solo_simplified !== undefined ? Boolean(parsed.solo_simplified) : defaults.solo_simplified,
+        white_key: parsed.white_key !== undefined ? Boolean(parsed.white_key) : defaults.white_key,
+        lyrics_pdf: parsed.lyrics_pdf !== undefined ? Boolean(parsed.lyrics_pdf) : defaults.lyrics_pdf,
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  function applyLanPackPrefsToUi(prefs) {
+    if (lanOptAccompNovice) lanOptAccompNovice.checked = Boolean(prefs.accomp_novice);
+    if (lanOptAccompBeginner) lanOptAccompBeginner.checked = Boolean(prefs.accomp_beginner);
+    if (lanOptSolo) lanOptSolo.checked = Boolean(prefs.solo_simplified);
+    if (lanOptWhiteKey) lanOptWhiteKey.checked = Boolean(prefs.white_key);
+    if (lanOptLyricsPdf) lanOptLyricsPdf.checked = Boolean(prefs.lyrics_pdf);
+  }
+
+  function readLanPackPrefsFromUi() {
+    const prefs = {
+      accomp_novice: Boolean(lanOptAccompNovice?.checked),
+      accomp_beginner: Boolean(lanOptAccompBeginner?.checked),
+      solo_simplified: Boolean(lanOptSolo?.checked),
+      white_key: Boolean(lanOptWhiteKey?.checked),
+      lyrics_pdf: Boolean(lanOptLyricsPdf?.checked),
+    };
+    try {
+      localStorage.setItem(LAN_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      /* ignore */
+    }
+    return prefs;
+  }
+
+  function syncLanSharePill(st) {
+    if (!lanSharePill) return;
+    const isActive = st && (st.status === "preparing" || st.status === "ready");
+    const modalHidden = lanShareModal?.classList.contains("hidden");
+    if (isActive && modalHidden) {
+      lanSharePill.classList.remove("hidden");
+      lanSharePill.textContent =
+        st.status === "preparing"
+          ? `📡 區網打包中 (${st.song_count || 0}首)`
+          : `📡 區網分享中 (${st.song_count || 0}首)`;
+    } else {
+      lanSharePill.classList.add("hidden");
+    }
+  }
+
+  function renderLanShareStatus(st) {
+    lanShareLastStatus = st;
+    if (!st) return;
+
+    const ips = Array.isArray(st.ips) ? st.ips : [];
+    if (lanIpSelect) {
+      const prevVal = lanIpSelect.value;
+      lanIpSelect.innerHTML = ips.length
+        ? ips
+            .map(
+              (item) =>
+                `<option value="${escapeHtml(item.ip)}">${escapeHtml(item.label || item.ip)}</option>`
+            )
+            .join("")
+        : `<option value="">（無可用區網介面）</option>`;
+      lanIpSelect.disabled = ips.length === 0;
+      if (st.selected_ip && ips.some((x) => x.ip === st.selected_ip)) {
+        lanIpSelect.value = st.selected_ip;
+      } else if (prevVal && ips.some((x) => x.ip === prevVal)) {
+        lanIpSelect.value = prevVal;
+      }
+    }
+
+    if (!ips.length || !st.share_url) {
+      lanNoIpHint?.classList.remove("hidden");
+      if (lanQrBox) {
+        lanQrBox.innerHTML = "";
+        lanQrBox.classList.add("hidden");
+      }
+      if (lanShareUrl) lanShareUrl.value = "";
+    } else {
+      lanNoIpHint?.classList.add("hidden");
+      if (lanQrBox) {
+        lanQrBox.classList.remove("hidden");
+        lanQrBox.innerHTML = st.qr_svg || "";
+      }
+      if (lanShareUrl) lanShareUrl.value = st.share_url;
+    }
+
+    if (lanShareSummary) {
+      const n = st.song_count || lanShareSongIds.length || 0;
+      const sizeStr = st.total_bytes ? ` · ${fmtSize(st.total_bytes)}` : "";
+      lanShareSummary.textContent = `已選 ${n} 首歌曲${sizeStr}`;
+    }
+
+    if (lanProgressText) {
+      if (st.status === "preparing") {
+        lanProgressText.textContent = `⏳ ${st.progress || "正在預熱與打包..."}`;
+      } else if (st.status === "ready") {
+        const dlNote = st.active_downloads > 0 ? `（目前 ${st.active_downloads} 台 iPad 下載中）` : "";
+        lanProgressText.textContent = `✅ 就緒，請用 iPad 相機掃描 QR Code 下載${dlNote}`;
+      } else if (st.status === "error") {
+        lanProgressText.textContent = "❌ 打包失敗";
+      } else {
+        lanProgressText.textContent = "已停止分享";
+      }
+    }
+
+    if (lanErrorText) {
+      if (st.error) {
+        lanErrorText.textContent = st.error;
+        lanErrorText.classList.remove("hidden");
+      } else {
+        lanErrorText.textContent = "";
+        lanErrorText.classList.add("hidden");
+      }
+    }
+
+    if (lanLocalDlBtn) {
+      if (st.status === "ready" && st.local_download_url) {
+        lanLocalDlBtn.href = st.local_download_url;
+        lanLocalDlBtn.classList.remove("disabled");
+      } else {
+        lanLocalDlBtn.href = "#";
+        lanLocalDlBtn.classList.add("disabled");
+      }
+    }
+
+    syncLanSharePill(st);
+  }
+
+  function scheduleLanSharePoll(delayMs = 1500) {
+    clearTimeout(lanSharePollTimer);
+    lanSharePollTimer = setTimeout(pollLanShareStatus, delayMs);
+  }
+
+  async function pollLanShareStatus() {
+    if (OFFLINE_PWA) return;
+    try {
+      const resp = await fetch("/api/lan-share/status");
+      if (!resp.ok) return;
+      const st = await resp.json();
+      renderLanShareStatus(st);
+      if (st.status === "preparing") {
+        scheduleLanSharePoll(1200);
+      } else if (st.status === "ready") {
+        scheduleLanSharePoll(4000);
+      }
+    } catch {
+      /* ignore transient errors */
+    }
+  }
+
+  async function startLanShareSession(songIds) {
+    if (OFFLINE_PWA) return;
+    const ids = Array.isArray(songIds) && songIds.length ? songIds : lanShareSongIds;
+    if (!ids.length) {
+      window.LyricsUI?.showToast?.("請先選擇至少一首歌曲", "err", 3000);
+      return;
+    }
+    lanShareSongIds = ids.slice();
+    const options = readLanPackPrefsFromUi();
+    lanRepackBtn?.classList.add("hidden");
+    if (lanProgressText) lanProgressText.textContent = "⏳ 啟動區網分享與預熱中...";
+    if (lanErrorText) {
+      lanErrorText.textContent = "";
+      lanErrorText.classList.add("hidden");
+    }
+    try {
+      const resp = await fetch("/api/lan-share/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          song_ids: lanShareSongIds,
+          options,
+          ip: lanIpSelect?.value || undefined,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (lanErrorText) {
+          lanErrorText.textContent = data.error || `啟動分享失敗 (HTTP ${resp.status})`;
+          lanErrorText.classList.remove("hidden");
+        }
+        return;
+      }
+      renderLanShareStatus(data);
+      scheduleLanSharePoll(1000);
+    } catch (err) {
+      if (lanErrorText) {
+        lanErrorText.textContent = `連線失敗：${err.message}`;
+        lanErrorText.classList.remove("hidden");
+      }
+    }
+  }
+
+  function openLanShareModal(songIds) {
+    if (OFFLINE_PWA || !lanShareModal) return;
+    closeDrawers();
+    applyLanPackPrefsToUi(loadLanPackPrefs());
+    lanShareModal.classList.remove("hidden");
+    syncLanSharePill(lanShareLastStatus);
+    if (Array.isArray(songIds) && songIds.length) {
+      startLanShareSession(songIds);
+    } else {
+      pollLanShareStatus();
+    }
+  }
+
+  libraryQrShareBtn?.addEventListener("click", () => {
+    const ids = getSelectedSongIdsForShare();
+    if (!ids.length) {
+      window.LyricsUI?.showToast?.("請先選擇至少一首歌曲", "err", 3000);
+      return;
+    }
+    openLanShareModal(ids);
+  });
+
+  lanSharePill?.addEventListener("click", () => {
+    lanShareModal?.classList.remove("hidden");
+    syncLanSharePill(lanShareLastStatus);
+    pollLanShareStatus();
+  });
+
+  lanModalCloseBtn?.addEventListener("click", () => {
+    lanShareModal?.classList.add("hidden");
+    syncLanSharePill(lanShareLastStatus);
+  });
+
+  [lanOptAccompNovice, lanOptAccompBeginner, lanOptSolo, lanOptWhiteKey, lanOptLyricsPdf].forEach(
+    (chk) => {
+      chk?.addEventListener("change", () => {
+        readLanPackPrefsFromUi();
+        lanRepackBtn?.classList.remove("hidden");
+      });
+    }
+  );
+
+  lanRepackBtn?.addEventListener("click", () => {
+    startLanShareSession(lanShareSongIds);
+  });
+
+  lanIpSelect?.addEventListener("change", async () => {
+    const newIp = lanIpSelect.value;
+    if (!newIp) return;
+    try {
+      const resp = await fetch("/api/lan-share/switch-ip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ip: newIp }),
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        renderLanShareStatus(data);
+      } else if (lanErrorText) {
+        lanErrorText.textContent = data.error || "切換網卡失敗";
+        lanErrorText.classList.remove("hidden");
+      }
+    } catch (err) {
+      if (lanErrorText) {
+        lanErrorText.textContent = `切換網卡失敗：${err.message}`;
+        lanErrorText.classList.remove("hidden");
+      }
+    }
+  });
+
+  lanCopyUrlBtn?.addEventListener("click", async () => {
+    const u = lanShareUrl?.value || "";
+    if (!u) return;
+    try {
+      await navigator.clipboard.writeText(u);
+      window.LyricsUI?.showToast?.("已複製分享網址", "ok", 2000);
+    } catch {
+      lanShareUrl?.select();
+    }
+  });
+
+  lanStopShareBtn?.addEventListener("click", async () => {
+    try {
+      const resp = await fetch("/api/lan-share/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.stopped === false && data.active_downloads > 0) {
+        if (!window.confirm(data.warning || "目前有 iPad 下載進行中，確定要強制停止嗎？")) {
+          return;
+        }
+        await fetch("/api/lan-share/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force: true }),
+        });
+      }
+      clearTimeout(lanSharePollTimer);
+      lanShareLastStatus = { status: "idle" };
+      lanShareModal?.classList.add("hidden");
+      syncLanSharePill(lanShareLastStatus);
+      window.LyricsUI?.showToast?.("已停止區網分享並清理暫存檔", "info", 2500);
+    } catch (err) {
+      window.LyricsUI?.showToast?.(`停止分享失敗：${err.message}`, "err", 4000);
     }
   });
 

@@ -1633,6 +1633,58 @@ def _test_19_library_search_and_rename_ui_markers() -> str:
     return "Library search, metadata chips, multi-select & rename modal markers PASS"
 
 
+def _test_20_lan_share_modal_and_routes() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        try:
+            c = Client(app, Response)
+            html = c.get("/").data.decode("utf-8")
+            for marker in (
+                "lan-share-pill",
+                "lan-share-modal",
+                "lan-ip-select",
+                "lan-qr-box",
+                "lan-share-url",
+                "lan-progress-text",
+                "lan-opt-accomp-novice",
+                "lan-opt-accomp-beginner",
+                "lan-opt-solo",
+                "lan-opt-white-key",
+                "lan-opt-lyrics-pdf",
+                "lan-local-dl-btn",
+                "lan-modal-close-btn",
+                "lan-stop-share-btn",
+                "lan-firewall-tips",
+            ):
+                assert marker in html, f"index.html missing LAN share marker: {marker}"
+
+            app_js = c.get("/static/app.js").data.decode("utf-8")
+            for marker in (
+                "/api/lan-share/start",
+                "/api/lan-share/switch-ip",
+                "/api/lan-share/status",
+                "/api/lan-share/stop",
+                "pianosheet_ipad_pack_prefs",
+                "openLanShareModal",
+            ):
+                assert marker in app_js, f"app.js missing LAN share marker: {marker}"
+            assert "/static/" not in app_js, "Forbidden '/static/' literal in app.js"
+
+            css = c.get("/static/style.css").data.decode("utf-8")
+            for marker in ("#lan-qr-box", "#lan-share-pill"):
+                assert marker in css, f"style.css missing LAN share selector: {marker}"
+            assert "/static/" not in css, "Forbidden '/static/' literal in style.css"
+        finally:
+            if hasattr(app, "close_lan_share"):
+                app.close_lan_share()
+
+    return "LAN QR share modal, topbar pill & API route wiring markers PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1654,6 +1706,7 @@ def run_self_test() -> int:
         ("17 iPadOS stand polish", _test_17_ipad_stand_polish),
         ("18 Song rename, lock & sort stability", _test_18_song_rename_lock_and_sort_stability),
         ("19 Library search & rename UI markers", _test_19_library_search_and_rename_ui_markers),
+        ("20 LAN QR share modal & routes", _test_20_lan_share_modal_and_routes),
     ]
     passed = 0
     for name, fn in tests:

@@ -31,6 +31,9 @@
         <button id="toggle-upload-btn" class="btn btn-ghost small" type="button">
           ➕ 轉新歌 / YouTube ▾
         </button>
+        <button id="lan-share-pill" class="badge badge-busy server-only hidden" type="button" title="點此重新開啟區網 QR 傳送視窗">
+          📡 區網分享中
+        </button>
         <button id="queue-badge" class="badge badge-idle" type="button" title="檢視轉換佇列紀錄">
           佇列：閒置 ▾
         </button>
@@ -463,6 +466,59 @@
       </div>
     </div>
   </main>
+
+  <!-- LAN QR Share Modal (PC Server Only) -->
+  <div id="lan-share-modal" class="modal-backdrop hidden server-only">
+    <div class="modal-card lan-modal-card">
+      <div class="lan-modal-head">
+        <div>
+          <h3>📱 QR 傳送到 iPad</h3>
+          <p id="lan-share-summary" class="muted small">準備傳送曲目...</p>
+        </div>
+        <button id="lan-modal-close-btn" type="button" class="btn btn-ghost small" title="關閉視窗但保持區網下載不中斷">✕ 關閉</button>
+      </div>
+
+      <div class="lan-section">
+        <div class="lan-section-title">打包內容（自動記憶偏好）</div>
+        <div class="lan-options-grid">
+          <label class="inline-check"><input id="lan-opt-accomp-novice" type="checkbox" checked /><span>伴奏・入門（含指法 1–5）</span></label>
+          <label class="inline-check"><input id="lan-opt-accomp-beginner" type="checkbox" checked /><span>伴奏・普通（含指法 1–5）</span></label>
+          <label class="inline-check"><input id="lan-opt-solo" type="checkbox" /><span>獨奏簡化版（入門＋普通）</span></label>
+          <label class="inline-check"><input id="lan-opt-white-key" type="checkbox" /><span>同時打包白鍵 (C/Am)</span></label>
+          <label class="inline-check"><input id="lan-opt-lyrics-pdf" type="checkbox" checked /><span>若有歌詞，補齊含歌詞 PDF</span></label>
+        </div>
+        <button id="lan-repack-btn" type="button" class="btn btn-ghost small hidden">↻ 套用選項重新打包</button>
+      </div>
+
+      <div class="lan-section lan-qr-section">
+        <div class="lan-ip-row">
+          <label for="lan-ip-select" class="small muted">區網介面</label>
+          <select id="lan-ip-select" class="compact-select"></select>
+        </div>
+        <div id="lan-no-ip-hint" class="form-error hidden">
+          偵測不到可用的家用區網 IP，請確認電腦已連上 Wi-Fi，或改用下方「本機下載曲包」。
+        </div>
+        <div id="lan-qr-box" class="lan-qr-box"></div>
+        <div class="lan-url-row">
+          <input id="lan-share-url" type="text" class="lan-share-url mono" readonly value="" />
+          <button id="lan-copy-url-btn" type="button" class="btn btn-ghost small">📋 複製</button>
+        </div>
+        <div id="lan-progress-text" class="lan-progress-text">準備中...</div>
+        <div id="lan-error-text" class="form-error hidden"></div>
+      </div>
+
+      <ul id="lan-firewall-tips" class="lan-firewall-tips muted small">
+        <li>① 請確認 iPad 與這台電腦連上<strong>同一個 Wi-Fi</strong>，用 iPad 相機掃碼下載。</li>
+        <li>② 若掃碼打不開：請確認 Windows Wi-Fi 為「私人網路」並允許防火牆連入，或切換上方網卡 IP。</li>
+        <li>③ 隨時可用下方「⬇ 本機下載曲包」備援，並於 iPad 匯入後刪除「下載項目」原壓縮檔釋放空間。</li>
+      </ul>
+
+      <div class="modal-actions lan-modal-actions">
+        <a id="lan-local-dl-btn" class="btn btn-ghost small disabled" href="#" download>⬇ 本機下載曲包</a>
+        <button id="lan-stop-share-btn" type="button" class="btn btn-danger small">⏹ 停止分享</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Rename Song Modal -->
   <div id="rename-modal" class="modal-backdrop hidden">

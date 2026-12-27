@@ -58,7 +58,7 @@ def _decode_to_stereo_48k(path: Path, cache: dict[Path, np.ndarray], speed: floa
     if cache_key in cache:  # type: ignore[operator]
         return cache[cache_key]  # type: ignore[index]
     if not path.is_file():
-        return np.zeros((0, 2), dtype=np.float32)
+        raise FileNotFoundError(f"Missing guide audio input: {path}")
     tmp_wav = path.parent / f"._gb_dec_{abs(hash(str(cache_key)))}.wav"
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(path)]
     if abs(speed - 1.0) >= 0.01:
@@ -230,7 +230,7 @@ def _build_narration_track(total_samples: int, cues: list[dict[str, Any]]) -> np
             continue
         p = Path(wp)
         if not p.is_file():
-            continue
+            raise FileNotFoundError(f"Missing guide narration WAV: {p}")
         arr = _decode_to_stereo_48k(p, cache, speed=1.0)
         i0 = max(0, int(round(float(cue["start_s"]) * SAMPLE_RATE)))
         n = min(arr.shape[0], total_samples - i0)

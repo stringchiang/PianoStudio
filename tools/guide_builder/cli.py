@@ -94,7 +94,12 @@ def _cmd_capture(args: argparse.Namespace) -> int:
 def _cmd_mix(args: argparse.Namespace) -> int:
     results_root = REPO_ROOT / "results"
     GUIDE_ROOT.mkdir(parents=True, exist_ok=True)
+    only_scene = getattr(args, "scene", None)
     for key, out_stem, scenes in _selected_videos(args.video):
+        if only_scene:
+            scenes = [sc for sc in scenes if sc["id"] == only_scene]
+            if not scenes:
+                continue
         scenes_root = BUILD_DIR / "scenes" / out_stem
         part_mp4s: list[Path] = []
         part_srts: list[Path | None] = []
@@ -116,6 +121,9 @@ def _cmd_mix(args: argparse.Namespace) -> int:
             mix_scene(sdir, results_root, mixed_mp4)
             part_mp4s.append(mixed_mp4)
             part_srts.append(sdir / "sub.srt")
+
+        if only_scene:
+            continue
 
         out_mp4 = GUIDE_ROOT / f"{out_stem}.mp4"
         srt_dir = GUIDE_ROOT / "subtitles"

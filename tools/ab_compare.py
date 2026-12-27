@@ -331,17 +331,21 @@ def main(argv: list | None = None) -> int:
         "n_total": N_SONGS,
     }
     scoring_gates = {}
-    for arm in ("A1", "A2"):
+    for arm in ("A0", "A1", "A2"):
         s = summaries[arm]
         if s is None:
             scoring_gates[arm] = None
             continue
+        n_per_song = len(per_song_csr.get(arm) or {})
         scoring_gates[arm] = {"n_scored": s.get("n_scored"),
                               "n_failed": s.get("n_failed"),
+                              "n_per_song": n_per_song,
                               "failed": s.get("failed") or {}}
         if s.get("n_scored") != N_SONGS or s.get("n_failed") != 0:
             problems.append(f"{arm}:n_scored={s.get('n_scored')} "
-                            f"n_failed={s.get('n_failed')}(閘門要求 100/0)")
+                            f"n_failed={s.get('n_failed')}(閘門要求 {N_SONGS}/0)")
+        if n_per_song != N_SONGS:
+            problems.append(f"{arm}:per_song 僅有 {n_per_song} 首(閘門要求 {N_SONGS} 首)")
 
     all_pass = not problems
 

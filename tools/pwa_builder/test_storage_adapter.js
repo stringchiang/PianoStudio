@@ -270,4 +270,262 @@ for (const badPath of ["../evil.mp3", "/etc/passwd", "C:\\Windows\\foo"]) {
   assert.strictEqual(song.stems.urls.band, "blob:offline/stems/band.mp3");
 }
 
-console.log("test_storage_adapter.js: ALL ASSERTIONS PASSED");
+// 8. 32-bit ZIP_STORED EOCD / Central Directory / Local Header / Anti-OOM / Corrupt-song tests
+(async () => {
+  const adapter = require("../../pianosheet/ui_static/storage_adapter.js");
+  const {
+    parseEocd32,
+    parseCentralDirectory32,
+    parseLocalHeaderDataOffset,
+    inspectPackZip,
+    importSongPacks,
+  } = adapter;
+
+  assert.strictEqual(typeof parseEocd32, "function", "parseEocd32 must be exported");
+  assert.strictEqual(typeof parseCentralDirectory32, "function", "parseCentralDirectory32 must be exported");
+  assert.strictEqual(typeof parseLocalHeaderDataOffset, "function", "parseLocalHeaderDataOffset must be exported");
+  assert.strictEqual(typeof inspectPackZip, "function", "inspectPackZip must be exported");
+  assert.strictEqual(typeof importSongPacks, "function", "importSongPacks must be exported");
+
+  // Helper: build a real 32-bit ZIP_STORED Buffer in memory (with optional extra field)
+  function buildStoredZip(files) {
+    const localParts = [];
+    const cdParts = [];
+    let offset = 0;
+    for (const f of files) {
+      const nameBuf = Buffer.from(f.name, "utf8");
+      const dataBuf = Buffer.isBuffer(f.data) ? f.data : Buffer.from(f.data, "utf8");
+      const extraBuf = f.extra ? Buffer.from(f.extra) : Buffer.alloc(0);
+
+      const lh = Buffer.alloc(30);
+      lh.writeUInt32LE(0x04034b50, 0); // local file header sig
+      lh.writeUInt16LE(20, 4); // version needed
+      lh.writeUInt16LE(0x0800, 6); // UTF-8 flag
+      lh.writeUInt16LE(0, 8); // method 0 = STORED
+      lh.writeUInt32LE(0, 14); // crc32 (unused by stored parser)
+      lh.writeUInt32LE(dataBuf.length, 18); // compressed size
+      lh.writeUInt32LE(dataBuf.length, 22); // uncompressed size
+      lh.writeUInt16LE(nameBuf.length, 26);
+      lh.writeUInt16LE(extraBuf.length, 28);
+
+      localParts.push(lh, nameBuf, extraBuf, dataBuf);
+
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0); // CD header sig
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(0x0800, 8);
+      cd.writeUInt16LE(0, 10); // method 0 = STORED
+      cd.writeUInt32LE(0, 16);
+      cd.writeUInt32LE(dataBuf.length, 20); // compressed size
+      cd.writeUInt32LE(dataBuf.length, 24); // uncompressed size
+      cd.writeUInt16LE(nameBuf.length, 28);
+      cd.writeUInt16LE(0, 30); // extra len
+      cd.writeUInt16LE(0, 32); // comment len
+      cd.writeUInt32LE(offset, 42); // local header offset
+      cdParts.push(cd, nameBuf);
+
+      offset += lh.length + nameBuf.length + extraBuf.length + dataBuf.length;
+    }
+
+    const cdBuf = Buffer.concat(cdParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localParts, cdBuf, eocd]);
+  }
+
+  function makeMinimalSongZip(songId, title) {
+    const manifest = {
+      schema_version: 1,
+      app_version: "2.0.0",
+      exported_at: "2026-12-27T10:00:00Z",
+      song: {
+        song_id: songId,
+        title,
+        updated_ts: 1700000000,
+        has_track_a: true,
+        has_track_b: false,
+        has_lyrics: false,
+        track_a: {
+          key: "C major",
+          bpm: 120,
+          meter: "4/4",
+          files: { piano_musicxml: "track_a/piano.musicxml" },
+        },
+        track_b: null,
+        variants: {},
+        stems: null,
+        lyrics_file: null,
+      },
+    };
+    return buildStoredZip([
+      { name: "manifest.json", data: JSON.stringify(manifest) },
+      { name: "track_a/piano.musicxml", data: "<score-partwise/>" },
+    ]);
+  }
+
+  // 8a. Low-level EOCD + CD + Local Header offset parsing (including UTF-8 name + extra field)
+  const song1Zip = makeMinimalSongZip("song-1", "安靜");
+  const song2Zip = makeMinimalSongZip("song-2", "晴天");
+  const bundleManifest = {
+    bundle_schema_version: 1,
+    kind: "pianosheet_bundle",
+    app_version: "2.0.0",
+    exported_at: "2026-12-27T10:00:00Z",
+    song_count: 2,
+    songs: [
+      { song_id: "song-1", title: "安靜", arcname: "packs/song-1.pianosheet.zip", size_bytes: song1Zip.length },
+      { song_id: "song-2", title: "晴天", arcname: "packs/song-2.pianosheet.zip", size_bytes: song2Zip.length },
+    ],
+  };
+  const bundleBuf = buildStoredZip([
+    { name: "bundle_manifest.json", data: JSON.stringify(bundleManifest), extra: Buffer.from([1, 2, 3, 4]) },
+    { name: "packs/song-1.pianosheet.zip", data: song1Zip, extra: Buffer.from([9, 8]) },
+    { name: "packs/song-2.pianosheet.zip", data: song2Zip },
+  ]);
+
+  const eocd = parseEocd32(new Uint8Array(bundleBuf), bundleBuf.length);
+  assert.strictEqual(eocd.entryCount, 3);
+  const cdBytes = new Uint8Array(bundleBuf.subarray(eocd.cdOffset, eocd.cdOffset + eocd.cdSize));
+  const cdEntries = parseCentralDirectory32(cdBytes, eocd.entryCount);
+  assert.strictEqual(cdEntries.length, 3);
+  assert.strictEqual(cdEntries[1].name, "packs/song-1.pianosheet.zip");
+  assert.strictEqual(cdEntries[1].compressedSize, song1Zip.length);
+  assert.strictEqual(cdEntries[1].uncompressedSize, song1Zip.length);
+
+  const lh1 = new Uint8Array(bundleBuf.subarray(cdEntries[1].localHeaderOffset, cdEntries[1].localHeaderOffset + 30));
+  const dataOff1 = parseLocalHeaderDataOffset(lh1, cdEntries[1].localHeaderOffset);
+  const sliced1 = bundleBuf.subarray(dataOff1, dataOff1 + cdEntries[1].compressedSize);
+  assert.strictEqual(Buffer.compare(sliced1, song1Zip), 0, "Sliced inner song1 ZIP must be byte-identical");
+
+  // 8b. ZIP64 marker produces friendly Traditional Chinese error
+  const fakeZip64Tail = Buffer.alloc(22);
+  fakeZip64Tail.writeUInt32LE(0x06054b50, 0);
+  fakeZip64Tail.writeUInt16LE(1, 8);
+  fakeZip64Tail.writeUInt16LE(1, 10);
+  fakeZip64Tail.writeUInt32LE(0xffffffff, 12); // ZIP64 marker
+  fakeZip64Tail.writeUInt32LE(0, 16);
+  assert.throws(
+    () => parseEocd32(new Uint8Array(fakeZip64Tail), 100),
+    /超過單檔上限|分批/,
+    "ZIP64 marker must throw friendly error"
+  );
+
+  // 8c. Anti-OOM Teeth Test: outer Blob.arrayBuffer() MUST NEVER be called
+  const outerBlob = new Blob([bundleBuf], { type: "application/zip" });
+  let outerArrayBufferCalls = 0;
+  outerBlob.arrayBuffer = () => {
+    outerArrayBufferCalls += 1;
+    throw new Error("OOM: outer arrayBuffer must never be called");
+  };
+  const inspected = await inspectPackZip(outerBlob);
+  assert.strictEqual(outerArrayBufferCalls, 0, "Outer arrayBuffer must never be called");
+  assert.strictEqual(inspected.kind, "bundle");
+  assert.strictEqual(inspected.manifest.song_count, 2);
+  assert.strictEqual(inspected.entries.length, 2);
+  assert.strictEqual(inspected.entries[0].songId, "song-1");
+  assert.strictEqual(inspected.entries[1].songId, "song-2");
+
+  // 8d. 3-song bundle with 1 corrupt song -> imported.length === 2, failed.length === 1
+  const song3Zip = makeMinimalSongZip("song-3", "夜曲");
+  const corruptBuf = Buffer.from("NOT_A_VALID_ZIP_DATA_1234567890", "utf8");
+  const bundle3Manifest = {
+    bundle_schema_version: 1,
+    kind: "pianosheet_bundle",
+    app_version: "2.0.0",
+    exported_at: "2026-12-27T10:00:00Z",
+    song_count: 3,
+    songs: [
+      { song_id: "song-1", title: "安靜", arcname: "packs/song-1.pianosheet.zip", size_bytes: song1Zip.length },
+      { song_id: "song-bad", title: "損毀曲", arcname: "packs/song-bad.pianosheet.zip", size_bytes: corruptBuf.length },
+      { song_id: "song-3", title: "夜曲", arcname: "packs/song-3.pianosheet.zip", size_bytes: song3Zip.length },
+    ],
+  };
+  const bundle3Buf = buildStoredZip([
+    { name: "bundle_manifest.json", data: JSON.stringify(bundle3Manifest) },
+    { name: "packs/song-1.pianosheet.zip", data: song1Zip },
+    { name: "packs/song-bad.pianosheet.zip", data: corruptBuf },
+    { name: "packs/song-3.pianosheet.zip", data: song3Zip },
+  ]);
+  const bundle3Blob = new Blob([bundle3Buf], { type: "application/zip" });
+  bundle3Blob.arrayBuffer = () => {
+    throw new Error("OOM: outer arrayBuffer must never be called during importSongPacks");
+  };
+
+  // Load real fflate + fake IndexedDB on globalThis for Node test
+  globalThis.fflate = require("../../pianosheet/ui_static/vendor/fflate.min.js");
+  const fakeSongs = new Map();
+  const fakeAssets = new Map();
+  globalThis.IDBKeyRange = { bound: (a, b) => ({ lower: a, upper: b }) };
+  globalThis.indexedDB = {
+    open() {
+      const req = {};
+      setTimeout(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction(_stores, _mode) {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              abort() {},
+              objectStore(name) {
+                const map = name === "songs" ? fakeSongs : fakeAssets;
+                return {
+                  get(k) {
+                    const r = {};
+                    setTimeout(() => { r.result = map.get(k); r.onsuccess && r.onsuccess(); }, 0);
+                    return r;
+                  },
+                  getAll() {
+                    const r = {};
+                    setTimeout(() => { r.result = Array.from(map.values()); r.onsuccess && r.onsuccess(); }, 0);
+                    return r;
+                  },
+                  put(val, k) {
+                    const key = name === "songs" ? val.song_id : k;
+                    map.set(key, val);
+                    return {};
+                  },
+                  delete(keyOrRange) {
+                    if (keyOrRange && typeof keyOrRange === "object" && "lower" in keyOrRange) {
+                      for (const k of Array.from(map.keys())) {
+                        if (k >= keyOrRange.lower && k <= keyOrRange.upper) map.delete(k);
+                      }
+                    } else {
+                      map.delete(keyOrRange);
+                    }
+                    const r = {};
+                    setTimeout(() => { r.onsuccess && r.onsuccess(); }, 0);
+                    return r;
+                  },
+                };
+              },
+            };
+            setTimeout(() => { tx.oncomplete && tx.oncomplete(); }, 5);
+            return tx;
+          },
+        };
+        req.onsuccess && req.onsuccess();
+      }, 0);
+      return req;
+    },
+  };
+
+  const res3 = await importSongPacks([bundle3Blob], {});
+  assert.strictEqual(res3.cancelled, false);
+  assert.strictEqual(res3.imported.length, 2, `Expected 2 imported, got ${JSON.stringify(res3)}`);
+  assert.strictEqual(res3.failed.length, 1, `Expected 1 failed, got ${JSON.stringify(res3)}`);
+  assert.strictEqual(fakeSongs.size, 2);
+
+  console.log("test_storage_adapter.js: ALL ASSERTIONS PASSED");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

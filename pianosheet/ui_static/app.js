@@ -2526,11 +2526,69 @@
     }
   }
 
-  async function handlePackFileImport(file) {
-    if (!file || !window.PianoStorage?.importSongPack) return;
+  async function handlePackFileImport(fileOrList) {
+    const files = Array.isArray(fileOrList)
+      ? fileOrList
+      : fileOrList && typeof fileOrList.length === "number"
+        ? Array.from(fileOrList)
+        : fileOrList
+          ? [fileOrList]
+          : [];
+    if (!files.length || !window.PianoStorage) return;
     try {
       await window.PianoStorage.requestPersistentStorage?.();
-      const imported = await window.PianoStorage.importSongPack(file, {
+      if (typeof window.PianoStorage.importSongPacks === "function") {
+        const res = await window.PianoStorage.importSongPacks(files, {
+          onProgress: (msg) => {
+            window.LyricsUI?.showToast?.(`📥 ${msg}`, "info", 0);
+          },
+          onConfirmOverwrite: (title) => {
+            return window.confirm(`離線曲庫已存在「${title}」，要覆蓋匯入嗎？`);
+          },
+          onConfirmBatchOverwrite: (titles) => {
+            return window.confirm(`離線曲庫已存在 ${titles.length} 首重複歌曲（${titles.slice(0, 3).join("、")}${titles.length > 3 ? " 等" : ""}），要一次覆蓋更新嗎？`);
+          },
+        });
+        if (res.cancelled && !res.imported.length) {
+          window.LyricsUI?.showToast?.("已取消匯入", "info", 2000);
+          return;
+        }
+        if (res.imported.length > 0) {
+          for (const rec of res.imported) {
+            if (activeSongId === rec.song_id) stopAllPlayback(true);
+            disposeStemBufferCache(rec.song_id);
+          }
+          const lastRec = res.imported[res.imported.length - 1];
+          activeSongId = lastRec.song_id;
+          persistLastSongId(activeSongId);
+          hydratedSongId = null;
+          await loadSongs();
+        }
+        if (res.imported.length > 0 && res.failed.length === 0) {
+          const label = res.imported.length === 1
+            ? `✅ 已匯入「${res.imported[0].title || res.imported[0].song_id}」`
+            : `✅ 已成功匯入 ${res.imported.length} 首歌曲`;
+          window.LyricsUI?.showToast?.(
+            `${label}（可於 iPad「檔案 → 下載項目」刪除原壓縮檔釋放空間）`,
+            "ok",
+            6000
+          );
+        } else if (res.imported.length > 0 && res.failed.length > 0) {
+          window.LyricsUI?.showToast?.(
+            `⚠️ 已匯入 ${res.imported.length} 首，失敗 ${res.failed.length} 首（${res.failed[0].name}：${res.failed[0].error}）。可於 iPad「檔案 → 下載項目」刪除原壓縮檔釋放空間`,
+            "err",
+            7000
+          );
+        } else if (res.failed.length > 0) {
+          window.LyricsUI?.showToast?.(
+            `匯入失敗：${res.failed[0].error}`,
+            "err",
+            6000
+          );
+        }
+        return;
+      }
+      const imported = await window.PianoStorage.importSongPack(files[0], {
         onProgress: (msg) => {
           window.LyricsUI?.showToast?.(`📥 ${msg}`, "info", 0);
         },
@@ -2539,16 +2597,14 @@
         },
       });
       if (imported?.song_id) {
-        if (activeSongId === imported.song_id) {
-          stopAllPlayback(true);
-        }
+        if (activeSongId === imported.song_id) stopAllPlayback(true);
         disposeStemBufferCache(imported.song_id);
         activeSongId = imported.song_id;
         persistLastSongId(activeSongId);
         hydratedSongId = null;
       }
       await loadSongs();
-      window.LyricsUI?.showToast?.(`✅ 已匯入「${imported?.title || file.name}」`, "ok", 3500);
+      window.LyricsUI?.showToast?.(`✅ 已匯入「${imported?.title || files[0].name}」`, "ok", 3500);
     } catch (err) {
       if (err && err.cancelled) {
         window.LyricsUI?.showToast?.("已取消匯入", "info", 2000);
@@ -2967,9 +3023,9 @@
   importPackBtn?.addEventListener("click", triggerPackPicker);
   emptyImportPackBtn?.addEventListener("click", triggerPackPicker);
   packFileInput?.addEventListener("change", async () => {
-    const f = packFileInput.files?.[0];
+    const files = packFileInput.files ? Array.from(packFileInput.files) : [];
     packFileInput.value = "";
-    if (f) await handlePackFileImport(f);
+    if (files.length) await handlePackFileImport(files);
   });
   pwaInstallBannerClose?.addEventListener("click", () => {
     pwaInstallBanner?.classList.add("hidden");

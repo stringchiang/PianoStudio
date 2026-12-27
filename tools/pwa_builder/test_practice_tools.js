@@ -304,4 +304,187 @@ const {
   assert.strictEqual(ab.shouldWrap({ currentSec: 2, syncMap: badSm, mode: "compare", path: "stems_wa", speed: 1.0 }).wrap, false);
 }
 
-console.log("test_practice_tools.js: ALL ASSERTIONS PASSED");
+// 9. CountInScheduler async race-condition & cancellation tests (Task 2)
+(async () => {
+  const { createCountInScheduler } = require(path.join(__dirname, "../../pianosheet/ui_static/practice_tools.js"));
+  assert.strictEqual(typeof createCountInScheduler, "function", "createCountInScheduler must be exported");
+
+  function makeFakeAudioCtx({ state = "running", resumeDelayMs = 10, hangResume = false } = {}) {
+    const oscillators = [];
+    let resumeCalls = 0;
+    const ctx = {
+      state,
+      currentTime: 10.0,
+      destination: {},
+      resume() {
+        resumeCalls += 1;
+        if (hangResume) return new Promise(() => {});
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            ctx.state = "running";
+            resolve();
+          }, resumeDelayMs);
+        });
+      },
+      createOscillator() {
+        const osc = {
+          type: "sine",
+          frequency: { value: 0 },
+          connected: false,
+          startedAt: null,
+          scheduledStopAt: null,
+          stoppedImmediately: false,
+          disconnected: false,
+          connect() { osc.connected = true; },
+          disconnect() { osc.disconnected = true; },
+          start(t) { osc.startedAt = t; },
+          stop(t) {
+            if (t === undefined) osc.stoppedImmediately = true;
+            else osc.scheduledStopAt = t;
+          },
+        };
+        oscillators.push(osc);
+        return osc;
+      },
+      createGain() {
+        return {
+          gain: {
+            value: 0,
+            setValueAtTime() {},
+            exponentialRampToValueAtTime() {},
+          },
+          connect() {},
+          disconnect() {},
+        };
+      },
+      _oscillators: oscillators,
+      _getResumeCalls: () => resumeCalls,
+    };
+    return ctx;
+  }
+
+  // 9a. Fast resume (10ms) -> WebAudio mode, accent frequencies (1000/860/720), exact onDone(audioStartCtxTime)
+  {
+    const ctx = makeFakeAudioCtx({ state: "suspended", resumeDelayMs: 10 });
+    const sched = createCountInScheduler(() => ctx);
+    const ticks = [];
+    let doneCount = 0;
+    let doneTime = null;
+
+    await new Promise((resolve) => {
+      sched.start({
+        beats: 6,
+        beatDurationSec: 0.05,
+        accentBeats: [1, 4],
+        onTick: (beat, total, info) => ticks.push({ beat, total, degraded: Boolean(info && info.degraded) }),
+        onDone: (startAtCtxTime, info) => {
+          doneCount += 1;
+          doneTime = startAtCtxTime;
+          assert.strictEqual(Boolean(info && info.degraded), false, "Fast resume must NOT degrade");
+          resolve();
+        },
+      });
+    });
+
+    assert.strictEqual(doneCount, 1);
+    assert.strictEqual(ctx._oscillators.length, 6, "Expected 6 oscillators for 6/8");
+    assert.strictEqual(ctx._oscillators[0].frequency.value, 1000); // beat 1 strong
+    assert.strictEqual(ctx._oscillators[1].frequency.value, 720);  // beat 2 weak
+    assert.strictEqual(ctx._oscillators[3].frequency.value, 860);  // beat 4 secondary accent
+    const expectedDone = ctx._oscillators[0].startedAt + 6 * 0.05;
+    assert.ok(Math.abs(doneTime - expectedDone) < 1e-6, `Expected doneTime=${expectedDone}, got ${doneTime}`);
+    assert.ok(ticks.every((t) => !t.degraded));
+  }
+
+  // 9b. Slow resume (>120ms, resolves at 160ms) -> single-commit visual fallback, no double onDone
+  {
+    const ctx = makeFakeAudioCtx({ state: "suspended", resumeDelayMs: 160 });
+    const sched = createCountInScheduler(() => ctx);
+    const ticks = [];
+    let doneCount = 0;
+
+    await new Promise((resolve) => {
+      sched.start({
+        beats: 2,
+        beatDurationSec: 0.04,
+        accentBeats: [1],
+        onTick: (beat, total, info) => ticks.push({ beat, total, degraded: Boolean(info && info.degraded) }),
+        onDone: (_t, info) => {
+          doneCount += 1;
+          assert.strictEqual(Boolean(info && info.degraded), true, "Slow resume must degrade cleanly");
+          setTimeout(resolve, 120); // Wait past late resume() resolution
+        },
+      });
+    });
+
+    assert.strictEqual(doneCount, 1, "Late resume must NOT double-trigger onDone");
+    assert.strictEqual(ctx._oscillators.length, 0, "Degraded visual mode must NOT schedule WebAudio oscillators");
+    assert.ok(ticks.length >= 2 && ticks.every((t) => t.degraded));
+  }
+
+  // 9c. Cancel mid-countdown after oscillators scheduled -> stop() called on every oscillator, onDone never called
+  {
+    const ctx = makeFakeAudioCtx({ state: "running" });
+    const sched = createCountInScheduler(() => ctx);
+    let cancelCalls = 0;
+    let doneCalls = 0;
+
+    sched.start({
+      beats: 4,
+      beatDurationSec: 0.2,
+      accentBeats: [1],
+      onTick: () => {},
+      onDone: () => { doneCalls += 1; },
+      onCancel: () => { cancelCalls += 1; },
+    });
+
+    assert.strictEqual(sched.isActive(), true);
+    assert.strictEqual(ctx._oscillators.length, 4);
+    sched.cancel();
+    assert.strictEqual(sched.isActive(), false);
+    assert.strictEqual(cancelCalls, 1);
+    assert.ok(ctx._oscillators.every((o) => o.stoppedImmediately === true), "All scheduled oscillators must be stopped immediately");
+    await new Promise((r) => setTimeout(r, 900));
+    assert.strictEqual(doneCalls, 0, "onDone must never fire after cancel()");
+  }
+
+  // 9d. Back-to-back start() -> first cancelled via gen, only second completes onDone
+  {
+    const ctx = makeFakeAudioCtx({ state: "running" });
+    const sched = createCountInScheduler(() => ctx);
+    let doneCalls = 0;
+    let firstCancelled = 0;
+
+    sched.start({
+      beats: 4,
+      beatDurationSec: 0.15,
+      accentBeats: [1],
+      onTick: () => {},
+      onDone: () => { doneCalls += 1; },
+      onCancel: () => { firstCancelled += 1; },
+    });
+    const firstOscs = ctx._oscillators.slice();
+
+    await new Promise((resolve) => {
+      sched.start({
+        beats: 2,
+        beatDurationSec: 0.04,
+        accentBeats: [1],
+        onTick: () => {},
+        onDone: () => {
+          doneCalls += 1;
+          setTimeout(resolve, 200);
+        },
+      });
+    });
+
+    assert.strictEqual(firstCancelled, 1, "First schedule must be cancelled by second start()");
+    assert.ok(firstOscs.every((o) => o.stoppedImmediately === true), "First oscillators must be stopped");
+    assert.strictEqual(doneCalls, 1, "Only the second schedule should call onDone");
+  }
+
+  console.log("test_practice_tools.js: ALL ASSERTIONS PASSED");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

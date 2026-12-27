@@ -743,6 +743,907 @@
     };
   }
 
+  function extractOsmdMeasureBoxes(osmd, stageInnerEl) {
+    if (
+      !osmd ||
+      !osmd.GraphicSheet ||
+      !Array.isArray(osmd.GraphicSheet.MeasureList) ||
+      !stageInnerEl
+    ) {
+      return [];
+    }
+
+    const stageRect = stageInnerEl.getBoundingClientRect();
+    const graphicSheet = osmd.GraphicSheet;
+    const systems = Array.isArray(graphicSheet.MusicSystems) ? graphicSheet.MusicSystems : [];
+    const systemMap = new Map();
+    const boxesByKey = new Map();
+    let nextSystemIndex = 0;
+
+    function assignSystemIndex(sys) {
+      if (!sys) return 0;
+      if (typeof sys.idInMusicSheet === "number") return sys.idInMusicSheet;
+      const systemIdx = systems.indexOf(sys);
+      if (systemIdx >= 0) return systemIdx;
+      if (!systemMap.has(sys)) {
+        systemMap.set(sys, nextSystemIndex);
+        nextSystemIndex += 1;
+      }
+      return systemMap.get(sys);
+    }
+
+    function positiveRect(rect) {
+      return (
+        rect &&
+        Number.isFinite(rect.left) &&
+        Number.isFinite(rect.top) &&
+        Number.isFinite(rect.width) &&
+        Number.isFinite(rect.height) &&
+        rect.width > 0 &&
+        rect.height > 0
+      );
+    }
+
+    function firstSvg() {
+      return typeof stageInnerEl.querySelector === "function" ? stageInnerEl.querySelector("svg") : null;
+    }
+
+    function svgScale(svg) {
+      if (!svg || typeof svg.getBoundingClientRect !== "function") return null;
+      const rect = svg.getBoundingClientRect();
+      if (!positiveRect(rect)) return null;
+      const viewBox =
+        svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width > 0 && svg.viewBox.baseVal.height > 0
+          ? svg.viewBox.baseVal
+          : null;
+      const page =
+        graphicSheet.MusicPages &&
+        graphicSheet.MusicPages[0] &&
+        graphicSheet.MusicPages[0].PositionAndShape &&
+        graphicSheet.MusicPages[0].PositionAndShape.Size;
+      const pageWidth = page && Number(page.width) > 0 ? Number(page.width) : 0;
+      const unitScale = pageWidth > 0 ? rect.width / pageWidth : viewBox ? rect.width / viewBox.width / 10 : 1;
+      return {
+        left: rect.left - stageRect.left,
+        top: rect.top - stageRect.top,
+        sx: viewBox ? rect.width / viewBox.width : 1,
+        sy: viewBox ? rect.height / viewBox.height : 1,
+        unitScale,
+      };
+    }
+
+    function vexFlowBox(stave) {
+      let bbox = null;
+      try {
+        if (stave && typeof stave.getBoundingBox === "function") bbox = stave.getBoundingBox();
+      } catch (_) {
+        bbox = null;
+      }
+      if (!bbox || !Number.isFinite(bbox.x) || !Number.isFinite(bbox.y) || !(bbox.w > 0) || !(bbox.h > 0)) {
+        return null;
+      }
+      const scale = svgScale(firstSvg());
+      if (!scale) return null;
+      return {
+        x: scale.left + bbox.x * scale.sx,
+        y: scale.top + bbox.y * scale.sy,
+        width: bbox.w * scale.sx,
+        height: bbox.h * scale.sy,
+      };
+    }
+
+    function osmdMeasureBox(gm) {
+      const shape = gm.PositionAndShape;
+      const absolute = shape && shape.AbsolutePosition;
+      const size = shape && shape.Size;
+      if (
+        !absolute ||
+        !size ||
+        !Number.isFinite(absolute.x) ||
+        !Number.isFinite(absolute.y) ||
+        !(size.width > 0) ||
+        !(size.height > 0)
+      ) {
+        return null;
+      }
+      const scale = svgScale(firstSvg());
+      if (!scale) return null;
+      return {
+        x: scale.left + absolute.x * scale.unitScale,
+        y: scale.top + absolute.y * scale.unitScale,
+        width: size.width * scale.unitScale,
+        height: size.height * scale.unitScale,
+      };
+    }
+
+    function measureRect(gm) {
+      let stave = gm.stave || gm.vfstave;
+      try {
+        if (typeof gm.getVFStave === "function") stave = gm.getVFStave() || stave;
+      } catch (_) {}
+
+      let el = null;
+      try {
+        if (typeof gm.getSVGGElement === "function") el = gm.getSVGGElement();
+      } catch (_) {
+        el = null;
+      }
+      if (!el && stave) {
+        el = stave.el || null;
+        if (!el && typeof stave.getAttrs === "function") {
+          try {
+            const attrs = stave.getAttrs();
+            el = attrs && attrs.el;
+          } catch (_) {
+            el = null;
+          }
+        }
+      }
+
+      if (el && typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (positiveRect(rect)) {
+          return {
+            x: rect.left - stageRect.left,
+            y: rect.top - stageRect.top,
+            width: rect.width,
+            height: rect.height,
+          };
+        }
+      }
+      return vexFlowBox(stave) || osmdMeasureBox(gm);
+    }
+
+    function mergeBox(key, measureIndex, systemIndex, rect) {
+      if (!rect || !(rect.width > 0) || !(rect.height > 0)) return;
+      const prev = boxesByKey.get(key);
+      if (!prev) {
+        boxesByKey.set(key, { measureIndex, systemIndex, x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+        return;
+      }
+      const left = Math.min(prev.x, rect.x);
+      const top = Math.min(prev.y, rect.y);
+      const right = Math.max(prev.x + prev.width, rect.x + rect.width);
+      const bottom = Math.max(prev.y + prev.height, rect.y + rect.height);
+      prev.x = left;
+      prev.y = top;
+      prev.width = right - left;
+      prev.height = bottom - top;
+    }
+
+    const measureList = graphicSheet.MeasureList;
+    for (let measureIdx = 0; measureIdx < measureList.length; measureIdx += 1) {
+      const row = measureList[measureIdx];
+      if (!Array.isArray(row)) continue;
+      for (const gm of row) {
+        if (!gm) continue;
+        const systemIndex = assignSystemIndex(gm.ParentMusicSystem);
+        mergeBox(measureIdx + ":" + systemIndex, measureIdx, systemIndex, measureRect(gm));
+      }
+    }
+
+    return Array.from(boxesByKey.values()).sort(
+      (a, b) => a.measureIndex - b.measureIndex || a.systemIndex - b.systemIndex
+    );
+  }
+
+  function createCountInScheduler(getAudioCtxFn) {
+    let gen = 0;
+    let active = false;
+    let timers = [];
+    let oscillators = [];
+    let activeCancelCb = null;
+
+    function clearTimers() {
+      for (const id of timers) clearTimeout(id);
+      timers = [];
+    }
+
+    function stopOscillators() {
+      for (const osc of oscillators) {
+        try { osc.stop(); } catch (_) {}
+        try { osc.disconnect(); } catch (_) {}
+      }
+      oscillators = [];
+    }
+
+    function cancel() {
+      if (!active && timers.length === 0 && oscillators.length === 0) return;
+      gen += 1;
+      active = false;
+      clearTimers();
+      stopOscillators();
+      const cb = activeCancelCb;
+      activeCancelCb = null;
+      if (typeof cb === "function") cb();
+    }
+
+    function isActive() {
+      return active;
+    }
+
+    function start({ beats, beatDurationSec, accentBeats, onTick, onDone, onCancel }) {
+      if (active || timers.length || oscillators.length) cancel();
+
+      const myGen = ++gen;
+      active = true;
+      activeCancelCb = typeof onCancel === "function" ? onCancel : null;
+
+      const nBeats = Math.max(1, Math.floor(Number(beats) || 4));
+      const durSec = Math.max(0.02, Number(beatDurationSec) || 0.5);
+      const accents = Array.isArray(accentBeats) && accentBeats.length ? accentBeats : [1];
+      let committed = false;
+
+      function scheduleVisualFallback() {
+        if (committed || myGen !== gen) return;
+        committed = true;
+
+        for (let b = 0; b < nBeats; b += 1) {
+          const timer = setTimeout(() => {
+            if (myGen === gen && typeof onTick === "function") {
+              onTick(b + 1, nBeats, { degraded: true });
+            }
+          }, b * durSec * 1000);
+          timers.push(timer);
+        }
+
+        const doneTimer = setTimeout(() => {
+          if (myGen !== gen) return;
+          active = false;
+          activeCancelCb = null;
+          clearTimers();
+          if (typeof onDone === "function") onDone(null, { degraded: true });
+        }, nBeats * durSec * 1000);
+        timers.push(doneTimer);
+      }
+
+      function scheduleWebAudio(ctx) {
+        if (committed || myGen !== gen) return;
+        committed = true;
+
+        const now = Number(ctx.currentTime || 0);
+        const t0 = now + 0.02;
+
+        for (let b = 0; b < nBeats; b += 1) {
+          const beatNum = b + 1;
+          const isStrong = beatNum === 1;
+          const isSecondary = !isStrong && accents.includes(beatNum);
+          const freq = isStrong ? 1000 : isSecondary ? 860 : 720;
+          const tBeat = t0 + b * durSec;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+
+          osc.type = "sine";
+          osc.frequency.value = freq;
+          gain.gain.setValueAtTime(isStrong ? 0.35 : isSecondary ? 0.26 : 0.18, tBeat);
+          gain.gain.exponentialRampToValueAtTime(0.001, tBeat + 0.04);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(tBeat);
+          osc.stop(tBeat + 0.045);
+          oscillators.push(osc);
+
+          const tickTimer = setTimeout(() => {
+            if (myGen === gen && typeof onTick === "function") {
+              onTick(beatNum, nBeats, { degraded: false });
+            }
+          }, Math.max(0, (tBeat - ctx.currentTime) * 1000));
+          timers.push(tickTimer);
+        }
+
+        const startAtCtxTime = t0 + nBeats * durSec;
+        const doneTimer = setTimeout(() => {
+          if (myGen !== gen) return;
+          active = false;
+          activeCancelCb = null;
+          oscillators = [];
+          clearTimers();
+          if (typeof onDone === "function") onDone(startAtCtxTime, { degraded: false });
+        }, Math.max(0, (startAtCtxTime - ctx.currentTime - 0.025) * 1000));
+        timers.push(doneTimer);
+      }
+
+      let ctx = null;
+      try {
+        ctx = typeof getAudioCtxFn === "function" ? getAudioCtxFn() : null;
+      } catch (_) {
+        ctx = null;
+      }
+
+      if (!ctx) {
+        scheduleVisualFallback();
+        return;
+      }
+
+      if (ctx.state === "running") {
+        try {
+          scheduleWebAudio(ctx);
+        } catch (_) {
+          stopOscillators();
+          scheduleVisualFallback();
+        }
+        return;
+      }
+
+      const raceTimer = setTimeout(() => {
+        if (myGen === gen && !committed) scheduleVisualFallback();
+      }, 120);
+      timers.push(raceTimer);
+
+      try {
+        Promise.resolve(ctx.resume()).then(
+          () => {
+            clearTimeout(raceTimer);
+            if (myGen === gen && !committed && ctx.state === "running") {
+              try {
+                scheduleWebAudio(ctx);
+              } catch (_) {
+                stopOscillators();
+                scheduleVisualFallback();
+              }
+            } else if (myGen === gen && !committed) {
+              scheduleVisualFallback();
+            }
+          },
+          () => {
+            clearTimeout(raceTimer);
+            if (myGen === gen && !committed) scheduleVisualFallback();
+          }
+        );
+      } catch (_) {
+        clearTimeout(raceTimer);
+        if (myGen === gen && !committed) scheduleVisualFallback();
+      }
+    }
+
+    return { start, cancel, isActive };
+  }
+
+  function initPracticeController(bridge) {
+    const prefsKey = "pianosheet_practice_prefs";
+    let countInEnabled = false;
+    try {
+      if (typeof localStorage !== "undefined") {
+        const saved = JSON.parse(localStorage.getItem(prefsKey) || "null");
+        if (saved && typeof saved === "object") {
+          countInEnabled = saved.countInEnabled === true;
+        }
+      }
+    } catch (_) {}
+
+    function savePrefs() {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(prefsKey, JSON.stringify({ countInEnabled }));
+        }
+      } catch (_) {}
+    }
+
+    let scoreGen = 0;
+    let timeSignatures = [];
+    let sections = [];
+    let measureBoxes = [];
+    let fallbackSyncMap = null;
+    let manualScrollUntil = 0;
+    let focusMode = false;
+    let wrapClearTimer = null;
+
+    const ab = createAbLoopState();
+    const scheduler = createCountInScheduler(() => bridge.getAudioCtx());
+    const hasDocument = typeof document !== "undefined";
+
+    function byId(id) {
+      return hasDocument ? document.getElementById(id) : null;
+    }
+
+    const els = {
+      countInBtn: byId("practice-countin-btn"),
+      abABtn: byId("practice-ab-a-btn"),
+      abBBtn: byId("practice-ab-b-btn"),
+      abToggleBtn: byId("practice-ab-toggle-btn"),
+      abClearBtn: byId("practice-ab-clear-btn"),
+      abLabel: byId("practice-ab-label"),
+      sectionsBar: byId("practice-sections-bar"),
+      focusBtn: byId("stand-focus-btn"),
+      focusBar: byId("stand-focus-bar"),
+      focusPlayBtn: byId("stand-focus-play-btn"),
+      focusStopBtn: byId("stand-focus-stop-btn"),
+      focusSpeedSelect: byId("stand-focus-speed-select"),
+      focusCountInBtn: byId("stand-focus-countin-btn"),
+      focusAbToggleBtn: byId("stand-focus-ab-toggle-btn"),
+      sectionSelect: byId("stand-section-select"),
+      focusExitBtn: byId("stand-focus-exit-btn"),
+      abOverlay: byId("practice-ab-overlay"),
+      countInOverlay: byId("practice-countin-overlay"),
+    };
+
+    function getEffectiveSyncMap() {
+      let sm = null;
+      try {
+        sm = bridge.getSyncMap();
+      } catch (_) {
+        sm = null;
+      }
+      return sm && Array.isArray(sm.measures) && sm.measures.length > 0 ? sm : fallbackSyncMap;
+    }
+
+    function getPlaybackState() {
+      const s = typeof bridge.getActivePlaybackState === "function" ? bridge.getActivePlaybackState() : null;
+      return s || { t: 0, mode: "piano", path: "piano_html", playing: false };
+    }
+
+    function getAbSecBounds(mode) {
+      const st = ab.getState();
+      if (st.startMeasure === null || st.endMeasure === null) return null;
+      const sm = getEffectiveSyncMap();
+      const startSec = measureToTransportSec(sm, st.startMeasure, mode, "start");
+      const endSec = measureToTransportSec(sm, st.endMeasure, mode, "end");
+      if (startSec === null || endSec === null || !Number.isFinite(startSec) || !Number.isFinite(endSec)) {
+        return null;
+      }
+      return { startSec, endSec };
+    }
+
+    function showCountInText(num) {
+      if (!els.countInOverlay) return;
+      els.countInOverlay.textContent = String(num);
+      els.countInOverlay.classList.remove("hidden");
+    }
+
+    function hideCountInOverlay() {
+      if (!els.countInOverlay) return;
+      els.countInOverlay.textContent = "";
+      els.countInOverlay.classList.add("hidden");
+    }
+
+    function renderAbOverlay() {
+      if (!els.abOverlay || !hasDocument) return;
+      els.abOverlay.innerHTML = "";
+      const st = ab.getState();
+      if (st.startMeasure === null && st.endMeasure === null) return;
+      const lo = st.startMeasure !== null ? st.startMeasure : st.endMeasure;
+      const hi = st.endMeasure !== null ? st.endMeasure : st.startMeasure;
+      const activeLo = Math.min(lo, hi);
+      const activeHi = Math.max(lo, hi);
+
+      for (const b of measureBoxes) {
+        if (b.measureIndex < activeLo || b.measureIndex > activeHi) continue;
+        const rect = document.createElement("div");
+        rect.className = st.enabled ? "practice-ab-rect" : "practice-ab-rect practice-ab-paused";
+        rect.style.left = `${b.x}px`;
+        rect.style.top = `${b.y}px`;
+        rect.style.width = `${b.width}px`;
+        rect.style.height = `${b.height}px`;
+        els.abOverlay.appendChild(rect);
+      }
+    }
+
+    function syncButtonsUi() {
+      const st = ab.getState();
+      const hasBoth = st.startMeasure !== null && st.endMeasure !== null;
+      const hasAny = st.startMeasure !== null || st.endMeasure !== null;
+
+      if (els.countInBtn) {
+        els.countInBtn.classList.toggle("active", countInEnabled);
+        els.countInBtn.setAttribute("aria-pressed", countInEnabled ? "true" : "false");
+      }
+      if (els.focusCountInBtn) {
+        els.focusCountInBtn.classList.toggle("active", countInEnabled);
+        els.focusCountInBtn.setAttribute("aria-pressed", countInEnabled ? "true" : "false");
+      }
+      if (els.abABtn) els.abABtn.classList.toggle("active", st.pickMode === "pickA");
+      if (els.abBBtn) els.abBBtn.classList.toggle("active", st.pickMode === "pickB");
+      if (els.abToggleBtn) {
+        els.abToggleBtn.classList.toggle("active", st.enabled);
+        els.abToggleBtn.disabled = !hasBoth;
+      }
+      if (els.focusAbToggleBtn) {
+        els.focusAbToggleBtn.classList.toggle("active", st.enabled);
+        els.focusAbToggleBtn.disabled = !hasBoth;
+      }
+      if (els.abClearBtn) els.abClearBtn.disabled = !hasAny && st.pickMode === "none";
+
+      if (els.abLabel) {
+        if (st.pickMode === "pickA") {
+          els.abLabel.textContent = "點樂譜選起點 A…";
+        } else if (st.pickMode === "pickB") {
+          els.abLabel.textContent = "點樂譜選終點 B…";
+        } else if (hasBoth) {
+          els.abLabel.textContent = `m.${st.startMeasure + 1}–m.${st.endMeasure + 1}${st.enabled ? "" : " (已暫停)"}`;
+        } else if (st.startMeasure !== null) {
+          els.abLabel.textContent = `A: m.${st.startMeasure + 1}`;
+        } else if (st.endMeasure !== null) {
+          els.abLabel.textContent = `B: m.${st.endMeasure + 1}`;
+        } else {
+          els.abLabel.textContent = "";
+        }
+      }
+
+      if (hasDocument) {
+        document.body.classList.toggle("stand-focus-mode", focusMode);
+      }
+      if (els.focusBar) els.focusBar.classList.toggle("hidden", !focusMode);
+      if (els.focusBtn) els.focusBtn.classList.toggle("active", focusMode);
+      if (els.focusSpeedSelect && typeof bridge.getSpeed === "function") {
+        els.focusSpeedSelect.value = String(bridge.getSpeed());
+      }
+    }
+
+    function cancelCountIn() {
+      if (scheduler.isActive()) {
+        scheduler.cancel();
+      }
+      hideCountInOverlay();
+    }
+
+    function notifyExternalSeek(targetSec) {
+      cancelCountIn();
+      const st = ab.getState();
+      if (!st.enabled) return;
+      const pb = getPlaybackState();
+      const bounds = getAbSecBounds(pb.mode);
+      if (!bounds) return;
+      if (Number.isFinite(targetSec) && (targetSec < bounds.startSec - 0.1 || targetSec > bounds.endSec + 0.1)) {
+        ab.setRange(st.startMeasure, st.endMeasure, false);
+        renderAbOverlay();
+        syncButtonsUi();
+      }
+    }
+
+    function jumpToMeasure(measureIdx) {
+      const sm = getEffectiveSyncMap();
+      const pb = getPlaybackState();
+      const sec = measureToTransportSec(sm, measureIdx, pb.mode, "start");
+      if (sec === null || !Number.isFinite(sec)) return;
+      notifyExternalSeek(sec);
+      bridge.seekToSec(sec, { fromLoop: false });
+    }
+
+    function renderSectionsUi() {
+      if (!hasDocument) return;
+      if (els.sectionsBar) {
+        els.sectionsBar.innerHTML = "";
+        for (const secItem of sections) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "vp-btn practice-sec-btn";
+          btn.dataset.sectionId = secItem.id;
+          btn.dataset.startMeasure = String(secItem.startMeasure);
+          btn.dataset.endMeasure = String(secItem.endMeasure);
+          btn.textContent = secItem.label;
+          btn.title = `跳至 m.${secItem.startMeasure + 1}–m.${secItem.endMeasure + 1}`;
+          btn.addEventListener("click", () => {
+            btn.blur();
+            jumpToMeasure(secItem.startMeasure);
+          });
+          els.sectionsBar.appendChild(btn);
+        }
+      }
+
+      if (els.sectionSelect) {
+        els.sectionSelect.innerHTML = "";
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = sections.length ? "段落跳轉…" : "無段落";
+        els.sectionSelect.appendChild(ph);
+        sections.forEach((secItem, i) => {
+          const opt = document.createElement("option");
+          opt.value = String(i);
+          opt.textContent = `${secItem.label} (m.${secItem.startMeasure + 1})`;
+          els.sectionSelect.appendChild(opt);
+        });
+      }
+    }
+
+    function onStageClick(e) {
+      if (typeof bridge.isLyricPopoverOpen === "function" && bridge.isLyricPopoverOpen()) return;
+      if (measureBoxes.length === 0) return;
+      const stageInner = bridge.getOsmdStageInner();
+      if (!stageInner) return;
+      const rect = stageInner.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const isCoarse =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(pointer: coarse)").matches;
+      const mIdx = hitTestMeasureBoxes(measureBoxes, x, y, isCoarse ? 14 : 8);
+      if (mIdx < 0) return;
+
+      if (ab.getState().pickMode !== "none") {
+        ab.applyMeasurePick(mIdx);
+        renderAbOverlay();
+        syncButtonsUi();
+        const st = ab.getState();
+        if (st.enabled) {
+          const pb = getPlaybackState();
+          const bounds = getAbSecBounds(pb.mode);
+          if (bounds && (pb.t < bounds.startSec || pb.t > bounds.endSec)) {
+            bridge.seekToSec(bounds.startSec, { fromLoop: false });
+          }
+        }
+        return;
+      }
+
+      jumpToMeasure(mIdx);
+    }
+
+    function clearWrapTimer() {
+      if (wrapClearTimer !== null) {
+        clearTimeout(wrapClearTimer);
+        wrapClearTimer = null;
+      }
+    }
+
+    function setWrapInProgress(val) {
+      ab.setWrapInProgress(val);
+      if (!val) clearWrapTimer();
+    }
+
+    function checkAbLoopWrap(state) {
+      const res = ab.shouldWrap({
+        currentSec: state.t,
+        syncMap: getEffectiveSyncMap(),
+        mode: state.mode,
+        path: state.path,
+        speed: bridge.getSpeed(),
+      });
+      if (!res.wrap) return false;
+      ab.setWrapInProgress(true);
+      clearWrapTimer();
+      wrapClearTimer = setTimeout(() => {
+        wrapClearTimer = null;
+        ab.setWrapInProgress(false);
+      }, 600);
+      bridge.seekToSec(res.targetSec, { fromLoop: true });
+      return true;
+    }
+
+    function handleEndedForLoop(state) {
+      if (ab.isWrapInProgress()) return true;
+      if (ab.getState().enabled && state.path !== "compare_html") {
+        const bounds = getAbSecBounds(state.mode);
+        if (bounds) {
+          ab.setWrapInProgress(true);
+          clearWrapTimer();
+          wrapClearTimer = setTimeout(() => {
+            wrapClearTimer = null;
+            ab.setWrapInProgress(false);
+          }, 600);
+          bridge.seekToSec(bounds.startSec, { fromLoop: true });
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function toggleCountIn() {
+      countInEnabled = !countInEnabled;
+      savePrefs();
+      syncButtonsUi();
+      return countInEnabled;
+    }
+
+    function toggleAbLoop() {
+      ab.toggleEnabled();
+      renderAbOverlay();
+      syncButtonsUi();
+    }
+
+    function handleMeasurePointShortcut(which) {
+      const sm = getEffectiveSyncMap();
+      const pb = getPlaybackState();
+      const mIdx = transportSecToMeasureIndex(sm, pb.t, pb.mode, "start");
+      if (mIdx < 0) return;
+      ab.setPointFromMeasure(which, mIdx);
+      renderAbOverlay();
+      syncButtonsUi();
+    }
+
+    function startCountInThenPlay(targetMeasureIdxOverride) {
+      const pb = getPlaybackState();
+      if (!countInEnabled || pb.path === "compare_html") {
+        return bridge.playDirect({ startAtCtxTime: null });
+      }
+      const sm = getEffectiveSyncMap();
+      const targetMeasure = Number.isFinite(targetMeasureIdxOverride)
+        ? targetMeasureIdxOverride
+        : Math.max(0, transportSecToMeasureIndex(sm, pb.t, pb.mode, "start"));
+      const meta = bridge.getSongMeta ? bridge.getSongMeta() : null;
+      const meterStr = resolveMeterForMeasure(targetMeasure, timeSignatures, meta && meta.meter);
+      const parsed = parseMeterBeats(meterStr);
+      if (!parsed.valid) {
+        if (bridge.showToast) bridge.showToast(`不支援的拍號 ${meterStr}，已直接播放`, "info", 3000);
+        return bridge.playDirect({ startAtCtxTime: null });
+      }
+      const beatDurationSec = computeBeatDurationSec({
+        syncMap: sm,
+        measureIdx: targetMeasure,
+        mode: pb.mode,
+        beatWn: parsed.beatWn,
+        speed: bridge.getSpeed(),
+      });
+      const myScoreGen = scoreGen;
+      showCountInText(parsed.beats);
+      let degradedShown = false;
+      scheduler.start({
+        beats: parsed.beats,
+        beatDurationSec,
+        accentBeats: parsed.accentBeats,
+        onTick: (beatNum, total, info) => {
+          if (myScoreGen !== scoreGen) return;
+          showCountInText(total - beatNum + 1);
+          if (info && info.degraded && !degradedShown) {
+            degradedShown = true;
+            if (bridge.showToast) bridge.showToast("已改用靜音視覺倒數", "info", 2000);
+          }
+        },
+        onDone: (startAtCtxTime) => {
+          hideCountInOverlay();
+          if (myScoreGen !== scoreGen) return;
+          bridge.playDirect({ startAtCtxTime });
+        },
+        onCancel: () => {
+          hideCountInOverlay();
+        },
+      });
+    }
+
+    function toggleFocusMode() {
+      focusMode = !focusMode;
+      syncButtonsUi();
+      setTimeout(() => onLayoutChanged(), 60);
+    }
+
+    function exitFocusMode() {
+      if (!focusMode) return;
+      focusMode = false;
+      syncButtonsUi();
+      setTimeout(() => onLayoutChanged(), 60);
+    }
+
+    function onScoreReset() {
+      scoreGen += 1;
+      cancelCountIn();
+      clearWrapTimer();
+      ab.clear();
+      measureBoxes = [];
+      sections = [];
+      timeSignatures = [];
+      fallbackSyncMap = null;
+      renderAbOverlay();
+      renderSectionsUi();
+      syncButtonsUi();
+    }
+
+    function onScoreRendered(expectedToken, xmlText, lyricsData) {
+      if (expectedToken !== bridge.getCurrentRenderToken()) return;
+      const parsedMeta = parseMusicXmlMeta(xmlText || "");
+      timeSignatures = parsedMeta.timeSignatures;
+      measureBoxes = extractOsmdMeasureBoxes(bridge.getOsmd(), bridge.getOsmdStageInner());
+
+      const bridgeSm = bridge.getSyncMap();
+      const hasBridgeSm = Boolean(bridgeSm && Array.isArray(bridgeSm.measures) && bridgeSm.measures.length > 0);
+      if (!hasBridgeSm && measureBoxes.length > 0) {
+        let maxIdx = 0;
+        for (const b of measureBoxes) {
+          if (b.measureIndex > maxIdx) maxIdx = b.measureIndex;
+        }
+        const meta = bridge.getSongMeta ? bridge.getSongMeta() : null;
+        fallbackSyncMap = synthesizeFallbackSyncMap(
+          maxIdx + 1,
+          (meta && meta.bpm) || 120,
+          resolveMeterForMeasure(0, timeSignatures, meta && meta.meter)
+        );
+      } else {
+        fallbackSyncMap = null;
+      }
+
+      const effSm = getEffectiveSyncMap();
+      const maxMeasures = effSm && Array.isArray(effSm.measures) ? effSm.measures.length : measureBoxes.length;
+      const songMeta = bridge.getSongMeta ? bridge.getSongMeta() : null;
+      const viewKey = bridge.getActiveViewKey ? bridge.getActiveViewKey() : "";
+      const lyricsGridMatches = Boolean(
+        songMeta &&
+          songMeta.lyrics_grid_source &&
+          ((songMeta.lyrics_grid_source === "track_b" && (viewKey === "b_piano" || viewKey === "b_leadsheet")) ||
+            (songMeta.lyrics_grid_source === "track_a" && viewKey === "a_piano"))
+      );
+      sections = extractSections({
+        xmlText: xmlText || "",
+        syncMap: effSm,
+        lyricsData: lyricsData || null,
+        totalMeasures: maxMeasures,
+        lyricsGridMatches,
+      });
+      renderSectionsUi();
+      renderAbOverlay();
+      syncButtonsUi();
+    }
+
+    function onLayoutChanged() {
+      const osmdObj = bridge.getOsmd();
+      const stageInner = bridge.getOsmdStageInner();
+      if (!osmdObj || !stageInner) return;
+      measureBoxes = extractOsmdMeasureBoxes(osmdObj, stageInner);
+      renderAbOverlay();
+    }
+
+    // Bind DOM event listeners once
+    if (hasDocument) {
+      const stageInner = bridge.getOsmdStageInner();
+      stageInner?.addEventListener("click", onStageClick);
+
+      els.countInBtn?.addEventListener("click", () => { els.countInBtn.blur(); toggleCountIn(); });
+      els.focusCountInBtn?.addEventListener("click", () => { els.focusCountInBtn.blur(); toggleCountIn(); });
+      els.abABtn?.addEventListener("click", () => {
+        els.abABtn.blur();
+        const pb = getPlaybackState();
+        if (pb.playing) handleMeasurePointShortcut("A");
+        else { ab.beginPickA(); syncButtonsUi(); }
+      });
+      els.abBBtn?.addEventListener("click", () => {
+        els.abBBtn.blur();
+        const pb = getPlaybackState();
+        if (pb.playing) handleMeasurePointShortcut("B");
+        else { ab.beginPickB(); syncButtonsUi(); }
+      });
+      els.abToggleBtn?.addEventListener("click", () => { els.abToggleBtn.blur(); toggleAbLoop(); });
+      els.focusAbToggleBtn?.addEventListener("click", () => { els.focusAbToggleBtn.blur(); toggleAbLoop(); });
+      els.abClearBtn?.addEventListener("click", () => {
+        els.abClearBtn.blur();
+        ab.clear();
+        renderAbOverlay();
+        syncButtonsUi();
+      });
+      els.focusBtn?.addEventListener("click", () => { els.focusBtn.blur(); toggleFocusMode(); });
+      els.focusExitBtn?.addEventListener("click", () => { els.focusExitBtn.blur(); exitFocusMode(); });
+      els.focusPlayBtn?.addEventListener("click", () => {
+        els.focusPlayBtn.blur();
+        const pb = getPlaybackState();
+        if (pb.playing || scheduler.isActive()) bridge.pause();
+        else if (typeof bridge.requestPlay === "function") bridge.requestPlay();
+        else startCountInThenPlay();
+      });
+      els.focusStopBtn?.addEventListener("click", () => { els.focusStopBtn.blur(); bridge.stop(); });
+      els.focusSpeedSelect?.addEventListener("change", () => {
+        bridge.setSpeed(Number(els.focusSpeedSelect.value) || 1.0);
+      });
+      els.sectionSelect?.addEventListener("change", () => {
+        const idx = parseInt(els.sectionSelect.value, 10);
+        if (Number.isFinite(idx) && sections[idx]) {
+          jumpToMeasure(sections[idx].startMeasure);
+        }
+        els.sectionSelect.value = "";
+        els.sectionSelect.blur();
+      });
+      syncButtonsUi();
+    }
+
+    return {
+      onScoreReset,
+      onScoreRendered,
+      onLayoutChanged,
+      onManualScroll: () => { manualScrollUntil = Date.now() + 4000; },
+      isAutoScrollSuppressed: () => Date.now() < manualScrollUntil,
+      checkAbLoopWrap,
+      handleEndedForLoop,
+      setWrapInProgress,
+      isWrapInProgress: () => ab.isWrapInProgress(),
+      isCountInActive: () => scheduler.isActive(),
+      cancelCountIn,
+      startCountInThenPlay,
+      notifyExternalSeek,
+      toggleFocusMode,
+      isFocusMode: () => focusMode,
+      exitFocusMode,
+      handleMeasurePointShortcut,
+      toggleAbLoop,
+      toggleCountIn,
+      getEffectiveSyncMap,
+    };
+  }
+
   return {
     parseMeterBeats,
     resolveMeterForMeasure,
@@ -753,6 +1654,9 @@
     parseMusicXmlMeta,
     extractSections,
     hitTestMeasureBoxes,
-    createAbLoopState
+    createAbLoopState,
+    extractOsmdMeasureBoxes,
+    createCountInScheduler,
+    initPracticeController,
   };
 });

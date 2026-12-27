@@ -27,9 +27,11 @@ from pathlib import Path
 from typing import Callable
 
 from werkzeug.serving import make_server
+from werkzeug.utils import send_file
 from werkzeug.wrappers import Request, Response
 
 from pianosheet.common import APP_VERSION, get_data_dir, get_guide_dir, get_hardware_info
+from pianosheet.lan_share import LanShareManager
 from pianosheet.score_assets import (
     TRACK_DIR_MAP,
     _is_valid_segment,
@@ -1404,6 +1406,19 @@ class PackExportManager:
                 self._queue.task_done()
 
 
+def _is_trusted_local_control(req: Request) -> bool:
+    """Enforce loopback REMOTE_ADDR and trusted Host header (blocks DNS rebinding)."""
+    if (req.remote_addr or "").strip() not in {"127.0.0.1", "::1"}:
+        return False
+    raw_host = (req.host or "").strip().lower()
+    if raw_host.startswith("["):
+        end_idx = raw_host.find("]")
+        host_only = raw_host[: end_idx + 1] if end_idx != -1 else raw_host
+    else:
+        host_only = raw_host.split(":", 1)[0]
+    return host_only in {"127.0.0.1", "localhost", "[::1]"}
+
+
 def _nonblocking_health_payload() -> dict[str, object]:
     """Return /api/health payload without ever importing torch or blocking."""
     resolved = os.environ.get("PIANOSHEET_RESOLVED_DEVICE", "").strip().lower()
@@ -1465,6 +1480,28 @@ def create_app(
             results_root=r_root,
             force=force,
         )
+
+    def _render_lyrics_pdf_for_prewarm(
+        song_id: str,
+        target: str,
+        variant_key: str | None,
+        results_root: Path,
+    ) -> Path:
+        return render_cached_lyrics_pdf(
+            song_id,
+            target,
+            variant_key,
+            results_root,
+            pdf_renderer=lyrics_pdf_renderer,
+        )
+
+    lan_manager = LanShareManager(
+        r_root,
+        run_variant_fn=_run_variant,
+        render_lyrics_pdf_fn=_render_lyrics_pdf_for_prewarm,
+        pack_exporter=pack_exporter,
+        variant_lock=variant_lock,
+    )
 
     @Request.application
     def app(req: Request) -> Response:
@@ -1534,7 +1571,7 @@ def create_app(
                 return _json_response({"error": "Invalid JSON body"}, status=400)
             if not isinstance(body, dict) or "title" not in body:
                 return _json_response({"error": "Missing title"}, status=400)
-            if jobs.is_song_active(song_id) or pack_jobs.is_song_active(song_id):
+            if jobs.is_song_active(song_id) or pack_jobs.is_song_active(song_id) or lan_manager.is_song_active(song_id):
                 return _json_response(
                     {"error": "此曲目正在轉換或打包中，請等待完成後再改名"},
                     status=409,
@@ -1569,7 +1606,7 @@ def create_app(
             song_id = urllib.parse.unquote(raw_sid).strip()
             if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
                 return _json_response({"error": "Invalid song_id"}, status=400)
-            if jobs.is_song_active(song_id) or pack_jobs.is_song_active(song_id):
+            if jobs.is_song_active(song_id) or pack_jobs.is_song_active(song_id) or lan_manager.is_song_active(song_id):
                 return _json_response(
                     {"error": "此曲目正在轉換或打包中，請等待完成後再刪除"},
                     status=409,
@@ -2001,6 +2038,51 @@ def create_app(
                 return _json_response(body, status=status)
             return _json_response({"error": "Not found"}, status=404)
 
+        if path.startswith("/api/lan-share/"):
+            if not _is_trusted_local_control(req):
+                return _json_response({"error": "僅限本機控制介面存取"}, status=403)
+            if method == "GET" and path == "/api/lan-share/status":
+                return _json_response(lan_manager.get_status())
+            if method == "POST" and path == "/api/lan-share/start":
+                payload = req.get_json(force=False, silent=True) or {}
+                if not isinstance(payload, dict):
+                    return _json_response({"error": "Invalid JSON body"}, status=400)
+                song_ids = payload.get("song_ids")
+                options = payload.get("options")
+                selected_ip = payload.get("ip")
+                try:
+                    st = lan_manager.start(song_ids, options=options, selected_ip=selected_ip)
+                except ValueError as exc:
+                    return _json_response({"error": str(exc)}, status=400)
+                return _json_response(st)
+            if method == "POST" and path == "/api/lan-share/switch-ip":
+                payload = req.get_json(force=False, silent=True) or {}
+                if not isinstance(payload, dict):
+                    return _json_response({"error": "Invalid JSON body"}, status=400)
+                try:
+                    st = lan_manager.switch_ip(str(payload.get("ip") or ""))
+                except ValueError as exc:
+                    return _json_response({"error": str(exc)}, status=400)
+                return _json_response(st)
+            if method == "GET" and path == "/api/lan-share/download":
+                info = lan_manager.get_download_info()
+                if info is None:
+                    return _json_response({"error": "目前沒有可下載的曲包"}, status=404)
+                dl_path, dl_name = info
+                return send_file(
+                    dl_path,
+                    req.environ,
+                    mimetype="application/zip",
+                    as_attachment=True,
+                    download_name=dl_name,
+                    conditional=True,
+                )
+            if method == "POST" and path == "/api/lan-share/stop":
+                payload = req.get_json(force=False, silent=True) or {}
+                force = bool(payload.get("force", False)) if isinstance(payload, dict) else False
+                return _json_response(lan_manager.stop(force=force))
+            return _json_response({"error": "Not found"}, status=404)
+
         if method == "GET" and path.startswith("/files/packs/"):
             rest = path[len("/files/packs/") :].split("/")
             if len(rest) != 1:
@@ -2009,7 +2091,14 @@ def create_app(
             target = _safe_pack_path(filename, r_root)
             if target is None:
                 return Response("Not found", status=404)
-            return _serve_file(req, target, download=True)
+            return send_file(
+                target,
+                req.environ,
+                mimetype="application/zip",
+                as_attachment=True,
+                download_name=target.name,
+                conditional=True,
+            )
 
         if method == "GET" and path.startswith("/files/lyrics-pdf/"):
             rest = path[len("/files/lyrics-pdf/") :].split("/")
@@ -2080,6 +2169,7 @@ def create_app(
 
         return Response("Not found", status=404)
 
+    app.close_lan_share = lan_manager.close
     return app
 
 
@@ -2109,6 +2199,11 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nShutting down PianoStudio.")
     finally:
+        if hasattr(app, "close_lan_share"):
+            try:
+                app.close_lan_share()
+            except Exception:
+                pass
         server.server_close()
     return 0
 

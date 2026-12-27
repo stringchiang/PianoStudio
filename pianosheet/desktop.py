@@ -565,6 +565,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 1
     finally:
+        if app is not None and hasattr(app, "close_lan_share"):
+            try:
+                app.close_lan_share()
+            except Exception:
+                pass
         if server is not None:
             try:
                 server.shutdown()

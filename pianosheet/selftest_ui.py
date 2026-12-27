@@ -1311,6 +1311,7 @@ def _test_15_pack_export_routes_and_cleanup() -> str:
         assert r_dl.data.startswith(b"PK"), r_dl.data[:16]
         assert "application/zip" in (r_dl.headers.get("Content-Type") or ""), r_dl.headers
         assert "attachment" in (r_dl.headers.get("Content-Disposition") or ""), r_dl.headers
+        r_dl.close()
 
         # Cache hit on subsequent POST without force -> 200
         r_hit = c.post("/api/export-pack/demo-song")
@@ -1337,6 +1338,7 @@ def _test_15_pack_export_routes_and_cleanup() -> str:
         assert cjk_st["download_url"] == expected_cjk_dl, (cjk_st["download_url"], expected_cjk_dl)
         r_cjk_dl = c.get(cjk_st["download_url"])
         assert r_cjk_dl.status_code == 200 and r_cjk_dl.data.startswith(b"PK"), r_cjk_dl.status_code
+        r_cjk_dl.close()
 
         # Path traversal & suffix guards on /files/packs/
         assert c.get("/files/packs/../../secret.zip").status_code in {400, 404}

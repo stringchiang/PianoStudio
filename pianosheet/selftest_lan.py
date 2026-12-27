@@ -2,7 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 
 # ISO/IEC 18004 Table 9 parameters for Versions 1..6, ECC Level M
 _V_M_SPEC = {
@@ -256,10 +264,242 @@ class QrSvgTests(unittest.TestCase):
             encode_qr_matrix("a" * 107)
 
 
+class LanShareTests(unittest.TestCase):
+    def _make_dummy_song(self, root: Path, song_id: str, title: str) -> None:
+        ta_dir = root / "v2-track-a" / song_id
+        ta_dir.mkdir(parents=True, exist_ok=True)
+        (ta_dir / "report.json").write_text(
+            json.dumps({"song_id": song_id, "title": title, "key": "C major", "meter": "4/4", "bpm": 120}),
+            encoding="utf-8",
+        )
+        (ta_dir / f"{song_id}.piano.musicxml").write_text("<score-partwise/>", encoding="utf-8")
+
+    def _fake_pack_exporter(self, song_id: str, results_root: Path, **kwargs) -> dict:
+        import zipfile
+
+        out_dir = results_root / "v2-packs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        zp = out_dir / f"{song_id}.pianosheet.zip"
+        with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("manifest.json", json.dumps({"schema_version": 1, "song": {"song_id": song_id}}))
+            zf.writestr("track_a/dummy.bin", b"0123456789ABCDEF" * 16)
+        return {"song_id": song_id, "zip_path": str(zp), "zip_bytes": zp.stat().st_size}
+
+    def test_detect_lan_ipv4s_ranking_and_filters(self) -> None:
+        from pianosheet.lan_share import _rank_and_filter_ipv4s
+
+        candidates = [
+            "127.0.0.1",
+            "169.254.10.20",
+            "100.64.0.1",
+            "8.8.8.8",
+            "192.168.56.1",
+            "172.17.0.1",
+            "192.168.137.1",
+            "10.0.0.5",
+            "192.168.1.88",
+        ]
+        ranked = _rank_and_filter_ipv4s(candidates, default_ip="192.168.1.88")
+        ips = [item["ip"] for item in ranked]
+        for excluded in ("127.0.0.1", "169.254.10.20", "100.64.0.1", "8.8.8.8"):
+            self.assertNotIn(excluded, ips)
+        self.assertEqual(ips[0], "192.168.1.88")
+        self.assertLess(ips.index("10.0.0.5"), ips.index("192.168.56.1"))
+        self.assertLess(ips.index("10.0.0.5"), ips.index("172.17.0.1"))
+        self.assertLess(ips.index("10.0.0.5"), ips.index("192.168.137.1"))
+
+    def test_exclusive_port_fallback(self) -> None:
+        from pianosheet.lan_share import LanShareManager
+
+        # Occupy an ephemeral port on 127.0.0.1
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        occupied_port = sock.getsockname()[1]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._make_dummy_song(root, "s1", "Song 1")
+                mgr = LanShareManager(
+                    root,
+                    pack_exporter=self._fake_pack_exporter,
+                    bind_host="127.0.0.1",
+                    default_port=occupied_port,
+                    ip_detector=lambda: [{"ip": "127.0.0.1", "label": "Loopback", "is_virtual": False}],
+                )
+                try:
+                    st = mgr.start(["s1"])
+                    self.assertNotEqual(st["port"], occupied_port, "Must fallback when default_port is occupied")
+                    self.assertGreater(st["port"], 0)
+                finally:
+                    mgr.close()
+        finally:
+            sock.close()
+
+    def test_local_control_security_guards(self) -> None:
+        from werkzeug.test import Client
+        from werkzeug.wrappers import Response
+        from pianosheet.ui import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_dummy_song(root, "s1", "Song 1")
+            app = create_app(results_root=root, uploads_root=root / "uploads", pack_exporter=self._fake_pack_exporter)
+            try:
+                c = Client(app, Response)
+                # Non-loopback REMOTE_ADDR -> 403
+                r_ip = c.get("/api/lan-share/status", environ_base={"REMOTE_ADDR": "192.168.1.50"}, headers={"Host": "127.0.0.1:7860"})
+                self.assertEqual(r_ip.status_code, 403)
+                # DNS rebinding Host header -> 403
+                r_host = c.get("/api/lan-share/status", environ_base={"REMOTE_ADDR": "127.0.0.1"}, headers={"Host": "evil.example:7860"})
+                self.assertEqual(r_host.status_code, 403)
+                # Legitimate loopback -> 200
+                r_ok = c.get("/api/lan-share/status", environ_base={"REMOTE_ADDR": "127.0.0.1"}, headers={"Host": "127.0.0.1:7860"})
+                self.assertEqual(r_ok.status_code, 200)
+            finally:
+                if hasattr(app, "close_lan_share"):
+                    app.close_lan_share()
+
+    def test_lan_readonly_routes_token_range_and_cleanup(self) -> None:
+        from pianosheet.lan_share import LanShareManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_dummy_song(root, "s1", "Song One")
+            self._make_dummy_song(root, "s2", "Song Two")
+            fake_ips = [
+                {"ip": "127.0.0.1", "label": "Wi-Fi (127.0.0.1)", "is_virtual": False},
+                {"ip": "127.0.0.2", "label": "Alt (127.0.0.2)", "is_virtual": False},
+            ]
+            mgr = LanShareManager(
+                root,
+                pack_exporter=self._fake_pack_exporter,
+                bind_host="127.0.0.1",
+                default_port=0,
+                ip_detector=lambda: fake_ips,
+            )
+            try:
+                st = mgr.start(["s1", "s2"])
+                # Wait for ready
+                deadline = time.time() + 10.0
+                while st["status"] == "preparing" and time.time() < deadline:
+                    time.sleep(0.05)
+                    st = mgr.get_status()
+                self.assertEqual(st["status"], "ready", st)
+                share_url = st["share_url"]
+                port = st["port"]
+                base = f"http://127.0.0.1:{port}"
+                self.assertIn("<svg", st["qr_svg"])
+
+                # Wrong token -> 403 zh-TW
+                try:
+                    urllib.request.urlopen(f"{base}/s/wrong_token_xyz")
+                    self.fail("Expected 403 for wrong token")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 403)
+                    body = exc.read().decode("utf-8")
+                    self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in body))
+
+                # Unknown route -> 404
+                try:
+                    urllib.request.urlopen(f"{base}/api/songs")
+                    self.fail("Expected 404 for /api/songs on LAN server")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 404)
+
+                # Valid /s/<token> HTML page has 2-step guide + 下載項目 reminder
+                html = urllib.request.urlopen(share_url).read().decode("utf-8")
+                self.assertIn("下載項目", html)
+                self.assertIn("匯入曲包", html)
+
+                # Valid /s/<token>/download with Range: bytes=0-63 -> 206, len 64
+                req = urllib.request.Request(f"{share_url}/download", headers={"Range": "bytes=0-63"})
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 206)
+                    data = resp.read()
+                    self.assertEqual(len(data), 64)
+                    self.assertIn("bytes 0-63/", resp.headers.get("Content-Range", ""))
+
+                # switch_ip preserves ready state without re-prewarming
+                st2 = mgr.switch_ip("127.0.0.2")
+                self.assertEqual(st2["status"], "ready")
+                self.assertIn("127.0.0.2", st2["share_url"])
+                self.assertIn("<svg", st2["qr_svg"])
+
+                # active_downloads > 0 blocks non-force stop
+                with mgr._lock:
+                    mgr._active_downloads = 1
+                res_warn = mgr.stop(force=False)
+                self.assertFalse(res_warn["stopped"])
+                self.assertEqual(res_warn["active_downloads"], 1)
+                with mgr._lock:
+                    mgr._active_downloads = 0
+
+                # Force/normal stop invalidates token and deletes _bundles temp files
+                res_stop = mgr.stop()
+                self.assertTrue(res_stop["stopped"])
+                bundles_dir = root / "v2-packs" / "_bundles"
+                leftover = list(bundles_dir.glob("*.zip")) if bundles_dir.is_dir() else []
+                self.assertEqual(leftover, [])
+            finally:
+                mgr.close()
+
+    def test_ttl_starts_at_ready_and_defers_while_downloading(self) -> None:
+        from pianosheet.lan_share import LanShareManager
+
+        gate = threading.Event()
+
+        def slow_exporter(song_id: str, results_root: Path, **kwargs) -> dict:
+            gate.wait(timeout=5.0)
+            return self._fake_pack_exporter(song_id, results_root, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_dummy_song(root, "s1", "Song One")
+            mgr = LanShareManager(
+                root,
+                pack_exporter=slow_exporter,
+                bind_host="127.0.0.1",
+                default_port=0,
+                ttl_s=0.15,
+                ip_detector=lambda: [{"ip": "127.0.0.1", "label": "Loopback", "is_virtual": False}],
+            )
+            try:
+                st0 = mgr.start(["s1"])
+                self.assertEqual(st0["status"], "preparing")
+                self.assertIsNone(st0["expires_at"], "TTL must NOT start while preparing")
+
+                gate.set()
+                deadline = time.time() + 5.0
+                st1 = mgr.get_status()
+                while st1["status"] == "preparing" and time.time() < deadline:
+                    time.sleep(0.02)
+                    st1 = mgr.get_status()
+                self.assertEqual(st1["status"], "ready")
+                self.assertIsNotNone(st1["expires_at"])
+
+                # Simulate active download past TTL -> must NOT expire
+                with mgr._lock:
+                    mgr._active_downloads = 1
+                time.sleep(0.25)
+                st_during = mgr.get_status()
+                self.assertEqual(st_during["status"], "ready", "Active download must defer TTL expiration")
+
+                # Release download and wait past TTL -> expires cleanly
+                with mgr._lock:
+                    mgr._active_downloads = 0
+                    mgr._expires_at = time.time() - 1.0
+                st_after = mgr.get_status()
+                self.assertEqual(st_after["status"], "idle")
+            finally:
+                mgr.close()
+
+
 def run_self_test() -> int:
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(QrSvgTests))
+    suite.addTests(loader.loadTestsFromTestCase(LanShareTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 

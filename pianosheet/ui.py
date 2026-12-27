@@ -680,6 +680,7 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
             vocal_octave_shift=vocal_octave,
             no_pdf=False,
             no_wav=False,
+            force=force,
         )
         log_cb(
             f"Track B 完成：{rep_b['key']} · {rep_b['meter']} · BPM {rep_b['bpm']} · "
@@ -733,6 +734,27 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
                     pass
 
 
+def _lyrics_pdf_cache_filename(
+    cache_prefix: str,
+    revision: int,
+    xml_path: Path,
+    sync_map: dict | None = None,
+) -> str:
+    """Compute cache filename incorporating both lyrics revision and MusicXML/sync_map fingerprint."""
+    import hashlib
+
+    h = hashlib.sha256()
+    try:
+        h.update(Path(xml_path).read_bytes())
+    except OSError:
+        h.update(str(xml_path).encode("utf-8"))
+    h.update(b"\0")
+    if sync_map is not None:
+        h.update(json.dumps(sync_map, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    score_fp = h.hexdigest()[:8]
+    return f"{cache_prefix}_r{int(revision)}_s{score_fp}_l1.pdf"
+
+
 def render_cached_lyrics_pdf(
     song_id: str,
     target: str,
@@ -765,7 +787,7 @@ def render_cached_lyrics_pdf(
         xml_path, view_kind, sync_map, solo_source, cache_prefix = resolved
 
     rev = int(revision if revision is not None else (lyrics_data.get("revision") or 1))
-    fname = cache_filename or f"{cache_prefix}_r{rev}_l1.pdf"
+    fname = cache_filename or _lyrics_pdf_cache_filename(cache_prefix, rev, Path(xml_path), sync_map)
     pdf_cache_dir = results_root / "v2-lyrics" / song_id / "pdf_cache"
     pdf_cache_dir.mkdir(parents=True, exist_ok=True)
     final_pdf = pdf_cache_dir / fname
@@ -2050,7 +2072,7 @@ def create_app(
                 return _json_response({"error": "找不到對應的 MusicXML 樂譜檔案"}, status=404)
             xml_path, view_kind, smap, solo_source, cache_prefix = resolved
             rev = int(lyrics_data.get("revision") or 1)
-            cache_filename = f"{cache_prefix}_r{rev}_l1.pdf"
+            cache_filename = _lyrics_pdf_cache_filename(cache_prefix, rev, Path(xml_path), smap)
             cached_path = _safe_lyrics_pdf_path(song_id, cache_filename, r_root)
             if cached_path is not None and cached_path.stat().st_size > 0:
                 return _json_response(

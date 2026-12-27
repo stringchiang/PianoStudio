@@ -136,9 +136,17 @@ def download_youtube_audio(
     video_id = str(info.get("id") or "").strip()
     video_title = str(info.get("title") or video_id or "youtube_song").strip()
     display_title = (custom_title or "").strip() or video_title
-    song_id = _sanitize_song_id(display_title)
-    if song_id == "song" and video_id:
-        song_id = f"yt_{_sanitize_song_id(video_id)}"
+    base_id = _sanitize_song_id(display_title)
+    vid_clean = _sanitize_song_id(video_id)[:16] if video_id else ""
+    if vid_clean and vid_clean != "song":
+        if base_id == "song":
+            song_id = f"yt_{vid_clean}"
+        elif base_id.endswith(f"_{vid_clean}"):
+            song_id = base_id
+        else:
+            song_id = f"{base_id[:63]}_{vid_clean}"
+    else:
+        song_id = base_id
 
     if log_cb is not None:
         log_cb(f"YouTube 標題：{video_title}（{int(duration)}s），開始下載音軌...")

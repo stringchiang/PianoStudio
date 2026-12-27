@@ -1,6 +1,7 @@
 """SheetSage2 adapter: cached/subprocess inference and SongBlueprint loader."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import statistics
@@ -41,9 +42,39 @@ SECTION_DISPLAY_NAMES: dict[str, str] = {
 }
 
 
-def run_sheetsage2(audio_path: Path, ss2_dir: Path, timeout_s: int = 1800) -> Path:
-    """Reuse cached SheetSage2 outputs if complete, otherwise invoke .venv-sheetsage2."""
-    if (ss2_dir / "events.json").is_file() and (ss2_dir / "playback.json").is_file():
+def _audio_fingerprint(audio_path: Path) -> str:
+    """Fast deterministic fingerprint (size + head/tail 64KB SHA-256) to detect replaced audio."""
+    st = audio_path.stat()
+    h = hashlib.sha256()
+    h.update(str(st.st_size).encode("ascii"))
+    h.update(b"\0")
+    chunk = 65536
+    with audio_path.open("rb") as f:
+        h.update(f.read(chunk))
+        if st.st_size > chunk:
+            f.seek(max(0, st.st_size - chunk))
+            h.update(f.read(chunk))
+    return h.hexdigest()[:16]
+
+
+def run_sheetsage2(
+    audio_path: Path,
+    ss2_dir: Path,
+    timeout_s: int = 1800,
+    *,
+    force: bool = False,
+) -> Path:
+    """Reuse cached SheetSage2 outputs if complete and audio fingerprint matches, otherwise invoke .venv-sheetsage2."""
+    fp_file = ss2_dir / ".audio_fp"
+    cur_fp = _audio_fingerprint(audio_path) if audio_path.is_file() else ""
+    if (
+        not force
+        and (ss2_dir / "events.json").is_file()
+        and (ss2_dir / "playback.json").is_file()
+        and cur_fp
+        and fp_file.is_file()
+        and fp_file.read_text(encoding="utf-8").strip() == cur_fp
+    ):
         return ss2_dir
     py_exe = get_python_exe("sheetsage2")
     ss2_snap = get_ss2_snapshot_dir()
@@ -79,6 +110,11 @@ def run_sheetsage2(audio_path: Path, ss2_dir: Path, timeout_s: int = 1800) -> Pa
     if proc.returncode != 0 or not (ss2_dir / "events.json").is_file():
         tail = (proc.stderr or "").strip()[-1500:]
         raise PianoSheetError(f"SheetSage2 inference failed (exit={proc.returncode}): {tail}")
+    if cur_fp:
+        try:
+            fp_file.write_text(cur_fp, encoding="utf-8")
+        except OSError:
+            pass
     return ss2_dir
 
 

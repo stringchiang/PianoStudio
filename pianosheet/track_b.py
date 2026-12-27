@@ -209,8 +209,9 @@ def process_song(
     vocal_octave_shift: str,
     no_pdf: bool,
     no_wav: bool,
+    force: bool = False,
 ) -> dict:
-    run_sheetsage2(audio_path, ss2_dir)
+    run_sheetsage2(audio_path, ss2_dir, force=force)
     bp = load_blueprint_from_ss2(
         song_id=song_id,
         ss2_dir=ss2_dir,

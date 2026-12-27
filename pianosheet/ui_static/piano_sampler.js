@@ -482,6 +482,91 @@
       }
     }
 
+    function triggerNotes(notes, opts) {
+      opts = opts || {};
+      if (!loaded || !anchorMidis.length || !Array.isArray(notes) || notes.length === 0) {
+        return 0;
+      }
+      if (opts.audioCtx) {
+        audioCtx = opts.audioCtx;
+      }
+      if (!audioCtx) {
+        return 0;
+      }
+      buildOutputChain(audioCtx);
+      pruneVoices();
+
+      var effBpm = opts.bpm && Number.isFinite(opts.bpm) && opts.bpm > 0 ? opts.bpm : 120;
+      var effRate = Math.max(0.25, opts.rate && Number.isFinite(opts.rate) && opts.rate > 0 ? opts.rate : 1.0);
+      var startAtCtx = typeof opts.startAtCtxTime === "number" && Number.isFinite(opts.startAtCtxTime) ? opts.startAtCtxTime : 0;
+      var baseCtxTime = Math.max(audioCtx.currentTime + 0.005, startAtCtx);
+
+      var anchorSec = typeof opts.anchorSec === "number" && Number.isFinite(opts.anchorSec) ? opts.anchorSec : null;
+      if (anchorSec === null) {
+        for (var a = 0; a < notes.length; a++) {
+          if (!notes[a]) continue;
+          var s = wnToPianoSec(notes[a].wnStart, effBpm);
+          if (anchorSec === null || s < anchorSec) anchorSec = s;
+        }
+        if (anchorSec === null) anchorSec = 0;
+      }
+
+      var scheduled = 0;
+      var releaseSec = 0.09;
+      for (var i = 0; i < notes.length; i++) {
+        var n = notes[i];
+        if (!n || !Number.isFinite(n.midi)) continue;
+        var selection = selectNearestSample(n.midi, anchorMidis);
+        var buf = sampleMap.get(selection.anchorMidi);
+        if (!buf) continue;
+
+        var startSec = wnToPianoSec(n.wnStart, effBpm);
+        var endSec = wnToPianoSec(n.wnEnd, effBpm);
+        var delaySec = Math.max(0, (startSec - anchorSec) / effRate);
+        var whenCtx = baseCtxTime + delaySec;
+        var holdSec = Math.max(0.08, (endSec - startSec) / effRate);
+        var playbackRate = selection.playbackRate;
+        var sampleDuration = (buf.duration || 2.0) / playbackRate;
+        var totalDuration = Math.max(0.04, Math.min(holdSec + releaseSec, sampleDuration));
+        var stopStart = whenCtx + Math.max(0.01, totalDuration - releaseSec);
+        var stopEnd = Math.max(stopStart + 0.01, whenCtx + totalDuration);
+
+        while (activeVoices.length >= maxVoices) {
+          var oldest = activeVoices.shift();
+          stopVoice(oldest, 0.015, 0.02);
+        }
+
+        var src = audioCtx.createBufferSource();
+        var gain = audioCtx.createGain();
+        src.buffer = buf;
+        src.playbackRate.value = playbackRate;
+        src.connect(gain);
+        gain.connect(masterGain);
+
+        gain.gain.setValueAtTime(0.85, whenCtx);
+        gain.gain.setValueAtTime(0.85, stopStart);
+        gain.gain.linearRampToValueAtTime(0.0001, stopEnd);
+
+        var voice = {
+          src: src,
+          gain: gain,
+          endCtx: stopEnd + 0.01,
+          stopped: false,
+        };
+        src.onended = (function (v) {
+          return function () {
+            removeVoice(v);
+          };
+        })(voice);
+
+        activeVoices.push(voice);
+        src.start(whenCtx);
+        src.stop(stopEnd + 0.01);
+        scheduled += 1;
+      }
+      return scheduled;
+    }
+
     function dispose() {
       stop(true);
       loadGeneration += 1;
@@ -504,6 +589,8 @@
       start: start,
       setRate: setRate,
       stop: stop,
+      triggerNotes: triggerNotes,
+      stopAllVoices: _stopAllVoices,
       dispose: dispose,
     };
   }

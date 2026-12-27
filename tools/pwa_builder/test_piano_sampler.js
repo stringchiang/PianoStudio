@@ -262,6 +262,72 @@ async function runAsyncTests() {
   assert.strictEqual(player.getActiveVoiceCount(), 0);
   assert.strictEqual(player.getCurrentTime(), 0);
 
+  // 8. triggerNotes relative scheduling, startAtCtxTime, maxVoices, sampleDuration cap, and public stopAllVoices
+  ctx.currentTime = 30.0;
+  const beforeTrig = ctx.scheduledSources.length;
+  const trigCount = player.triggerNotes(
+    [
+      { midi: 48, wnStart: 0.0, wnEnd: 0.25, hand: "LH" }, // 0.0s
+      { midi: 55, wnStart: 0.25, wnEnd: 0.5, hand: "LH" }, // 0.5s at 120 BPM
+    ],
+    { audioCtx: ctx, bpm: 120, rate: 0.5, anchorSec: 0.0 }
+  );
+  assert.strictEqual(trigCount, 2, "triggerNotes should schedule 2 notes");
+  assert.strictEqual(player.isPlaying(), false, "triggerNotes must not start continuous playback");
+  assert.strictEqual(player.getActiveVoiceCount(), 2);
+  const trigSources = ctx.scheduledSources.slice(beforeTrig);
+  assert.strictEqual(trigSources.length, 2);
+  approx(trigSources[0].startedAt, 30.005, 1e-6, "first triggered note starts at currentTime + 0.005");
+  approx(
+    trigSources[1].startedAt - trigSources[0].startedAt,
+    1.0,
+    1e-6,
+    "second triggered note delayed by (0.5 - 0) / 0.5 = 1.0s"
+  );
+  // sampleDuration cap: long note (wnEnd = 10 -> 20s) capped to buffer duration (2.5s) / playbackRate
+  const beforeLong = ctx.scheduledSources.length;
+  player.triggerNotes([{ midi: 60, wnStart: 0.0, wnEnd: 10.0, hand: "LH" }], {
+    audioCtx: ctx,
+    bpm: 120,
+    rate: 1.0,
+    anchorSec: 0.0,
+    startAtCtxTime: 32.5,
+  });
+  const longSrc = ctx.scheduledSources[beforeLong];
+  approx(longSrc.startedAt, 32.5, 1e-6, "startAtCtxTime in future must be respected");
+  assert(
+    longSrc.stoppedAt <= 32.5 + 2.52,
+    `triggerNotes must cap voice length to sampleDuration (~2.5s), got stop=${longSrc.stoppedAt}`
+  );
+  // Public stopAllVoices()
+  player.stopAllVoices();
+  assert.strictEqual(player.getActiveVoiceCount(), 0, "stopAllVoices() must clear all active voices");
+
+  // maxVoices cap on triggerNotes
+  const smallPlayer = PianoSampler.createSamplerPlayer({
+    scriptBaseUrl: "https://example.github.io/pianostudio/piano_sampler.js",
+    fetchFn: mockFetch,
+    maxVoices: 3,
+  });
+  await smallPlayer.ensureLoaded(ctx);
+  ctx.currentTime = 40.0;
+  smallPlayer.triggerNotes(
+    [
+      { midi: 48, wnStart: 0, wnEnd: 0.5, hand: "LH" },
+      { midi: 52, wnStart: 0, wnEnd: 0.5, hand: "LH" },
+      { midi: 55, wnStart: 0, wnEnd: 0.5, hand: "LH" },
+      { midi: 60, wnStart: 0, wnEnd: 0.5, hand: "LH" },
+      { midi: 64, wnStart: 0, wnEnd: 0.5, hand: "LH" },
+    ],
+    { audioCtx: ctx, bpm: 120, rate: 1.0 }
+  );
+  assert(
+    smallPlayer.getActiveVoiceCount() <= 3,
+    `triggerNotes must enforce maxVoices=3, got ${smallPlayer.getActiveVoiceCount()}`
+  );
+  smallPlayer.stopAllVoices();
+  assert.strictEqual(smallPlayer.getActiveVoiceCount(), 0);
+
   console.log("ALL ASSERTIONS PASSED");
 }
 

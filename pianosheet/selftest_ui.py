@@ -1452,6 +1452,142 @@ def _test_17_ipad_stand_polish() -> str:
     return "iPadOS viewport-fit=cover, safe-area/touch CSS, Wake Lock & Safari fallback PASS"
 
 
+def _test_18_song_rename_lock_and_sort_stability() -> str:
+    import time
+    from pianosheet.score_assets import get_song_op_lock
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+
+        minimal_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN" '
+            '"http://www.musicxml.org/dtds/partwise.dtd">\n'
+            '<score-partwise version="3.1">\n'
+            '  <work><work-title>Old Title</work-title></work>\n'
+            '  <movement-title>Old Title</movement-title>\n'
+            '  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>\n'
+            '  <part id="P1"><measure number="1"><note><rest/><duration>4</duration></note></measure></part>\n'
+            '</score-partwise>\n'
+        )
+
+        # 1. Create song_older (Track A + Track B + 1 variant + cached lyrics PDF)
+        ta_old = r_root / "v2-track-a" / "song_older"
+        tb_old = r_root / "v2-track-b" / "song_older"
+        var_old = r_root / "v2-variants" / "song_older" / "accomp_novice__original__f1"
+        pdf_cache = r_root / "v2-lyrics" / "song_older" / "pdf_cache"
+        for d in (ta_old, tb_old, var_old, pdf_cache):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (ta_old / "report.json").write_text(
+            json.dumps({"song_id": "song_older", "title": "Old Title — Piano", "key": "C major", "meter": "4/4", "bpm": 100}),
+            encoding="utf-8",
+        )
+        (ta_old / "song_older.piano.musicxml").write_text(minimal_xml, encoding="utf-8")
+        (tb_old / "report.json").write_text(
+            json.dumps({"song_id": "song_older", "title": "Old Title", "key": "C major", "meter": "4/4", "bpm": 100}),
+            encoding="utf-8",
+        )
+        (tb_old / "song_older.piano.musicxml").write_text(minimal_xml, encoding="utf-8")
+        (tb_old / "song_older.leadsheet.musicxml").write_text(minimal_xml, encoding="utf-8")
+        (var_old / "report.json").write_text(
+            json.dumps({"song_id": "song_older", "profile": "accomp_novice", "title": "Old Title — Easy Accomp (Novice)"}),
+            encoding="utf-8",
+        )
+        (var_old / "song_older.piano.musicxml").write_text(minimal_xml, encoding="utf-8")
+        cached_pdf = pdf_cache / "a_piano_r1_l1.pdf"
+        cached_pdf.write_bytes(b"%PDF-1.4 dummy")
+
+        # Set older mtime explicitly
+        older_ts = time.time() - 3600.0
+        os.utime(ta_old / "report.json", (older_ts, older_ts))
+        os.utime(tb_old / "report.json", (older_ts, older_ts))
+
+        # Create song_newer (pure Track A with " — Piano" suffix, newer mtime)
+        ta_new = r_root / "v2-track-a" / "song_newer"
+        ta_new.mkdir(parents=True, exist_ok=True)
+        (ta_new / "report.json").write_text(
+            json.dumps({"song_id": "song_newer", "title": "Song — Piano", "key": "G major", "meter": "4/4", "bpm": 120}),
+            encoding="utf-8",
+        )
+
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+
+        # 9. Pure Track A default "Song — Piano" strips suffix
+        r_list0 = c.get("/api/songs")
+        assert r_list0.status_code == 200
+        songs0 = json.loads(r_list0.data)["songs"]
+        assert [s["song_id"] for s in songs0] == ["song_newer", "song_older"], songs0
+        assert songs0[0]["title"] == "Song", f"Expected stripped suffix 'Song', got {songs0[0]['title']!r}"
+
+        # 2. Bad input -> 400; missing song -> 404
+        for bad_title in ("", "   ", "\x00\x01\n", "a" * 121):
+            r_bad = c.patch("/api/songs/song_older", json={"title": bad_title})
+            assert r_bad.status_code == 400, f"Expected 400 for {bad_title!r}, got {r_bad.status_code}"
+        r_404 = c.patch("/api/songs/nonexistent_song", json={"title": "Valid"})
+        assert r_404.status_code == 404, r_404.status_code
+
+        # 3. Valid rename -> 200
+        new_name = "安靜 (周杰倫)"
+        r_ok = c.patch("/api/songs/song_older", json={"title": f"  {new_name}  "})
+        assert r_ok.status_code == 200, f"PATCH failed: {r_ok.status_code} {r_ok.data}"
+        payload = json.loads(r_ok.data)
+        assert payload == {"song_id": "song_older", "title": new_name}, payload
+
+        # 4. Sort stability: song_newer stays before song_older
+        songs1 = json.loads(c.get("/api/songs").data)["songs"]
+        assert [s["song_id"] for s in songs1] == ["song_newer", "song_older"], [s["song_id"] for s in songs1]
+        assert songs1[1]["title"] == new_name, songs1[1]["title"]
+
+        # 5. Track A & B MusicXML titles updated (and DOCTYPE preserved)
+        for xml_p in (ta_old / "song_older.piano.musicxml", tb_old / "song_older.piano.musicxml", tb_old / "song_older.leadsheet.musicxml"):
+            txt = xml_p.read_text(encoding="utf-8")
+            assert "<!DOCTYPE score-partwise" in txt, f"DOCTYPE lost in {xml_p}"
+            assert f"<work-title>{new_name}</work-title>" in txt, txt
+            assert f"<movement-title>{new_name}</movement-title>" in txt, txt
+
+        # 6. Variant MusicXML preserves " — Easy Accomp (Novice)"
+        expected_var_title = f"{new_name} — Easy Accomp (Novice)"
+        vtxt = (var_old / "song_older.piano.musicxml").read_text(encoding="utf-8")
+        assert f"<work-title>{expected_var_title}</work-title>" in vtxt, vtxt
+        assert f"<movement-title>{expected_var_title}</movement-title>" in vtxt, vtxt
+        vrep = json.loads((var_old / "report.json").read_text(encoding="utf-8"))
+        assert vrep["title"] == expected_var_title and vrep.get("custom_title") is True
+
+        # 7. Cached lyrics PDF cleared
+        assert not cached_pdf.exists(), "v2-lyrics/song_older/pdf_cache/*.pdf must be cleared on rename"
+
+        # 8. Contended lock -> 409 for both PATCH and DELETE
+        # Note: RLock is re-entrant in same thread, so acquire from another thread to simulate contention
+        import threading
+        held = threading.Event()
+        release = threading.Event()
+
+        def _hold():
+            lk = get_song_op_lock("song_older")
+            lk.acquire()
+            held.set()
+            release.wait(timeout=5.0)
+            lk.release()
+
+        t = threading.Thread(target=_hold, daemon=True)
+        t.start()
+        assert held.wait(timeout=2.0)
+        try:
+            r_p409 = c.patch("/api/songs/song_older", json={"title": "Another"})
+            assert r_p409.status_code == 409, f"Expected 409 on locked PATCH, got {r_p409.status_code}"
+            r_d409 = c.delete("/api/songs/song_older")
+            assert r_d409.status_code == 409, f"Expected 409 on locked DELETE, got {r_d409.status_code}"
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+    return "PATCH rename, XML/variant titles, pdf_cache clear, sort_ts stability & 409 lock PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1471,6 +1607,7 @@ def run_self_test() -> int:
         ("15 Pack export routes, allowlist & cleanup", _test_15_pack_export_routes_and_cleanup),
         ("16 Dual-mode PWA UI wiring", _test_16_dual_mode_pwa_wiring),
         ("17 iPadOS stand polish", _test_17_ipad_stand_polish),
+        ("18 Song rename, lock & sort stability", _test_18_song_rename_lock_and_sort_stability),
     ]
     passed = 0
     for name, fn in tests:

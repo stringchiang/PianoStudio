@@ -318,16 +318,16 @@ def export_song_pack(
     has_lyrics = lyr_data is not None and lyr_path.is_file()
 
     # Determine title and updated_ts matching scan_songs()
-    title = song_id
+    from pianosheet.score_assets import resolve_song_display_title
+
+    title = resolve_song_display_title(song_id, ta_rep, tb_rep)
     updated_ts = 0.0
     for rep, rep_path in ((ta_rep, ta_rep_path), (tb_rep, tb_rep_path)):
         if rep is None:
             continue
-        mtime = rep_path.stat().st_mtime
-        if mtime > updated_ts:
-            updated_ts = mtime
-        if rep.get("title") and title == song_id:
-            title = str(rep["title"])
+        ts_val = float(rep["sort_ts"]) if rep.get("sort_ts") is not None else rep_path.stat().st_mtime
+        if ts_val > updated_ts:
+            updated_ts = ts_val
 
     tmp_zip_path = zip_path.with_name(f".{zip_path.name}.tmp")
     assets_total_bytes = 0

@@ -623,6 +623,19 @@ class SongPackTests(unittest.TestCase):
             ]
             self.assertEqual(leftover, [])
 
+    def test_rename_invalidates_pack_fingerprint(self) -> None:
+        from pianosheet.score_assets import rename_song_metadata
+        from pianosheet.simplify import PROFILE_LABELS
+        from pianosheet.song_pack import compute_pack_fingerprint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "rename_fp_song")
+            fp1, _ = compute_pack_fingerprint("rename_fp_song", root)
+            rename_song_metadata("rename_fp_song", "Renamed Title", root, profile_labels=PROFILE_LABELS)
+            fp2, _ = compute_pack_fingerprint("rename_fp_song", root)
+            self.assertNotEqual(fp1, fp2)
+
 
 def run_self_test() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SongPackTests)

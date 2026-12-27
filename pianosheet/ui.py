@@ -38,8 +38,11 @@ from pianosheet.score_assets import (
     _resolve_xml_view_kind,
     _safe_result_path,
     _safe_variant_path,
+    get_song_op_lock,
     inject_lyrics_for_score,
     load_or_synthesize_sync_map,
+    rename_song_metadata,
+    resolve_song_display_title,
 )
 from pianosheet.song_pack import (
     SCHEMA_VERSION as PACK_SCHEMA_VERSION,
@@ -424,6 +427,7 @@ def _existing_urls(track_key: str, song_dir: Path, mapping: dict[str, str]) -> d
 def scan_songs(results_root: Path) -> list[dict]:
     """Scan results/v2-track-a, results/v2-track-b, and cached results/v2-variants."""
     merged: dict[str, dict] = {}
+    raw_reports: dict[str, dict[str, dict | None]] = {}
 
     for track_key, subdir in TRACK_DIR_MAP.items():
         base = results_root / subdir
@@ -439,12 +443,14 @@ def scan_songs(results_root: Path) -> list[dict]:
                 continue
             sid = song_dir.name
             mtime = rep_path.stat().st_mtime
+            sort_ts = float(rep["sort_ts"]) if rep.get("sort_ts") is not None else mtime
+            raw_reports.setdefault(sid, {"track-a": None, "track-b": None})[track_key] = rep
             entry = merged.setdefault(
                 sid,
                 {
                     "song_id": sid,
-                    "title": rep.get("title") or sid,
-                    "updated_ts": mtime,
+                    "title": sid,
+                    "updated_ts": sort_ts,
                     "track_a": None,
                     "track_b": None,
                     "has_track_a": False,
@@ -452,10 +458,8 @@ def scan_songs(results_root: Path) -> list[dict]:
                     "variants": {},
                 },
             )
-            if mtime > entry["updated_ts"]:
-                entry["updated_ts"] = mtime
-            if rep.get("title") and entry["title"] == sid:
-                entry["title"] = rep["title"]
+            if sort_ts > entry["updated_ts"]:
+                entry["updated_ts"] = sort_ts
 
             if track_key == "track-a":
                 urls = _existing_urls(
@@ -540,6 +544,9 @@ def scan_songs(results_root: Path) -> list[dict]:
     from pianosheet.lyrics_align import load_lyrics
 
     for entry in merged.values():
+        sid = entry["song_id"]
+        reps = raw_reports.get(sid, {})
+        entry["title"] = resolve_song_display_title(sid, reps.get("track-a"), reps.get("track-b"))
         entry["has_track_a"] = entry["track_a"] is not None
         entry["has_track_b"] = entry["track_b"] is not None
         entry["stems"] = _scan_song_stems(entry["song_id"], results_root)
@@ -566,7 +573,7 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
     from pianosheet import track_a, track_b
 
     song_id = job["song_id"]
-    title = job["title"] or None
+    user_title = job["title"] or None
     audio_path = Path(job["audio_path"])
     mode = job["mode"]
     sep_mode = job["sep_mode"]
@@ -576,6 +583,26 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
     ss2_dir = results_root / "v2-track-b" / song_id / "ss2"
     out_b = results_root / "v2-track-b"
     out_a = results_root / "v2-track-a"
+
+    # Preserve custom_title & sort_ts across force=True re-runs when user didn't enter a new title
+    preserved_meta: dict | None = None
+    if user_title is None:
+        for rp in (out_b / song_id / "report.json", out_a / song_id / "report.json"):
+            if rp.is_file():
+                try:
+                    existing_rep = json.loads(rp.read_text(encoding="utf-8"))
+                    if existing_rep.get("custom_title") is True and existing_rep.get("title"):
+                        preserved_meta = {
+                            "title": str(existing_rep["title"]),
+                            "custom_title": True,
+                            "title_updated_at": existing_rep.get("title_updated_at"),
+                            "sort_ts": existing_rep.get("sort_ts"),
+                        }
+                        break
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+    title = user_title or (preserved_meta["title"] if preserved_meta else None)
 
     if mode in {"both", "track_b"}:
         log_cb("執行 Track B（SheetSage2 → Lead Sheet / Piano-Vocal PDF + WAV）...")
@@ -622,6 +649,23 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
             f"Track A 完成：{rep_a['key']} · {rep_a['meter']} · BPM {rep_a['bpm']} · "
             f"rms_ratio={rep_a['separation'].get('rms_ratio')} · viol={len(rep_a['violations'])}"
         )
+
+    if preserved_meta:
+        for rp in (out_b / song_id / "report.json", out_a / song_id / "report.json"):
+            if rp.is_file():
+                try:
+                    data = json.loads(rp.read_text(encoding="utf-8"))
+                    data["title"] = preserved_meta["title"]
+                    data["custom_title"] = True
+                    if preserved_meta.get("title_updated_at") is not None:
+                        data["title_updated_at"] = preserved_meta["title_updated_at"]
+                    if preserved_meta.get("sort_ts") is not None:
+                        data["sort_ts"] = preserved_meta["sort_ts"]
+                    tmp_p = rp.with_name(f".{rp.name}.tmp")
+                    tmp_p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    os.replace(tmp_p, rp)
+                except (OSError, json.JSONDecodeError):
+                    pass
 
 
 class JobManager:
@@ -1250,6 +1294,11 @@ class PackExportManager:
             "error": None,
         }
 
+    def is_song_active(self, song_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(song_id)
+            return bool(job and job.get("status") in {"queued", "running"})
+
     def _set_stage(self, song_id: str, msg: str) -> None:
         with self._lock:
             job = self._jobs.get(song_id)
@@ -1265,14 +1314,15 @@ class PackExportManager:
                     job["status"] = "running"
                     job["stage"] = "正在打包離線資源..."
             try:
-                res = self._exporter(
-                    song_id=song_id,
-                    results_root=self.results_root,
-                    out_zip_path=None,
-                    audio_bitrate=audio_bitrate,
-                    force=force,
-                    log_cb=lambda m, sid=song_id: self._set_stage(sid, m),
-                )
+                with get_song_op_lock(song_id):
+                    res = self._exporter(
+                        song_id=song_id,
+                        results_root=self.results_root,
+                        out_zip_path=None,
+                        audio_bitrate=audio_bitrate,
+                        force=force,
+                        log_cb=lambda m, sid=song_id: self._set_stage(sid, m),
+                    )
                 size_bytes: int | None = None
                 if isinstance(res, dict):
                     raw_sz = res.get("zip_bytes")
@@ -1423,6 +1473,47 @@ def create_app(
         if method == "GET" and path == "/api/songs":
             return _json_response({"songs": scan_songs(r_root)})
 
+        if method == "PATCH" and path.startswith("/api/songs/"):
+            raw_sid = path[len("/api/songs/") :]
+            if not raw_sid or "/" in raw_sid:
+                return _json_response({"error": "Invalid song_id"}, status=400)
+            song_id = urllib.parse.unquote(raw_sid).strip()
+            if not _is_valid_segment(song_id):
+                return _json_response({"error": "Invalid song_id"}, status=400)
+            try:
+                body = json.loads(req.get_data(as_text=True) or "{}")
+            except json.JSONDecodeError:
+                return _json_response({"error": "Invalid JSON body"}, status=400)
+            if not isinstance(body, dict) or "title" not in body:
+                return _json_response({"error": "Missing title"}, status=400)
+            if jobs.is_song_active(song_id) or pack_jobs.is_song_active(song_id):
+                return _json_response(
+                    {"error": "此曲目正在轉換或打包中，請等待完成後再改名"},
+                    status=409,
+                )
+            op_lock = get_song_op_lock(song_id)
+            if not op_lock.acquire(blocking=False):
+                return _json_response(
+                    {"error": "此曲目正在處理中，請稍後再試"},
+                    status=409,
+                )
+            try:
+                from pianosheet.simplify import PROFILE_LABELS
+
+                clean_title = rename_song_metadata(
+                    song_id,
+                    body.get("title"),
+                    r_root,
+                    profile_labels=PROFILE_LABELS,
+                )
+            except ValueError as exc:
+                return _json_response({"error": str(exc)}, status=400)
+            except FileNotFoundError:
+                return _json_response({"error": "找不到該曲目"}, status=404)
+            finally:
+                op_lock.release()
+            return _json_response({"song_id": song_id, "title": clean_title})
+
         if method == "DELETE" and path.startswith("/api/songs/"):
             raw_sid = path[len("/api/songs/") :]
             if not raw_sid or "/" in raw_sid:
@@ -1430,15 +1521,23 @@ def create_app(
             song_id = urllib.parse.unquote(raw_sid).strip()
             if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
                 return _json_response({"error": "Invalid song_id"}, status=400)
-            if jobs.is_song_active(song_id):
+            if jobs.is_song_active(song_id) or pack_jobs.is_song_active(song_id):
                 return _json_response(
-                    {"error": "此曲目正在轉換中，請等待完成後再刪除"},
+                    {"error": "此曲目正在轉換或打包中，請等待完成後再刪除"},
+                    status=409,
+                )
+            op_lock = get_song_op_lock(song_id)
+            if not op_lock.acquire(blocking=False):
+                return _json_response(
+                    {"error": "此曲目正在處理中，請稍後再試"},
                     status=409,
                 )
             try:
                 removed = delete_song_results(song_id, r_root, u_root)
             except ValueError as exc:
                 return _json_response({"error": str(exc)}, status=400)
+            finally:
+                op_lock.release()
             if not removed:
                 return _json_response({"error": "找不到該曲目"}, status=404)
             return _json_response({"deleted": song_id, "removed": removed})

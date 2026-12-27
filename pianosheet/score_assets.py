@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import threading
+import xml.sax.saxutils
+from datetime import datetime, timezone
 from pathlib import Path
 
 TRACK_DIR_MAP = {"track-a": "v2-track-a", "track-b": "v2-track-b"}
@@ -242,3 +247,168 @@ def inject_lyrics_for_score(
         sync_map=smap,
         solo_source=eff_solo,
     )
+
+
+_song_locks_guard = threading.Lock()
+_song_locks: dict[str, threading.RLock] = {}
+
+
+def get_song_op_lock(song_id: str) -> threading.RLock:
+    """Return a per-song re-entrant lock shared across rename, delete, and pack export."""
+    with _song_locks_guard:
+        lock = _song_locks.get(song_id)
+        if lock is None:
+            lock = threading.RLock()
+            _song_locks[song_id] = lock
+        return lock
+
+
+def resolve_song_display_title(
+    song_id: str, ta_rep: dict | None, tb_rep: dict | None
+) -> str:
+    """Resolve canonical display title with custom_title priority and ' — Piano' stripping."""
+    def has_custom_title(rep: dict | None) -> bool:
+        return bool(
+            rep
+            and rep.get("custom_title") is True
+            and isinstance(rep.get("title"), str)
+            and rep["title"].strip()
+        )
+
+    ta_custom = has_custom_title(ta_rep)
+    tb_custom = has_custom_title(tb_rep)
+
+    if ta_custom and tb_custom:
+        ta_updated = str(ta_rep.get("title_updated_at") or "")
+        tb_updated = str(tb_rep.get("title_updated_at") or "")
+        selected = tb_rep if tb_updated >= ta_updated else ta_rep
+        return str(selected["title"]).strip()
+    if tb_custom:
+        return str(tb_rep["title"]).strip()
+    if ta_custom:
+        return str(ta_rep["title"]).strip()
+
+    if tb_rep and isinstance(tb_rep.get("title"), str) and tb_rep["title"].strip():
+        return str(tb_rep["title"]).strip()
+
+    if ta_rep and isinstance(ta_rep.get("title"), str) and ta_rep["title"].strip():
+        title = str(ta_rep["title"]).strip()
+        suffix = " — Piano"
+        if title.endswith(suffix):
+            title = title[:-len(suffix)].strip()
+        if title:
+            return title
+
+    return song_id
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    tmp_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, path)
+
+
+def update_musicxml_titles(xml_path: Path, new_title: str) -> bool:
+    """Safely update <work-title> and <movement-title> while preserving XML declaration and DOCTYPE."""
+    if not xml_path.is_file():
+        return False
+
+    text = xml_path.read_text(encoding="utf-8", errors="replace")
+    escaped = xml.sax.saxutils.escape(new_title)
+    updated = text
+
+    for tag in ("work-title", "movement-title"):
+        pattern = re.compile(rf"(<{tag}>)(.*?)(</{tag}>)", re.DOTALL)
+        updated = pattern.sub(lambda m: f"{m.group(1)}{escaped}{m.group(3)}", updated)
+
+    if updated == text:
+        return False
+
+    _atomic_write_text(xml_path, updated)
+    return True
+
+
+def rename_song_metadata(
+    song_id: str,
+    new_title: str,
+    results_root: Path,
+    *,
+    profile_labels: dict[str, str] | None = None,
+) -> str:
+    """Atomically rename song in Track A/B reports, variants, MusicXML titles, and clear lyrics pdf_cache."""
+    if not _is_valid_segment(song_id):
+        raise ValueError("Invalid song_id")
+
+    clean = re.sub(r"[\x00-\x1f\x7f]", "", str(new_title or "")).strip()
+    if not 1 <= len(clean) <= 120:
+        raise ValueError("歌名長度須為 1 到 120 字元")
+
+    track_dirs = {
+        "a": results_root / TRACK_DIR_MAP["track-a"] / song_id,
+        "b": results_root / TRACK_DIR_MAP["track-b"] / song_id,
+    }
+    report_paths = {key: directory / "report.json" for key, directory in track_dirs.items()}
+    if not any(path.is_file() for path in report_paths.values()):
+        raise FileNotFoundError(f"Song not found: {song_id}")
+
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+    for report_path in report_paths.values():
+        if not report_path.is_file():
+            continue
+
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        if "sort_ts" not in data or data["sort_ts"] is None:
+            data["sort_ts"] = report_path.stat().st_mtime
+        data["title"] = clean
+        data["custom_title"] = True
+        data["title_updated_at"] = now_iso
+        _atomic_write_json(report_path, data)
+
+        for musicxml_path in report_path.parent.glob("*.musicxml"):
+            update_musicxml_titles(musicxml_path, clean)
+
+    variants_root = results_root / "v2-variants" / song_id
+    if variants_root.is_dir():
+        for vdir in variants_root.iterdir():
+            if not vdir.is_dir():
+                continue
+
+            vrep_path = vdir / "report.json"
+            vrep = {}
+            if vrep_path.is_file():
+                try:
+                    vrep = json.loads(vrep_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    vrep = {}
+
+            profile = str(vrep.get("profile") or vdir.name.split("__", 1)[0])
+            label = (profile_labels or {}).get(profile, profile)
+            variant_title = f"{clean} — {label}"
+
+            if vrep_path.is_file():
+                vrep["title"] = variant_title
+                vrep["custom_title"] = True
+                _atomic_write_json(vrep_path, vrep)
+
+            for musicxml_path in vdir.glob("*.musicxml"):
+                update_musicxml_titles(musicxml_path, variant_title)
+
+    pdf_cache = results_root / "v2-lyrics" / song_id / "pdf_cache"
+    if pdf_cache.is_dir():
+        for pdf_path in pdf_cache.glob("*.pdf"):
+            try:
+                pdf_path.unlink()
+            except OSError:
+                pass
+
+    return clean

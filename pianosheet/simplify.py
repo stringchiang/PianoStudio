@@ -562,20 +562,30 @@ def resolve_song_sources(
     tb_report = tb_dir / "report.json"
 
     # Load existing titles / persisted audio_path from Track A/B report.json
-    title: str | None = None
+    from pianosheet.score_assets import resolve_song_display_title
+
+    ta_data: dict | None = None
+    tb_data: dict | None = None
     persisted_audio: Path | None = None
-    for rp in (ta_report, tb_report):
+    for key, rp in (("a", ta_report), ("b", tb_report)):
         if rp.is_file():
             try:
                 data = json.loads(rp.read_text(encoding="utf-8"))
-                if not title and data.get("title"):
-                    title = str(data["title"])
+                if key == "a":
+                    ta_data = data
+                else:
+                    tb_data = data
                 if persisted_audio is None and data.get("audio_path"):
                     cand = Path(str(data["audio_path"]))
                     if cand.is_file():
                         persisted_audio = cand
             except (OSError, json.JSONDecodeError):
                 pass
+    title: str | None = (
+        resolve_song_display_title(song_id, ta_data, tb_data)
+        if (ta_data is not None or tb_data is not None)
+        else None
+    )
 
     resolved_audio: Path | None = None
     if audio_path is not None and audio_path.is_file():

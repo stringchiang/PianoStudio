@@ -474,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     log_stream: object | None = None
     mutex_handle: int | None = None
     job_handle: int | None = None
+    app = None
     server = None
     server_thread: threading.Thread | None = None
     probe_thread: threading.Thread | None = None

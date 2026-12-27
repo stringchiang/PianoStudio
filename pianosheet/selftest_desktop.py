@@ -517,8 +517,9 @@ def test_piano_sep_uses_dynamic_models_dir_ffmpeg_and_windowless() -> str:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         def _fake_ffmpeg(cmd, **kwargs):
-            out_mp3.parent.mkdir(parents=True, exist_ok=True)
-            out_mp3.write_bytes(b"ID3fake")
+            target = Path(cmd[-1])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"ID3fake")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         overrides = {

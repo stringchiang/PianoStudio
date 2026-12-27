@@ -348,22 +348,31 @@ def check_playability(
 ) -> list[dict]:
     """Independent playability violation checker for RH/LH ScoreNotes."""
     violations: list[dict] = []
-    groups: dict[tuple[str, int], list[int]] = {}
+    by_staff: dict[str, list[ScoreNote]] = {"RH": [], "LH": []}
     for n in notes:
         if n.slot_off <= n.slot_on:
             violations.append({"kind": "non_positive_dur", "slot": n.slot_on, "detail": f"{n.staff} midi={n.midi}"})
         if not (21 <= n.midi <= 108):
             violations.append({"kind": "midi_out_of_range", "slot": n.slot_on, "detail": f"{n.staff} midi={n.midi}"})
-        if n.staff in {"RH", "LH"}:
-            groups.setdefault((n.staff, n.slot_on), []).append(n.midi)
+        if n.staff in by_staff and n.slot_off > n.slot_on:
+            by_staff[n.staff].append(n)
 
-    for (staff, slot), midis in sorted(groups.items()):
+    # Check simultaneous sounding notes (including sustained notes held across onsets)
+    for staff in ("LH", "RH"):
+        staff_notes = by_staff[staff]
+        if not staff_notes:
+            continue
         limit = max_rh_notes if staff == "RH" else max_lh_notes
         span_lim = max_rh_span if staff == "RH" else max_lh_span
-        if len(midis) > limit:
-            violations.append({"kind": f"{staff.lower()}_count", "slot": slot, "detail": f"{len(midis)} > {limit}"})
-        if max(midis) - min(midis) > span_lim:
-            violations.append({"kind": f"{staff.lower()}_span", "slot": slot, "detail": f"span {max(midis) - min(midis)} > {span_lim}"})
+        onsets = sorted({n.slot_on for n in staff_notes})
+        for slot in onsets:
+            midis = [n.midi for n in staff_notes if n.slot_on <= slot < n.slot_off]
+            if not midis:
+                continue
+            if len(midis) > limit:
+                violations.append({"kind": f"{staff.lower()}_count", "slot": slot, "detail": f"{len(midis)} > {limit}"})
+            if max(midis) - min(midis) > span_lim:
+                violations.append({"kind": f"{staff.lower()}_span", "slot": slot, "detail": f"span {max(midis) - min(midis)} > {span_lim}"})
 
     # Hand-crossing check on overlapping intervals (grouped per RH voice+onset)
     rh_notes = [n for n in notes if n.staff == "RH"]

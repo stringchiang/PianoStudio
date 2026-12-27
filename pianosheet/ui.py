@@ -107,6 +107,7 @@ def sanitize_song_id(filename: str) -> str:
     """Convert an arbitrary upload filename into a safe cross-platform song_id stem."""
     stem = Path(filename).stem.strip()
     stem = _UNSAFE_CHARS_RE.sub("_", stem)
+    stem = re.sub(r"\.{2,}", "_", stem)
     stem = re.sub(r"[\s_]+", "_", stem).strip("._- ")
     return stem[:80] if stem else "song"
 
@@ -666,7 +667,7 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
                 except (OSError, json.JSONDecodeError):
                     pass
 
-    title = user_title or (preserved_meta["title"] if preserved_meta else None)
+    title = user_title or (preserved_meta["title"] if preserved_meta else audio_path.stem)
 
     if mode in {"both", "track_b"}:
         log_cb("執行 Track B（SheetSage2 → Lead Sheet / Piano-Vocal PDF + WAV）...")
@@ -1046,6 +1047,13 @@ class JobManager:
                 and self._jobs[jid]["status"] in {"queued", "running"}
                 for jid in self._order
             )
+
+    def has_active_job_for_song(self, song_id: str) -> bool:
+        with self._lock:
+            for j in self._jobs.values():
+                if j.get("song_id") == song_id and j.get("status") in {"queued", "running"}:
+                    return True
+        return False
 
     def snapshot(self) -> dict:
         now = time.time()
@@ -1484,10 +1492,8 @@ class PackExportManager:
                 self._queue.task_done()
 
 
-def _is_trusted_local_control(req: Request) -> bool:
-    """Enforce loopback REMOTE_ADDR and trusted Host header (blocks DNS rebinding)."""
-    if (req.remote_addr or "").strip() not in {"127.0.0.1", "::1"}:
-        return False
+def _is_trusted_host(req: Request) -> bool:
+    """Allow only loopback Host headers to mitigate browser DNS rebinding on /api/*."""
     raw_host = (req.host or "").strip().lower()
     if raw_host.startswith("["):
         end_idx = raw_host.find("]")
@@ -1495,6 +1501,13 @@ def _is_trusted_local_control(req: Request) -> bool:
     else:
         host_only = raw_host.split(":", 1)[0]
     return host_only in {"127.0.0.1", "localhost", "[::1]"}
+
+
+def _is_trusted_local_control(req: Request) -> bool:
+    """Enforce loopback REMOTE_ADDR and trusted Host header (blocks DNS rebinding)."""
+    if (req.remote_addr or "").strip() not in {"127.0.0.1", "::1"}:
+        return False
+    return _is_trusted_host(req)
 
 
 def _nonblocking_health_payload() -> dict[str, object]:
@@ -1612,6 +1625,9 @@ def create_app(
 
         if method in {"GET", "HEAD"} and path == "/guide":
             return Response(b"", status=302, headers={"Location": "/guide/"})
+
+        if path.startswith("/api/") and not _is_trusted_host(req):
+            return _json_response({"error": "Forbidden Host header"}, status=403)
 
         if method in {"GET", "HEAD"} and path == "/guide/":
             guide_index = g_root / "index.html"
@@ -1850,7 +1866,9 @@ def create_app(
             force = (req.form.get("force") or "").lower() in {"1", "true", "yes", "on"}
             custom_title = (req.form.get("title") or "").strip()
 
-            saved_jobs: list[dict] = []
+            # Two-phase validation: validate ALL files & check active jobs before saving/enqueueing any
+            validated_uploads: list[tuple[object, str, str]] = []
+            seen_ids: set[str] = set()
             for f in uploaded:
                 ext = Path(f.filename).suffix.lower()
                 if ext not in ALLOWED_AUDIO_EXTS:
@@ -1861,9 +1879,20 @@ def create_app(
                         status=400,
                     )
                 song_id = sanitize_song_id(f.filename)
+                if song_id in seen_ids or jobs.has_active_job_for_song(song_id):
+                    return _json_response(
+                        {"error": f"歌曲 {song_id} 正在轉換中或批次內重複，請稍後再試"},
+                        status=409,
+                    )
+                seen_ids.add(song_id)
+                validated_uploads.append((f, ext, song_id))
+
+            saved_jobs: list[dict] = []
+            for f, ext, song_id in validated_uploads:
                 dest_path = u_root / f"{song_id}{ext}"
                 f.save(str(dest_path))
-                title = custom_title if (len(uploaded) == 1 and custom_title) else Path(f.filename).stem
+                # Pass None when no explicit title was entered so _default_runner can preserve custom_title
+                title = custom_title if (len(validated_uploads) == 1 and custom_title) else None
                 saved_jobs.append(
                     jobs.enqueue(
                         song_id=song_id,

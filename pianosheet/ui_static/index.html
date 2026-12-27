@@ -43,10 +43,19 @@
     <!-- Collapsible Drawer: Library -->
     <div id="drawer-library" class="drawer hidden">
       <div class="drawer-head">
-        <span class="muted small">選擇歌曲（選完自動收起，點 🗑 可刪除成品）</span>
+        <span class="muted small">選擇歌曲（選完自動收起，點 ✏️ 改名、🗑 刪除）</span>
         <div class="drawer-head-right">
           <span id="pwa-storage-usage" class="pill pwa-only hidden"></span>
           <button type="button" class="btn btn-ghost small" data-close-drawers>✕ 收起</button>
+        </div>
+      </div>
+      <div class="library-toolbar">
+        <input id="library-search-input" type="search" class="library-search-input" placeholder="🔍 搜尋歌名、調性或 BPM..." autocomplete="off" />
+        <div class="library-batch-actions server-only">
+          <button id="library-select-all-btn" type="button" class="btn btn-ghost small">☑ 全選</button>
+          <button id="library-qr-share-btn" type="button" class="btn btn-primary small">
+            📱 QR 傳送到 iPad (<span id="library-sel-count">0</span>)
+          </button>
         </div>
       </div>
       <div id="song-strip" class="song-grid">
@@ -454,6 +463,22 @@
       </div>
     </div>
   </main>
+
+  <!-- Rename Song Modal -->
+  <div id="rename-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>編輯歌曲名稱</h3>
+      <p class="muted small modal-text">
+        修改後將同步更新曲庫顯示與 MusicXML 譜面標題（不改變曲庫排序位置）。
+      </p>
+      <input id="rename-input" type="text" class="rename-input" maxlength="120" placeholder="輸入新歌名..." autocomplete="off" />
+      <div id="rename-error" class="form-error hidden"></div>
+      <div class="modal-actions">
+        <button id="rename-cancel-btn" type="button" class="btn btn-ghost small">取消</button>
+        <button id="rename-confirm-btn" type="button" class="btn btn-primary small">💾 儲存歌名</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Delete Song Confirmation Modal -->
   <div id="delete-modal" class="modal-backdrop hidden">

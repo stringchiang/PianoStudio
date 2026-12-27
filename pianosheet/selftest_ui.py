@@ -1588,6 +1588,49 @@ def _test_18_song_rename_lock_and_sort_stability() -> str:
     return "PATCH rename, XML/variant titles, pdf_cache clear, sort_ts stability & 409 lock PASS"
 
 
+def _test_19_library_search_and_rename_ui_markers() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = r_root / "ui-uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        c = Client(app, Response)
+
+        html = c.get("/").data.decode("utf-8")
+        for marker in (
+            "library-search-input",
+            "library-select-all-btn",
+            "library-qr-share-btn",
+            "library-sel-count",
+            "rename-modal",
+            "rename-input",
+            "rename-cancel-btn",
+            "rename-confirm-btn",
+        ):
+            assert marker in html, f"index.html missing marker: {marker}"
+
+        app_js = c.get("/static/app.js").data.decode("utf-8")
+        for marker in (
+            "/api/songs/",
+            "PATCH",
+            "song-sel-check",
+            "chip-meta",
+            "tag-l",
+            "rename-song-btn",
+            "getSelectedSongIdsForShare",
+        ):
+            assert marker in app_js, f"app.js missing marker: {marker}"
+        assert "/static/" not in app_js, "Forbidden '/static/' literal in app.js"
+
+        css = c.get("/static/style.css").data.decode("utf-8")
+        for marker in (".library-toolbar", ".chip-meta", ".tag-l", ".rename-song-btn"):
+            assert marker in css, f"style.css missing selector: {marker}"
+        assert "/static/" not in css, "Forbidden '/static/' literal in style.css"
+
+    return "Library search, metadata chips, multi-select & rename modal markers PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1608,6 +1651,7 @@ def run_self_test() -> int:
         ("16 Dual-mode PWA UI wiring", _test_16_dual_mode_pwa_wiring),
         ("17 iPadOS stand polish", _test_17_ipad_stand_polish),
         ("18 Song rename, lock & sort stability", _test_18_song_rename_lock_and_sort_stability),
+        ("19 Library search & rename UI markers", _test_19_library_search_and_rename_ui_markers),
     ]
     passed = 0
     for name, fn in tests:

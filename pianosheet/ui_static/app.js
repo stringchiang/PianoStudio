@@ -39,6 +39,15 @@
   const jobsContainer = document.getElementById("jobs-container");
   const songStrip = document.getElementById("song-strip");
   const songCount = document.getElementById("song-count");
+  const librarySearchInput = document.getElementById("library-search-input");
+  const librarySelectAllBtn = document.getElementById("library-select-all-btn");
+  const libraryQrShareBtn = document.getElementById("library-qr-share-btn");
+  const librarySelCount = document.getElementById("library-sel-count");
+  const renameModal = document.getElementById("rename-modal");
+  const renameInput = document.getElementById("rename-input");
+  const renameError = document.getElementById("rename-error");
+  const renameCancelBtn = document.getElementById("rename-cancel-btn");
+  const renameConfirmBtn = document.getElementById("rename-confirm-btn");
 
   // ---- Viewer Header, Download Menu & Verify Panel ----
   const songHeaderCard = document.getElementById("song-header-card");
@@ -811,29 +820,208 @@
     }
   }
 
+  let libraryQuery = "";
+  const selectedSongIds = new Set();
+  let pendingRenameId = null;
+
+  function getFilteredSongs() {
+    const q = libraryQuery.trim().toLowerCase();
+    if (!q) return songs;
+    return songs.filter((s) => {
+      const hay = [
+        s.title,
+        s.song_id,
+        s.track_b?.key,
+        s.track_a?.key,
+        s.track_b?.bpm != null ? String(s.track_b.bpm) : "",
+        s.track_a?.bpm != null ? String(s.track_a.bpm) : "",
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function updateLibrarySelectionUi() {
+    const validIds = new Set(songs.map((s) => s.song_id));
+    for (const id of Array.from(selectedSongIds)) {
+      if (!validIds.has(id)) selectedSongIds.delete(id);
+    }
+    const filtered = getFilteredSongs();
+    const allFilteredSelected =
+      filtered.length > 0 && filtered.every((s) => selectedSongIds.has(s.song_id));
+    if (librarySelectAllBtn) {
+      librarySelectAllBtn.textContent = allFilteredSelected ? "☐ 取消全選" : "☑ 全選";
+      librarySelectAllBtn.disabled = filtered.length === 0;
+    }
+    if (librarySelCount) {
+      const effectiveCount = selectedSongIds.size > 0 ? selectedSongIds.size : activeSongId ? 1 : 0;
+      librarySelCount.textContent = String(effectiveCount);
+    }
+    if (libraryQrShareBtn) {
+      libraryQrShareBtn.disabled = songs.length === 0;
+    }
+  }
+
+  function getSelectedSongIdsForShare() {
+    if (selectedSongIds.size > 0) {
+      return songs.filter((s) => selectedSongIds.has(s.song_id)).map((s) => s.song_id);
+    }
+    return activeSongId ? [activeSongId] : [];
+  }
+
+  librarySearchInput?.addEventListener("input", () => {
+    libraryQuery = librarySearchInput.value || "";
+    renderSongStrip();
+  });
+
+  librarySelectAllBtn?.addEventListener("click", () => {
+    const filtered = getFilteredSongs();
+    const allSelected = filtered.length > 0 && filtered.every((s) => selectedSongIds.has(s.song_id));
+    for (const s of filtered) {
+      if (allSelected) selectedSongIds.delete(s.song_id);
+      else selectedSongIds.add(s.song_id);
+    }
+    renderSongStrip();
+  });
+
+  function closeRenameModal() {
+    pendingRenameId = null;
+    renameModal?.classList.add("hidden");
+    if (renameError) {
+      renameError.textContent = "";
+      renameError.classList.add("hidden");
+    }
+  }
+
+  function openRenameModal(song) {
+    if (!song || OFFLINE_PWA) return;
+    pendingRenameId = song.song_id;
+    if (renameInput) {
+      renameInput.value = song.title || "";
+    }
+    if (renameError) {
+      renameError.textContent = "";
+      renameError.classList.add("hidden");
+    }
+    renameModal?.classList.remove("hidden");
+    setTimeout(() => {
+      renameInput?.focus();
+      renameInput?.select();
+    }, 0);
+  }
+
+  async function submitRenameModal() {
+    if (!pendingRenameId || !renameInput) return;
+    const idToRename = pendingRenameId;
+    const newTitle = renameInput.value.trim();
+    if (!newTitle) {
+      if (renameError) {
+        renameError.textContent = "歌名不可為空白";
+        renameError.classList.remove("hidden");
+      }
+      return;
+    }
+    if (renameConfirmBtn) renameConfirmBtn.disabled = true;
+    try {
+      const resp = await fetch(`/api/songs/${encodeURIComponent(idToRename)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: newTitle }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (renameError) {
+          renameError.textContent = data.error || `改名失敗 (HTTP ${resp.status})`;
+          renameError.classList.remove("hidden");
+        }
+        return;
+      }
+      closeRenameModal();
+      if (idToRename === activeSongId) {
+        if (viewTitle) viewTitle.textContent = data.title || newTitle;
+        currentXmlKey = "";
+      }
+      await loadSongs();
+    } catch (err) {
+      if (renameError) {
+        renameError.textContent = `改名失敗：${err.message}`;
+        renameError.classList.remove("hidden");
+      }
+    } finally {
+      if (renameConfirmBtn) renameConfirmBtn.disabled = false;
+    }
+  }
+
+  renameCancelBtn?.addEventListener("click", closeRenameModal);
+  renameConfirmBtn?.addEventListener("click", submitRenameModal);
+  renameInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitRenameModal();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeRenameModal();
+    }
+  });
+
   function renderSongStrip() {
+    updateLibrarySelectionUi();
     if (!songs.length) {
       songStrip.innerHTML = `<div class="empty-hint">尚無已轉完的曲目</div>`;
       return;
     }
-    songStrip.innerHTML = songs
+    const filtered = getFilteredSongs();
+    if (!filtered.length) {
+      songStrip.innerHTML = `<div class="empty-hint">找不到符合「${escapeHtml(libraryQuery.trim())}」的曲目</div>`;
+      return;
+    }
+    songStrip.innerHTML = filtered
       .map((s) => {
         const active = s.song_id === activeSongId ? "active" : "";
+        const checked = selectedSongIds.has(s.song_id) ? "checked" : "";
+        const primaryInfo = s.track_b || s.track_a || null;
+        const metaParts = [];
+        if (primaryInfo?.key) metaParts.push(primaryInfo.key);
+        if (primaryInfo?.meter) metaParts.push(primaryInfo.meter);
+        if (primaryInfo?.bpm != null && primaryInfo.bpm !== "") metaParts.push(`♩=${primaryInfo.bpm}`);
+        const metaLine = metaParts.length
+          ? `<div class="chip-meta">${escapeHtml(metaParts.join(" · "))}</div>`
+          : "";
         const tags = [
           s.track_a ? `<span class="tag tag-a">Track A</span>` : "",
           s.track_b ? `<span class="tag tag-b">Track B</span>` : "",
           s.stems ? `<span class="tag tag-s">3軌分軌</span>` : "",
+          s.has_lyrics ? `<span class="tag tag-l">歌詞 v${escapeHtml(s.lyrics_revision || 1)}</span>` : "",
         ].join("");
         return `
           <div class="song-card ${active}">
+            <input type="checkbox" class="song-sel-check server-only" data-sel-id="${escapeHtml(s.song_id)}" ${checked} aria-label="選取 ${escapeHtml(s.title)}" />
             <button type="button" class="song-card-main" data-id="${escapeHtml(s.song_id)}">
               <div class="chip-title">${escapeHtml(s.title)}</div>
+              ${metaLine}
               <div class="chip-tags">${tags}</div>
             </button>
-            <button type="button" class="del-song-btn" data-del-id="${escapeHtml(s.song_id)}" title="刪除此歌曲">🗑</button>
+            <div class="song-card-actions">
+              <button type="button" class="rename-song-btn server-only" data-rename-id="${escapeHtml(s.song_id)}" title="編輯歌名">✏️</button>
+              <button type="button" class="del-song-btn" data-del-id="${escapeHtml(s.song_id)}" title="刪除此歌曲">🗑</button>
+            </div>
           </div>`;
       })
       .join("");
+
+    songStrip.querySelectorAll(".song-sel-check").forEach((chk) => {
+      chk.addEventListener("click", (e) => e.stopPropagation());
+      chk.addEventListener("change", (e) => {
+        e.stopPropagation();
+        const sid = chk.dataset.selId;
+        if (!sid) return;
+        if (chk.checked) selectedSongIds.add(sid);
+        else selectedSongIds.delete(sid);
+        updateLibrarySelectionUi();
+      });
+    });
 
     songStrip.querySelectorAll(".song-card-main").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -851,6 +1039,14 @@
         closeDrawers();
         renderSongStrip();
         renderViewer();
+      });
+    });
+
+    songStrip.querySelectorAll(".rename-song-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const s = songs.find((x) => x.song_id === btn.dataset.renameId);
+        if (s) openRenameModal(s);
       });
     });
 

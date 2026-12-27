@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from pianosheet.common import get_ffmpeg_exe
-from pianosheet.song_pack import export_song_pack
+from pianosheet.song_pack import build_song_bundle, export_song_pack
 
 DIST_DIR = REPO_ROOT / "dist" / "pwa"
 MOUNT_PREFIX = "/PianoStudio"
@@ -142,9 +142,33 @@ def _write_minimal_fixture(results_root: Path, song_id: str) -> None:
 """
     (ta_dir / f"{song_id}.piano.musicxml").write_text(musicxml, encoding="utf-8")
     (ta_dir / "report.json").write_text(
-        json.dumps({"song_id": song_id, "title": "Fixture Song"}),
+        json.dumps({"song_id": song_id, "title": "Fixture Song", "key": "C major", "meter": "4/4", "bpm": 120}),
         encoding="utf-8",
     )
+
+
+def _prepare_two_song_bundle(tmp_dir: Path, song_id_1: str, zip_path_1: Path) -> tuple[Path, str]:
+    second_id = "fixture-nocturne"
+    second_title = "夜曲 Nocturne"
+    second_root = tmp_dir / "results_second"
+    _write_minimal_fixture(second_root, second_id)
+    rep_p = second_root / "v2-track-a" / second_id / "report.json"
+    rep_p.write_text(
+        json.dumps({"song_id": second_id, "title": second_title, "key": "E minor", "meter": "4/4", "bpm": 84}),
+        encoding="utf-8",
+    )
+    zip_path_2 = tmp_dir / f"{second_id}.pianosheet.zip"
+    export_song_pack(second_id, second_root, out_zip_path=zip_path_2, force=True)
+
+    bundle_zip = tmp_dir / "two_songs.pianosheet.zip"
+    build_song_bundle(
+        [
+            {"song_id": song_id_1, "title": song_id_1, "zip_path": zip_path_1},
+            {"song_id": second_id, "title": second_title, "zip_path": zip_path_2},
+        ],
+        bundle_zip,
+    )
+    return bundle_zip, "Nocturne"
 
 
 def _prepare_song_pack(tmp_dir: Path) -> tuple[str, Path, Path]:
@@ -292,6 +316,8 @@ def _run_viewport_check(
     base_url: str,
     zip_path: Path,
     bad_zip_path: Path,
+    bundle_zip_path: Path,
+    bundle_search_term: str,
     label: str,
     viewport: dict,
 ) -> None:
@@ -475,6 +501,49 @@ def _run_viewport_check(
         assert counts_after_del["assets"] == 0, f"Expected 0 assets after delete, got {counts_after_del}"
         print(f"  [OK] Delete emptied IDB -> {counts_after_del}")
 
+        # 8. Import 2-song ZIP_STORED bundle offline + test library search & metadata chips
+        page.locator("#pack-file-input").set_input_files(str(bundle_zip_path))
+        page.wait_for_function(
+            """() => document.querySelectorAll(".song-card").length === 2""",
+            timeout=30000,
+        )
+        counts_bundle = _idb_counts(page)
+        assert counts_bundle["songs"] == 2, f"Expected 2 songs in IDB after bundle import, got {counts_bundle}"
+        print(f"  [OK] 2-song bundle imported offline -> IDB={counts_bundle}")
+
+        if page.locator("#drawer-library").evaluate("el => el.classList.contains('hidden')"):
+            page.locator("#toggle-library-btn").click()
+        page.locator("#library-search-input").wait_for(state="visible", timeout=5000)
+        chip_meta_count = page.locator(".song-card .chip-meta").count()
+        assert chip_meta_count >= 1, "Expected .chip-meta metadata visible on song cards"
+
+        page.locator("#library-search-input").fill(bundle_search_term)
+        page.wait_for_function(
+            """() => document.querySelectorAll(".song-card").length === 1""",
+            timeout=5000,
+        )
+        page.locator("#library-search-input").fill("")
+        page.wait_for_function(
+            """() => document.querySelectorAll(".song-card").length === 2""",
+            timeout=5000,
+        )
+        print("  [OK] Library search filtered 2 -> 1 -> 2 and .chip-meta visible")
+
+        # Delete both songs from bundle to confirm clean IDB
+        for expected_rem in (1, 0):
+            del_btn = page.locator(".song-card .del-song-btn").first
+            del_btn.wait_for(state="visible", timeout=5000)
+            del_btn.click()
+            page.locator("#del-confirm-btn").wait_for(state="visible", timeout=5000)
+            page.locator("#del-confirm-btn").click()
+            page.wait_for_function(
+                f"() => document.querySelectorAll('.song-card').length === {expected_rem}",
+                timeout=10000,
+            )
+        counts_final = _idb_counts(page)
+        assert counts_final["songs"] == 0 and counts_final["assets"] == 0, f"Expected empty IDB, got {counts_final}"
+        print(f"  [OK] Deleted both bundle songs -> IDB={counts_final}")
+
         assert not api_requests, f"Unexpected /api/* requests: {api_requests}"
         assert not http_404s, f"Unexpected HTTP 404 responses: {http_404s}"
         assert not console_errors, f"Unhandled console errors: {console_errors}"
@@ -498,6 +567,8 @@ def main() -> int:
 
         bad_zip = tmp_dir / "corrupt.pianosheet.zip"
         bad_zip.write_bytes(b"NOT A VALID ZIP ARCHIVE 1234567890")
+        bundle_zip, bundle_search_term = _prepare_two_song_bundle(tmp_dir, song_id, zip_path)
+        print(f"[BUNDLE] Prepared {bundle_zip.name} ({bundle_zip.stat().st_size} bytes)")
 
         server, _thread, base_url = _start_server(DIST_DIR)
         print(f"[SERVER] Serving {DIST_DIR} at {base_url}")
@@ -508,7 +579,16 @@ def main() -> int:
                 browser = p.chromium.launch(channel="msedge", headless=True)
                 try:
                     for label, viewport in VIEWPORTS:
-                        _run_viewport_check(browser, base_url, zip_path, bad_zip, label, viewport)
+                        _run_viewport_check(
+                            browser,
+                            base_url,
+                            zip_path,
+                            bad_zip,
+                            bundle_zip,
+                            bundle_search_term,
+                            label,
+                            viewport,
+                        )
                 finally:
                     browser.close()
         finally:

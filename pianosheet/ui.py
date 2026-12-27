@@ -62,13 +62,21 @@ STATIC_ALLOWED_FILES = frozenset({
     "style.css",
     "app.js",
     "piano_roll.js",
+    "piano_sampler.js",
     "lyrics_ui.js",
     "practice_tools.js",
     "opensheetmusicdisplay.min.js",
     "storage_adapter.js",
     "vendor/fflate.min.js",
+    "samples/piano/manifest.json",
+    "samples/piano/piano_bank.bin",
 })
-_STATIC_IMMUTABLE_FILES = frozenset({"opensheetmusicdisplay.min.js", "vendor/fflate.min.js"})
+_STATIC_IMMUTABLE_FILES = frozenset({
+    "opensheetmusicdisplay.min.js",
+    "vendor/fflate.min.js",
+    "samples/piano/manifest.json",
+    "samples/piano/piano_bank.bin",
+})
 
 MIME_OVERRIDES = {
     ".pdf": "application/pdf",
@@ -87,6 +95,7 @@ MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
     ".zip": "application/zip",
     ".webmanifest": "application/manifest+json",
+    ".bin": "application/octet-stream",
 }
 
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -207,16 +216,39 @@ def _build_variant_entry(song_id: str, variant_key: str, rep: dict, vdir: Path) 
     }
 
 
-def _stem_file_url(song_id: str, filename: str) -> str:
+def _stem_file_url(song_id: str, filename: str, shift_tag: str | None = None) -> str:
+    if shift_tag:
+        return (
+            f"/files/stems/{urllib.parse.quote(song_id)}/"
+            f"{urllib.parse.quote(shift_tag)}/{urllib.parse.quote(filename)}"
+        )
     return f"/files/stems/{urllib.parse.quote(song_id)}/{urllib.parse.quote(filename)}"
 
 
-def _safe_stem_path(song_id: str, filename: str, results_root: Path) -> Path | None:
-    for seg in (song_id, filename):
-        if not seg or "\x00" in seg or "/" in seg or "\\" in seg or ".." in seg:
+_SHIFTED_STEM_ALLOWED_FILENAMES = frozenset({"vocals.mp3", "piano.mp3", "band.mp3"})
+
+
+def _safe_stem_path(
+    song_id: str,
+    filename: str,
+    results_root: Path,
+    shift_tag: str | None = None,
+) -> Path | None:
+    if shift_tag is not None:
+        from pianosheet.piano_sep import SHIFT_TAG_RE
+
+        if not _is_valid_segment(song_id) or not SHIFT_TAG_RE.fullmatch(shift_tag):
             return None
-    base = (results_root / "v2-track-a").resolve()
-    target = (base / song_id / "stems" / filename).resolve()
+        if filename not in _SHIFTED_STEM_ALLOWED_FILENAMES:
+            return None
+        base = (results_root / "v2-track-a").resolve()
+        target = (base / song_id / "stems" / shift_tag / filename).resolve()
+    else:
+        for seg in (song_id, filename):
+            if not seg or "\x00" in seg or "/" in seg or "\\" in seg or ".." in seg:
+                return None
+        base = (results_root / "v2-track-a").resolve()
+        target = (base / song_id / "stems" / filename).resolve()
     try:
         if not target.is_relative_to(base):
             return None
@@ -227,6 +259,8 @@ def _safe_stem_path(song_id: str, filename: str, results_root: Path) -> Path | N
 
 
 def _scan_song_stems(song_id: str, results_root: Path) -> dict | None:
+    from pianosheet.piano_sep import parse_shift_tag
+
     stems_dir = results_root / "v2-track-a" / song_id / "stems"
     meta_path = stems_dir / "stems.json"
     if not meta_path.is_file():
@@ -247,11 +281,37 @@ def _scan_song_stems(song_id: str, results_root: Path) -> dict | None:
             urls[key] = _stem_file_url(song_id, fn)
     if "vocals" not in urls or "piano" not in urls:
         return None
+
+    shifted: dict[str, dict] = {}
+    for sub in sorted(p for p in stems_dir.iterdir() if p.is_dir()):
+        st_val = parse_shift_tag(sub.name)
+        if st_val is None:
+            continue
+        smeta_p = sub / "meta.json"
+        if not smeta_p.is_file():
+            continue
+        try:
+            smeta = json.loads(smeta_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        s_urls: dict[str, str] = {}
+        for key, fn in (("vocals", "vocals.mp3"), ("piano", "piano.mp3"), ("band", "band.mp3")):
+            if (sub / fn).is_file():
+                s_urls[key] = _stem_file_url(song_id, fn, shift_tag=sub.name)
+        if "vocals" in s_urls and "piano" in s_urls:
+            shifted[str(st_val)] = {
+                "semitones": st_val,
+                "duration_s": float(smeta.get("duration_s") or meta.get("duration_s") or 0.0),
+                "has_band": bool(smeta.get("has_band", "band" in s_urls)),
+                "urls": s_urls,
+            }
+
     return {
         "mode": meta.get("mode", "piano"),
         "duration_s": float(meta.get("duration_s") or 0.0),
         "has_band": bool(meta.get("has_band", "band" in urls)),
         "urls": urls,
+        "shifted": shifted,
     }
 
 
@@ -1227,9 +1287,15 @@ def _cached_pack_info(song_id: str, results_root: Path, audio_bitrate: str = "16
 class PackExportManager:
     """Dedicated 1-worker background CPU queue for .pianosheet.zip export (never touches JobManager)."""
 
-    def __init__(self, results_root: Path, exporter: Callable | None = None) -> None:
+    def __init__(
+        self,
+        results_root: Path,
+        exporter: Callable | None = None,
+        shift_stems_fn: Callable | None = None,
+    ) -> None:
         self.results_root = results_root
         self._exporter = exporter or export_song_pack
+        self._shift_stems_fn = shift_stems_fn
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._queue: queue.Queue[tuple[str, str, bool]] = queue.Queue()
@@ -1365,7 +1431,17 @@ class PackExportManager:
                     job["status"] = "running"
                     job["stage"] = "正在打包離線資源..."
             try:
+                from pianosheet.song_pack import ensure_white_key_shifted_stems
+
                 with get_song_op_lock(song_id):
+                    ensure_white_key_shifted_stems(
+                        song_id,
+                        self.results_root,
+                        include_white_key=False,
+                        shift_stems_fn=self._shift_stems_fn,
+                        audio_bitrate=audio_bitrate,
+                        log_cb=lambda m, sid=song_id: self._set_stage(sid, m),
+                    )
                     res = self._exporter(
                         song_id=song_id,
                         results_root=self.results_root,
@@ -1439,6 +1515,7 @@ def create_app(
     variant_runner: Callable | None = None,
     youtube_downloader: Callable | None = None,
     stems_runner: Callable | None = None,
+    stems_shifter: Callable | None = None,
     lyrics_aligner: Callable | None = None,
     lyrics_pdf_renderer: Callable | None = None,
     pack_exporter: Callable | None = None,
@@ -1457,7 +1534,11 @@ def create_app(
         lyrics_aligner=lyrics_aligner,
         lyrics_pdf_renderer=lyrics_pdf_renderer,
     )
-    pack_jobs = PackExportManager(results_root=r_root, exporter=pack_exporter)
+    pack_jobs = PackExportManager(
+        results_root=r_root,
+        exporter=pack_exporter,
+        shift_stems_fn=stems_shifter,
+    )
     variant_lock = threading.Lock()
     v_runner = variant_runner
 
@@ -1500,6 +1581,7 @@ def create_app(
         r_root,
         run_variant_fn=_run_variant,
         render_lyrics_pdf_fn=_render_lyrics_pdf_for_prewarm,
+        shift_stems_fn=stems_shifter,
         pack_exporter=pack_exporter,
         variant_lock=variant_lock,
     )
@@ -1793,6 +1875,53 @@ def create_app(
                     )
                 )
             return _json_response({"jobs": saved_jobs}, status=202)
+
+        if method == "POST" and path == "/api/stems/shift":
+            from pianosheet.common import PianoSheetError
+            from pianosheet.piano_sep import build_shifted_stems, shift_tag
+
+            try:
+                payload = req.get_json(force=True, silent=False) or {}
+            except Exception:
+                return _json_response({"error": "Invalid JSON body"}, status=400)
+            song_id = str(payload.get("song_id") or "").strip()
+            if not _is_valid_segment(song_id):
+                return _json_response({"error": f"Invalid song_id: {song_id!r}"}, status=400)
+            raw_semi = payload.get("semitones")
+            if isinstance(raw_semi, bool) or not isinstance(raw_semi, int):
+                return _json_response({"error": f"Invalid semitones: {raw_semi!r}"}, status=400)
+            try:
+                tag = shift_tag(raw_semi)
+            except PianoSheetError as exc:
+                return _json_response({"error": str(exc)}, status=400)
+            force = bool(payload.get("force", False))
+
+            stems_meta_p = r_root / "v2-track-a" / song_id / "stems" / "stems.json"
+            if not stems_meta_p.is_file():
+                return _json_response({"error": f"找不到 {song_id} 的原調分軌，請先抽取練習分軌"}, status=400)
+
+            shifter = stems_shifter or build_shifted_stems
+            try:
+                with get_song_op_lock(song_id):
+                    res = shifter(song_id, raw_semi, r_root, force=force)
+            except PianoSheetError as exc:
+                return _json_response({"error": str(exc)}, status=400)
+            except Exception as exc:
+                return _json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+
+            sdir = r_root / "v2-track-a" / song_id / "stems" / tag
+            urls: dict[str, str] = {}
+            for key, fn in (("vocals", "vocals.mp3"), ("piano", "piano.mp3"), ("band", "band.mp3")):
+                if (sdir / fn).is_file():
+                    urls[key] = _stem_file_url(song_id, fn, shift_tag=tag)
+            return _json_response({
+                "song_id": song_id,
+                "semitones": raw_semi,
+                "duration_s": float(res.get("duration_s") or 0.0),
+                "has_band": bool(res.get("has_band", "band" in urls)),
+                "cached": bool(res.get("cached", False)),
+                "urls": urls,
+            })
 
         if method == "POST" and path == "/api/stems/extract":
             from pianosheet.simplify import resolve_song_sources
@@ -2114,12 +2243,21 @@ def create_app(
             return _serve_file(req, target, download=download)
 
         if method == "GET" and path.startswith("/files/stems/"):
-            rest = path[len("/files/stems/") :].split("/")
-            if len(rest) != 2:
+            raw_rest = path[len("/files/stems/") :]
+            if "%2e" in raw_rest.lower() or "%5c" in raw_rest.lower() or "%00" in raw_rest.lower():
                 return Response("Bad file path", status=400)
-            song_id = urllib.parse.unquote(rest[0])
-            filename = urllib.parse.unquote(rest[1])
-            target = _safe_stem_path(song_id, filename, r_root)
+            rest = raw_rest.split("/")
+            if len(rest) == 2:
+                song_id = urllib.parse.unquote(rest[0])
+                filename = urllib.parse.unquote(rest[1])
+                target = _safe_stem_path(song_id, filename, r_root)
+            elif len(rest) == 3:
+                song_id = urllib.parse.unquote(rest[0])
+                s_tag = urllib.parse.unquote(rest[1])
+                filename = urllib.parse.unquote(rest[2])
+                target = _safe_stem_path(song_id, filename, r_root, shift_tag=s_tag)
+            else:
+                return Response("Bad file path", status=400)
             if target is None:
                 return Response("Not found", status=404)
             download = req.args.get("download") in {"1", "true"}

@@ -336,6 +336,7 @@ class LanShareManager:
         *,
         run_variant_fn=None,
         render_lyrics_pdf_fn=None,
+        shift_stems_fn=None,
         pack_exporter=None,
         variant_lock=None,
         bind_host: str | None = None,
@@ -346,6 +347,7 @@ class LanShareManager:
         self.results_root = Path(results_root)
         self._run_variant_fn = run_variant_fn
         self._render_lyrics_pdf_fn = render_lyrics_pdf_fn
+        self._shift_stems_fn = shift_stems_fn
         self._pack_exporter = pack_exporter
         self._variant_lock = variant_lock
         self._bind_host = bind_host
@@ -556,6 +558,7 @@ class LanShareManager:
                     opts,
                     run_variant_fn=self._run_variant_fn,
                     render_lyrics_pdf_fn=self._render_lyrics_pdf_fn,
+                    shift_stems_fn=self._shift_stems_fn,
                     pack_exporter=self._pack_exporter,
                     variant_lock=self._variant_lock,
                     audio_bitrate="160k",

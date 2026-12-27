@@ -83,6 +83,13 @@
       }
     }
     if (song.stems && song.stems.files) pushMap(song.stems.files);
+    if (song.stems && song.stems.shifted && typeof song.stems.shifted === "object") {
+      var skeys = Object.keys(song.stems.shifted);
+      for (var j = 0; j < skeys.length; j++) {
+        var se = song.stems.shifted[skeys[j]];
+        if (se && se.files) pushMap(se.files);
+      }
+    }
     if (song.lyrics_file !== null && song.lyrics_file !== undefined && song.lyrics_file !== "") {
       out.push(song.lyrics_file);
     }
@@ -189,6 +196,19 @@
       stems: _mapSectionWithUrls(songMeta.stems, resolver),
       lyrics_file: songMeta.lyrics_file !== undefined ? songMeta.lyrics_file : null,
     };
+
+    if (song.stems) {
+      var mappedShifted = {};
+      if (songMeta.stems && songMeta.stems.shifted && typeof songMeta.stems.shifted === "object") {
+        var skeys = Object.keys(songMeta.stems.shifted);
+        for (var j = 0; j < skeys.length; j++) {
+          var sk = skeys[j];
+          var mappedEntry = _mapSectionWithUrls(songMeta.stems.shifted[sk], resolver);
+          if (mappedEntry) mappedShifted[sk] = mappedEntry;
+        }
+      }
+      song.stems.shifted = mappedShifted;
+    }
 
     if (songMeta.variants && typeof songMeta.variants === "object") {
       var vkeys = Object.keys(songMeta.variants);

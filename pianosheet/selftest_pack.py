@@ -792,6 +792,125 @@ class SongPackTests(unittest.TestCase):
                     max_bytes=10,
                 )
 
+    def test_export_song_pack_includes_shifted_stems_and_invalidates_fingerprint(self) -> None:
+        from pianosheet.song_pack import compute_pack_fingerprint, export_song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "shifted_pack_song", include_stems=True)
+            fp_before, _ = compute_pack_fingerprint("shifted_pack_song", root)
+
+            shift_dir = root / "v2-track-a" / "shifted_pack_song" / "stems" / "shift_m3"
+            shift_dir.mkdir(parents=True, exist_ok=True)
+            (shift_dir / "vocals.mp3").write_bytes(b"ID3SHIFT_VOC")
+            (shift_dir / "piano.mp3").write_bytes(b"ID3SHIFT_PNO")
+            (shift_dir / "band.mp3").write_bytes(b"ID3SHIFT_BND")
+            (shift_dir / "meta.json").write_text(
+                json.dumps({"semitones": -3, "duration_s": 12.5, "has_band": True}),
+                encoding="utf-8",
+            )
+
+            fp_after, _ = compute_pack_fingerprint("shifted_pack_song", root)
+            self.assertNotEqual(fp_before, fp_after)
+
+            res = export_song_pack("shifted_pack_song", root)
+            with zipfile.ZipFile(res["zip_path"], "r") as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["schema_version"], 1)
+                stems = manifest["song"]["stems"]
+                self.assertIn("shifted", stems)
+                self.assertIn("-3", stems["shifted"])
+                sh = stems["shifted"]["-3"]
+                self.assertEqual(sh["semitones"], -3)
+                self.assertEqual(sh["files"]["vocals"], "stems/shift_m3/vocals.mp3")
+                self.assertEqual(sh["files"]["piano"], "stems/shift_m3/piano.mp3")
+                self.assertEqual(sh["files"]["band"], "stems/shift_m3/band.mp3")
+                for arc in sh["files"].values():
+                    self.assertEqual(zf.getinfo(arc).compress_type, zipfile.ZIP_STORED)
+
+    def test_ensure_white_key_shifted_stems_prewarm_and_graceful_degrade(self) -> None:
+        from pianosheet.song_pack import prewarm_and_pack_song
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "wk_song", include_variants=False, include_stems=True, include_lyrics=False)
+            (root / "v2-track-a" / "wk_song" / "raw_transkun.mid").write_bytes(b"MThd")
+            # Change song key to E minor so white-key shift to A minor is +5 semitones
+            ta_rep_p = root / "v2-track-a" / "wk_song" / "report.json"
+            ta_rep = json.loads(ta_rep_p.read_text(encoding="utf-8"))
+            ta_rep["key"] = "E minor"
+            ta_rep_p.write_text(json.dumps(ta_rep), encoding="utf-8")
+
+            shift_calls: list[tuple[str, int]] = []
+
+            def fake_run_variant(song_id, profile, key_mode, fingering, force=False):
+                vkey = f"{profile}__{key_mode}__{'f1' if fingering else 'f0'}"
+                vdir = root / "v2-variants" / song_id / vkey
+                vdir.mkdir(parents=True, exist_ok=True)
+                (vdir / "report.json").write_text(
+                    json.dumps({
+                        "song_id": song_id,
+                        "profile": profile,
+                        "key_mode": key_mode,
+                        "fingering": fingering,
+                        "transpose_semitones": 5 if key_mode == "c_am" else 0,
+                    }),
+                    encoding="utf-8",
+                )
+                (vdir / f"{song_id}.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
+
+            def fake_shift(song_id, semitones, results_root, **kwargs):
+                shift_calls.append((song_id, semitones))
+                sdir = results_root / "v2-track-a" / song_id / "stems" / f"shift_p{semitones}"
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "vocals.mp3").write_bytes(b"ID3V")
+                (sdir / "piano.mp3").write_bytes(b"ID3P")
+                (sdir / "meta.json").write_text(
+                    json.dumps({"semitones": semitones, "duration_s": 10.0, "has_band": False}),
+                    encoding="utf-8",
+                )
+                return {"semitones": semitones, "cached": False}
+
+            res = prewarm_and_pack_song(
+                "wk_song",
+                root,
+                {"accomp_novice": False, "accomp_beginner": False, "solo_simplified": False, "white_key": True, "lyrics_pdf": False},
+                run_variant_fn=fake_run_variant,
+                shift_stems_fn=fake_shift,
+            )
+            self.assertEqual(shift_calls, [("wk_song", 5)])
+            with zipfile.ZipFile(res["zip_path"], "r") as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertIn("5", manifest["song"]["stems"]["shifted"])
+
+            # Graceful degradation: shift failure logs warning and STILL packs cleanly
+            logs: list[str] = []
+
+            def failing_shift(song_id, semitones, results_root, **kwargs):
+                raise PianoSheetError("no rubberband")
+
+            res_deg = prewarm_and_pack_song(
+                "wk_song",
+                root,
+                {"accomp_novice": False, "accomp_beginner": False, "solo_simplified": False, "white_key": True, "lyrics_pdf": False},
+                run_variant_fn=fake_run_variant,
+                shift_stems_fn=failing_shift,
+                log_cb=logs.append,
+            )
+            self.assertTrue(Path(res_deg["zip_path"]).is_file())
+            self.assertTrue(any("no rubberband" in m for m in logs), f"Expected warning log, got {logs}")
+
+            # C major (shift == 0) must NEVER invoke shift_stems_fn
+            _create_full_song_fixture(root, "cmaj_song", include_variants=False, include_stems=True, include_lyrics=False)
+            cmaj_calls: list[tuple[str, int]] = []
+            prewarm_and_pack_song(
+                "cmaj_song",
+                root,
+                {"accomp_novice": False, "accomp_beginner": False, "solo_simplified": False, "white_key": True, "lyrics_pdf": False},
+                shift_stems_fn=lambda sid, st, rr, **kw: cmaj_calls.append((sid, st)),
+            )
+            self.assertEqual(cmaj_calls, [], "C major (0 semitones) must never call shift_stems_fn")
+
 
 def run_self_test() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SongPackTests)

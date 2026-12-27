@@ -1768,6 +1768,148 @@ def _test_21_practice_tools_wiring() -> str:
     return "practice_tools.js 200 OK, dark-mode-safe overlay, practice bar & stand focus CSS PASS"
 
 
+def _test_22_shifted_stems_api_and_static_bank() -> str:
+    import shutil
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = tdp / "uploads"
+        _make_fixture(r_root)
+
+        # Seed original stems + a cached c_am variant (-3 semitones)
+        stems_dir = r_root / "v2-track-a" / "demo-song" / "stems"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        (stems_dir / "vocals.mp3").write_bytes(b"ID3ORIG_V")
+        (stems_dir / "piano.mp3").write_bytes(b"ID3ORIG_P")
+        (stems_dir / "band.mp3").write_bytes(b"ID3ORIG_B")
+        (stems_dir / "stems.json").write_text(
+            json.dumps({"mode": "piano", "duration_s": 12.0, "has_band": True}),
+            encoding="utf-8",
+        )
+        vdir = r_root / "v2-variants" / "demo-song" / "original__c_am__f0"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "report.json").write_text(
+            json.dumps({
+                "song_id": "demo-song",
+                "profile": "original",
+                "key_mode": "c_am",
+                "fingering": False,
+                "key": "C major",
+                "original_key": "Eb major",
+                "transpose_semitones": -3,
+                "meter": "4/4",
+                "bpm": 100,
+                "violations": [],
+                "roundtrip": {"piano": {"ok": True}},
+                "outputs": {},
+            }),
+            encoding="utf-8",
+        )
+        (vdir / "demo-song.piano.musicxml").write_bytes(b"<score-partwise/>")
+
+        shift_calls: list[tuple[str, int]] = []
+
+        def fake_shifter(song_id: str, semitones: int, results_root: Path, **kwargs) -> dict:
+            shift_calls.append((song_id, semitones))
+            tag = f"shift_p{semitones}" if semitones > 0 else f"shift_m{abs(semitones)}"
+            sdir = results_root / "v2-track-a" / song_id / "stems" / tag
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "vocals.mp3").write_bytes(b"ID3SHIFT_V")
+            (sdir / "piano.mp3").write_bytes(b"ID3SHIFT_P")
+            (sdir / "band.mp3").write_bytes(b"ID3SHIFT_B")
+            (sdir / "meta.json").write_text(
+                json.dumps({"semitones": semitones, "duration_s": 12.0, "has_band": True}),
+                encoding="utf-8",
+            )
+            return {
+                "song_id": song_id,
+                "semitones": semitones,
+                "shift_tag": tag,
+                "duration_s": 12.0,
+                "has_band": True,
+                "cached": False,
+            }
+
+        def fake_pack_exporter(song_id, results_root, out_zip_path=None, audio_bitrate="160k", force=False, log_cb=None):
+            zp = results_root / "v2-packs" / f"{song_id}.pianosheet.zip"
+            zp.parent.mkdir(parents=True, exist_ok=True)
+            zp.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            return {"zip_path": str(zp), "zip_bytes": zp.stat().st_size}
+
+        app = create_app(
+            results_root=r_root,
+            uploads_root=u_root,
+            stems_shifter=fake_shifter,
+            pack_exporter=fake_pack_exporter,
+        )
+        try:
+            c = Client(app, Response)
+
+            # 1. Static allowlist for piano_sampler.js + 30-key sample bank
+            r_js = c.get("/static/piano_sampler.js")
+            assert r_js.status_code == 200 and b"PianoSampler" in r_js.data, r_js.status_code
+            r_man = c.get("/static/samples/piano/manifest.json")
+            assert r_man.status_code == 200 and b"piano_bank.bin" in r_man.data, r_man.status_code
+            r_bin = c.get("/static/samples/piano/piano_bank.bin")
+            assert r_bin.status_code == 200 and len(r_bin.data) > 10000, r_bin.status_code
+            assert "octet-stream" in (r_bin.headers.get("Content-Type") or ""), r_bin.headers
+
+            # 2. Validation guards on POST /api/stems/shift
+            for bad_body in (
+                {"song_id": "demo-song", "semitones": 0},
+                {"song_id": "demo-song", "semitones": 7},
+                {"song_id": "demo-song", "semitones": -7},
+                {"song_id": "../bad", "semitones": -3},
+                {"song_id": "missing-song", "semitones": -3},
+            ):
+                rb = c.post("/api/stems/shift", json=bad_body)
+                assert rb.status_code == 400, (bad_body, rb.status_code, rb.data)
+
+            # 3. Valid POST /api/stems/shift -> 200 + URLs + /api/songs exposure + file route
+            r_ok = c.post("/api/stems/shift", json={"song_id": "demo-song", "semitones": -3})
+            assert r_ok.status_code == 200, (r_ok.status_code, r_ok.data)
+            body = r_ok.get_json()
+            assert body["semitones"] == -3 and body["urls"]["vocals"] == "/files/stems/demo-song/shift_m3/vocals.mp3", body
+
+            songs = c.get("/api/songs").get_json()["songs"]
+            demo = next(s for s in songs if s["song_id"] == "demo-song")
+            assert "-3" in (demo.get("stems") or {}).get("shifted", {}), demo.get("stems")
+
+            r_file = c.get("/files/stems/demo-song/shift_m3/vocals.mp3")
+            assert r_file.status_code == 200 and r_file.data == b"ID3SHIFT_V", r_file.status_code
+            r_file.close()
+
+            # 4. Path traversal & allowlist guards on /files/stems/<id>/<tag>/<fn>
+            for bad_url in (
+                "/files/stems/demo-song/..%2Fbad/vocals.mp3",
+                "/files/stems/demo-song/shift_p9/vocals.mp3",
+                "/files/stems/demo-song/shift_m3/meta.json",
+                "/files/stems/demo-song/shift_m3/a/b.mp3",
+            ):
+                rf = c.get(bad_url)
+                assert rf.status_code in {400, 403, 404}, (bad_url, rf.status_code)
+
+            # 5. PackExportManager (POST /api/export-pack/demo-song) also aligns cached c_am shifted stems
+            shutil.rmtree(stems_dir / "shift_m3", ignore_errors=True)
+            shift_calls.clear()
+            r_exp = c.post("/api/export-pack/demo-song")
+            assert r_exp.status_code in {200, 202}, (r_exp.status_code, r_exp.data)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                st = c.get("/api/export-pack/demo-song/status").get_json()
+                if st.get("status") in {"done", "error"}:
+                    assert st.get("status") == "done", st
+                    break
+                time.sleep(0.05)
+            assert ("demo-song", -3) in shift_calls, f"PackExportManager did not trigger shifted stems prewarm: {shift_calls}"
+        finally:
+            if hasattr(app, "close_lan_share"):
+                app.close_lan_share()
+
+    return "shifted stems API, 3-segment file route/guards, static sample bank, and PackExportManager prewarm PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1791,6 +1933,7 @@ def run_self_test() -> int:
         ("19 Library search & rename UI markers", _test_19_library_search_and_rename_ui_markers),
         ("20 LAN QR share modal & routes", _test_20_lan_share_modal_and_routes),
         ("21 Practice tools wiring", _test_21_practice_tools_wiring),
+        ("22 Shifted stems API & static sample bank", _test_22_shifted_stems_api_and_static_bank),
     ]
     passed = 0
     for name, fn in tests:

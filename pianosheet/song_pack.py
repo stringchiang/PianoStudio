@@ -147,12 +147,22 @@ def _collect_input_files(song_id: str, results_root: Path) -> list[tuple[str, Pa
             ):
                 add_if_file(f"v2-variants/{song_id}/{vkey}/{fn}", vdir / fn)
 
-    # Stems (stems.json + bundled vocals/piano/band only; excludes no_piano/no_vocals)
+    # Stems (stems.json + bundled vocals/piano/band + any shifted stem subdirectories)
     stems_dir = results_root / "v2-track-a" / song_id / "stems"
     if (stems_dir / "stems.json").is_file():
         add_if_file(f"v2-track-a/{song_id}/stems/stems.json", stems_dir / "stems.json")
         for _, fn in _ALLOWED_STEM_FILES:
             add_if_file(f"v2-track-a/{song_id}/stems/{fn}", stems_dir / fn)
+        from pianosheet.piano_sep import parse_shift_tag
+
+        for sub in sorted(p for p in stems_dir.iterdir() if p.is_dir()):
+            if parse_shift_tag(sub.name) is None:
+                continue
+            if not (sub / "meta.json").is_file():
+                continue
+            add_if_file(f"v2-track-a/{song_id}/stems/{sub.name}/meta.json", sub / "meta.json")
+            for _, fn in _ALLOWED_STEM_FILES:
+                add_if_file(f"v2-track-a/{song_id}/stems/{sub.name}/{fn}", sub / fn)
 
     # Lyrics + revision-matched PDFs
     lyr_path = results_root / "v2-lyrics" / song_id / "lyrics.json"
@@ -559,7 +569,7 @@ def export_song_pack(
                             "files": vfiles,
                         }
 
-                # Stems (copy existing vocals/piano/band MP3s directly; exclude no_piano/no_vocals)
+                # Stems (copy existing vocals/piano/band MP3s + any valid shift_* subdirectories)
                 stems_entry: dict | None = None
                 stems_dir = results_root / "v2-track-a" / song_id / "stems"
                 stems_meta = _read_json_safe(stems_dir / "stems.json")
@@ -572,12 +582,38 @@ def export_song_pack(
                             add_file(arcname, src)
                             sfiles[key] = arcname
                     if "vocals" in sfiles and "piano" in sfiles:
+                        from pianosheet.piano_sep import parse_shift_tag
+
+                        shifted_entries: dict[str, dict] = {}
+                        for sub in sorted(p for p in stems_dir.iterdir() if p.is_dir()):
+                            st_val = parse_shift_tag(sub.name)
+                            if st_val is None:
+                                continue
+                            smeta = _read_json_safe(sub / "meta.json")
+                            if smeta is None:
+                                continue
+                            sh_files: dict[str, str] = {}
+                            for key, fn in _ALLOWED_STEM_FILES:
+                                src = sub / fn
+                                if src.is_file():
+                                    arcname = f"stems/{sub.name}/{fn}"
+                                    add_file(arcname, src)
+                                    sh_files[key] = arcname
+                            if "vocals" in sh_files and "piano" in sh_files:
+                                shifted_entries[str(st_val)] = {
+                                    "semitones": st_val,
+                                    "duration_s": float(smeta.get("duration_s") or stems_meta.get("duration_s") or 0.0),
+                                    "has_band": bool(smeta.get("has_band", "band" in sh_files)),
+                                    "files": sh_files,
+                                }
                         stems_entry = {
                             "mode": stems_meta.get("mode", "piano"),
                             "duration_s": float(stems_meta.get("duration_s") or 0.0),
                             "has_band": bool(stems_meta.get("has_band", "band" in sfiles)),
                             "files": sfiles,
                         }
+                        if shifted_entries:
+                            stems_entry["shifted"] = shifted_entries
 
                 exported_at = datetime.now(timezone.utc).isoformat()
                 manifest = {
@@ -725,6 +761,85 @@ def resolve_prewarm_targets(
     return targets
 
 
+def _parse_report_key_pair(key_str: str | None) -> tuple[str, str] | None:
+    if not isinstance(key_str, str):
+        return None
+    parts = key_str.strip().split()
+    if not parts:
+        return None
+    tonic = parts[0]
+    mode = parts[1].lower() if len(parts) >= 2 else "major"
+    if mode not in {"major", "minor"}:
+        mode = "major"
+    return tonic, mode
+
+
+def ensure_white_key_shifted_stems(
+    song_id: str,
+    results_root: Path,
+    *,
+    include_white_key: bool = False,
+    shift_stems_fn: Callable | None = None,
+    audio_bitrate: str = "160k",
+    log_cb: Callable[[str], None] | None = None,
+) -> list[int]:
+    """Ensure shifted stems exist for white-key (c_am) variants; degrades gracefully on PianoSheetError."""
+    from pianosheet.piano_sep import build_shifted_stems
+    from pianosheet.simplify import compute_white_key_shift
+
+    _validate_song_id(song_id)
+    stems_dir = results_root / "v2-track-a" / song_id / "stems"
+    if not (stems_dir / "stems.json").is_file():
+        return []
+
+    shifts_needed: set[int] = set()
+    variants_root = results_root / "v2-variants" / song_id
+    if variants_root.is_dir():
+        for vdir in sorted(p for p in variants_root.iterdir() if p.is_dir()):
+            vrep = _read_json_safe(vdir / "report.json")
+            if not vrep:
+                continue
+            if vrep.get("key_mode") == "c_am":
+                try:
+                    st = int(vrep.get("transpose_semitones") or 0)
+                except (TypeError, ValueError):
+                    st = 0
+                if -6 <= st <= 6 and st != 0:
+                    shifts_needed.add(st)
+
+    if include_white_key and not shifts_needed:
+        for rep_p in (
+            results_root / "v2-track-a" / song_id / "report.json",
+            results_root / "v2-track-b" / song_id / "report.json",
+        ):
+            rep = _read_json_safe(rep_p)
+            pair = _parse_report_key_pair(rep.get("key") if rep else None)
+            if pair is not None:
+                try:
+                    _, _, st = compute_white_key_shift(pair[0], pair[1])
+                except Exception:
+                    st = 0
+                if -6 <= st <= 6 and st != 0:
+                    shifts_needed.add(st)
+                break
+
+    if not shifts_needed:
+        return []
+
+    shifter = shift_stems_fn or build_shifted_stems
+    done: list[int] = []
+    for st in sorted(shifts_needed):
+        if log_cb is not None:
+            log_cb(f"正在產生白鍵變調分軌：{song_id} ({st:+d} 半音)")
+        try:
+            shifter(song_id, st, results_root, audio_bitrate=audio_bitrate, force=False)
+            done.append(st)
+        except PianoSheetError as exc:
+            if log_cb is not None:
+                log_cb(f"白鍵變調分軌跳過（{exc}）")
+    return done
+
+
 def prewarm_and_pack_song(
     song_id: str,
     results_root: Path,
@@ -732,6 +847,7 @@ def prewarm_and_pack_song(
     *,
     run_variant_fn: Callable | None = None,
     render_lyrics_pdf_fn: Callable | None = None,
+    shift_stems_fn: Callable | None = None,
     pack_exporter: Callable | None = None,
     variant_lock: threading.Lock | None = None,
     audio_bitrate: str = "160k",
@@ -762,6 +878,15 @@ def prewarm_and_pack_song(
                     lock_context = variant_lock if variant_lock is not None else nullcontext()
                     with lock_context:
                         run_variant_fn(song_id, profile, key_mode, fingering, force=False)
+
+        ensure_white_key_shifted_stems(
+            song_id,
+            results_root,
+            include_white_key=opts["white_key"],
+            shift_stems_fn=shift_stems_fn,
+            audio_bitrate=audio_bitrate,
+            log_cb=log_cb,
+        )
 
         if opts["lyrics_pdf"] and render_lyrics_pdf_fn is not None:
             lyr_data, lyr_rev = _safe_lyrics_revision(song_id, results_root)

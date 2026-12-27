@@ -524,6 +524,84 @@ for (const badPath of ["../evil.mp3", "/etc/passwd", "C:\\Windows\\foo"]) {
   assert.strictEqual(res3.failed.length, 1, `Expected 1 failed, got ${JSON.stringify(res3)}`);
   assert.strictEqual(fakeSongs.size, 2);
 
+  // 9. Schema v1 backward-compatible stems.shifted validation + blob URL mapping
+  const shiftedManifest = {
+    schema_version: 1,
+    song: {
+      song_id: "shifted-song",
+      title: "Shifted Song",
+      updated_ts: 1700000000,
+      has_track_a: true,
+      has_track_b: false,
+      has_lyrics: false,
+      track_a: { key: "Eb major", files: { piano_musicxml: "track_a/piano.musicxml" } },
+      stems: {
+        mode: "piano",
+        duration_s: 120.5,
+        has_band: true,
+        files: {
+          vocals: "stems/vocals.mp3",
+          piano: "stems/piano.mp3",
+          band: "stems/band.mp3",
+        },
+        shifted: {
+          "-3": {
+            semitones: -3,
+            duration_s: 120.5,
+            has_band: true,
+            files: {
+              vocals: "stems/shift_m3/vocals.mp3",
+              piano: "stems/shift_m3/piano.mp3",
+              band: "stems/shift_m3/band.mp3",
+            },
+          },
+        },
+      },
+    },
+  };
+  const validZipSet = new Set([
+    "track_a/piano.musicxml",
+    "stems/vocals.mp3",
+    "stems/piano.mp3",
+    "stems/band.mp3",
+    "stems/shift_m3/vocals.mp3",
+    "stems/shift_m3/piano.mp3",
+    "stems/shift_m3/band.mp3",
+  ]);
+  const vShifted = validateManifest(shiftedManifest, validZipSet);
+  assert.strictEqual(vShifted.ok, true);
+  assert(vShifted.declaredPaths.includes("stems/shift_m3/vocals.mp3"), "shifted vocals must be in declaredPaths");
+
+  // Missing shifted file must fail validation
+  const missingShiftSet = new Set(Array.from(validZipSet).filter((p) => p !== "stems/shift_m3/band.mp3"));
+  assert.throws(
+    () => validateManifest(shiftedManifest, missingShiftSet),
+    /缺少宣告的檔案/
+  );
+
+  // Path traversal inside stems.shifted must fail validation
+  const badShiftManifest = JSON.parse(JSON.stringify(shiftedManifest));
+  badShiftManifest.song.stems.shifted["-3"].files.vocals = "../evil.mp3";
+  assert.throws(
+    () => validateManifest(badShiftManifest, new Set([...validZipSet, "../evil.mp3"])),
+    /不安全的檔案路徑/
+  );
+
+  // buildOfflineSongObject maps stems.shifted["-3"].urls
+  const offlineShifted = buildOfflineSongObject(shiftedManifest.song, (rel) => `blob:test/${rel}`);
+  assert.strictEqual(offlineShifted.stems.urls.vocals, "blob:test/stems/vocals.mp3");
+  assert(offlineShifted.stems.shifted && offlineShifted.stems.shifted["-3"], "offline song must preserve stems.shifted");
+  assert.strictEqual(offlineShifted.stems.shifted["-3"].urls.vocals, "blob:test/stems/shift_m3/vocals.mp3");
+  assert.strictEqual(offlineShifted.stems.shifted["-3"].urls.piano, "blob:test/stems/shift_m3/piano.mp3");
+  assert.strictEqual(offlineShifted.stems.shifted["-3"].urls.band, "blob:test/stems/shift_m3/band.mp3");
+
+  // Legacy manifest without stems.shifted continues working cleanly
+  const legacyManifest = JSON.parse(JSON.stringify(shiftedManifest));
+  delete legacyManifest.song.stems.shifted;
+  const offlineLegacy = buildOfflineSongObject(legacyManifest.song, (rel) => `blob:test/${rel}`);
+  assert.strictEqual(offlineLegacy.stems.urls.vocals, "blob:test/stems/vocals.mp3");
+  assert.deepStrictEqual(offlineLegacy.stems.shifted, {});
+
   console.log("test_storage_adapter.js: ALL ASSERTIONS PASSED");
 })().catch((err) => {
   console.error(err);

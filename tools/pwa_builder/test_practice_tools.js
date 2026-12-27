@@ -293,6 +293,12 @@ const {
   assert.strictEqual(ab.shouldWrap({ currentSec: 15.95, syncMap: sm, mode: "compare", path: "stems_media", speed: 1.0 }).wrap, true); // within 0.08s
   assert.strictEqual(ab.shouldWrap({ currentSec: 15.99, syncMap: sm, mode: "compare", path: "compare_html", speed: 1.0 }).wrap, false);
 
+  // midi_wait uses leadWallSec=0.03 at both 1.0x and 0.6x (sourceLead = max(0.015, 0.03 * 0.6) = 0.018)
+  assert.strictEqual(ab.shouldWrap({ currentSec: 15.975, syncMap: sm, mode: "piano", path: "midi_wait", speed: 1.0 }).wrap, true);
+  assert.strictEqual(ab.shouldWrap({ currentSec: 15.95, syncMap: sm, mode: "piano", path: "midi_wait", speed: 1.0 }).wrap, false);
+  assert.strictEqual(ab.shouldWrap({ currentSec: 15.985, syncMap: sm, mode: "piano", path: "midi_wait", speed: 0.6 }).wrap, true);
+  assert.strictEqual(ab.shouldWrap({ currentSec: 15.975, syncMap: sm, mode: "piano", path: "midi_wait", speed: 0.6 }).wrap, false);
+
   // wrapInProgress suppresses wrap
   ab.setWrapInProgress(true);
   assert.strictEqual(ab.shouldWrap({ currentSec: 15.99, syncMap: sm, mode: "piano", path: "piano_wa", speed: 1.0 }).wrap, false);

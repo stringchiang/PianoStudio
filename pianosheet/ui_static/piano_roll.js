@@ -561,6 +561,11 @@
       this.tempoEvents = [];
       this._hasMidScoreTempoChange = false;
       this.handSplitMeta = defaultHandSplitMeta();
+      this.midiOverlay = {
+        pressedMidis: new Set(),
+        waitingMidis: new Set(),
+        flashes: new Map(),
+      };
 
       this.cssWidth = 0;
       this.cssHeight = 0;
@@ -622,7 +627,7 @@
       const w = Math.max(0, Math.floor(parent.clientWidth || 0));
       const h = Math.max(0, Math.floor(parent.clientHeight || 0));
       if (w === 0 || h === 0) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
       if (w === this.cssWidth && h === this.cssHeight && dpr === this.dpr) return;
       this.cssWidth = w;
       this.cssHeight = h;
@@ -680,6 +685,11 @@
       this.tempoEvents = [];
       this._hasMidScoreTempoChange = false;
       this.handSplitMeta = defaultHandSplitMeta();
+      this.midiOverlay = {
+        pressedMidis: new Set(),
+        waitingMidis: new Set(),
+        flashes: new Map(),
+      };
       this._recomputeGeometry();
       this.render();
     }
@@ -740,6 +750,73 @@
       if (this.cssWidth <= 0 || this.cssHeight <= 0) this.resize();
       if (needGeom) this._recomputeGeometry();
       this.render();
+    }
+
+    setMidiOverlay(overlay) {
+      const ov = overlay && typeof overlay === "object" ? overlay : {};
+      const pressed = new Set();
+      if (ov.pressedMidis) {
+        for (const m of ov.pressedMidis) {
+          if (Number.isFinite(Number(m))) pressed.add(Number(m));
+        }
+      }
+      const waiting = new Set();
+      if (ov.waitingMidis) {
+        for (const m of ov.waitingMidis) {
+          if (Number.isFinite(Number(m))) waiting.add(Number(m));
+        }
+      }
+      const flashes = new Map();
+      if (ov.flashes instanceof Map) {
+        for (const [m, info] of ov.flashes.entries()) {
+          if (Number.isFinite(Number(m)) && info && (info.kind === "hit" || info.kind === "wrong")) {
+            flashes.set(Number(m), {
+              kind: info.kind,
+              untilMs: Number.isFinite(info.untilMs) ? info.untilMs : Infinity,
+            });
+          }
+        }
+      } else if (Array.isArray(ov.flashes)) {
+        for (const item of ov.flashes) {
+          if (item && Number.isFinite(Number(item.midi)) && (item.kind === "hit" || item.kind === "wrong")) {
+            flashes.set(Number(item.midi), {
+              kind: item.kind,
+              untilMs: Number.isFinite(item.untilMs) ? item.untilMs : Infinity,
+            });
+          }
+        }
+      } else if (ov.flashes && typeof ov.flashes === "object") {
+        for (const k of Object.keys(ov.flashes)) {
+          const m = Number(k);
+          const info = ov.flashes[k];
+          if (Number.isFinite(m) && info) {
+            const kind = typeof info === "string" ? info : info.kind;
+            if (kind === "hit" || kind === "wrong") {
+              flashes.set(m, {
+                kind,
+                untilMs: typeof info === "object" && Number.isFinite(info.untilMs) ? info.untilMs : Infinity,
+              });
+            }
+          }
+        }
+      }
+      this.midiOverlay = { pressedMidis: pressed, waitingMidis: waiting, flashes };
+      this.render();
+    }
+
+    getMidiOverlay() {
+      const nowMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+      const flashList = [];
+      for (const [midi, info] of this.midiOverlay.flashes.entries()) {
+        if (info.untilMs > nowMs) {
+          flashList.push({ midi, kind: info.kind, untilMs: info.untilMs });
+        }
+      }
+      return {
+        pressedMidis: Array.from(this.midiOverlay.pressedMidis),
+        waitingMidis: Array.from(this.midiOverlay.waitingMidis),
+        flashes: flashList,
+      };
     }
 
     render() {
@@ -914,6 +991,12 @@
       ctx.fillRect(0, hitY - 2, w, 4);
 
       // 4. Piano keyboard (white keys first, black keys on top)
+      const midiOv = this.midiOverlay || { pressedMidis: new Set(), waitingMidis: new Set(), flashes: new Map() };
+      const nowOverlayMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+      const getMidiFlashKind = (midi) => {
+        const f = midiOv.flashes.get(midi);
+        return f && f.untilMs > nowOverlayMs ? f.kind : null;
+      };
       const whiteFontSize = Math.max(8, Math.min(16, Math.floor(this.whiteW * 0.50)));
       const activeKeyInfo = this.getCurrentKeyInfo(wnNow);
       for (let m = this.minKey; m <= this.maxKey; m++) {
@@ -941,6 +1024,40 @@
           ctx.fillRect(kr.x, hitY + 1, kr.w, kbH - 1);
           ctx.restore();
         }
+
+        // White-key MIDI overlay (drawn BEFORE black keys so it never covers black keys)
+        const flashKind = getMidiFlashKind(m);
+        const isPressed = midiOv.pressedMidis.has(m);
+        const isWaiting = midiOv.waitingMidis.has(m);
+        if (flashKind || isPressed) {
+          ctx.save();
+          ctx.fillStyle =
+            flashKind === "hit"
+              ? "rgba(34, 197, 94, 0.46)"
+              : flashKind === "wrong"
+              ? "rgba(239, 68, 68, 0.48)"
+              : "rgba(245, 158, 11, 0.40)";
+          ctx.fillRect(kr.x + 0.5, hitY + 1, Math.max(1, kr.w - 1), kbH - 2);
+          ctx.strokeStyle =
+            flashKind === "hit" ? "#16a34a" : flashKind === "wrong" ? "#dc2626" : "#d97706";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(kr.x + 1, hitY + 2, Math.max(1, kr.w - 2), kbH - 4);
+          ctx.restore();
+        }
+        if (isWaiting) {
+          ctx.save();
+          ctx.fillStyle = "rgba(56, 189, 248, 0.24)";
+          ctx.fillRect(kr.x + 1, hitY + 2, Math.max(1, kr.w - 2), kbH - 4);
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 2.4;
+          ctx.strokeRect(kr.x + 1.5, hitY + 2.5, Math.max(1, kr.w - 3), kbH - 5);
+          ctx.fillStyle = "#facc15";
+          ctx.beginPath();
+          ctx.arc(kr.x + kr.w / 2, hitY + Math.min(16, kbH * 0.16), Math.max(3, Math.min(5.5, kr.w * 0.2)), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
         ctx.strokeStyle = "#334155";
         ctx.lineWidth = 0.75;
         ctx.strokeRect(kr.x, hitY + 1, kr.w, kbH - 1);
@@ -1019,6 +1136,39 @@
           // Glossy inner edge highlight
           ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
           ctx.fillRect(kr.x + 2, hitY + 2, Math.max(1, kr.w - 4), Math.max(4, blackH - 12));
+        }
+
+        // Black-key MIDI overlay (drawn on top of black key)
+        const flashKindB = getMidiFlashKind(m);
+        const isPressedB = midiOv.pressedMidis.has(m);
+        const isWaitingB = midiOv.waitingMidis.has(m);
+        if (flashKindB || isPressedB) {
+          ctx.save();
+          ctx.fillStyle =
+            flashKindB === "hit"
+              ? "rgba(34, 197, 94, 0.62)"
+              : flashKindB === "wrong"
+              ? "rgba(239, 68, 68, 0.65)"
+              : "rgba(245, 158, 11, 0.56)";
+          drawRoundedRect(ctx, kr.x + 0.5, hitY + 1, Math.max(1, kr.w - 1), blackH - 1, 3);
+          ctx.fill();
+          ctx.strokeStyle =
+            flashKindB === "hit" ? "#4ade80" : flashKindB === "wrong" ? "#f87171" : "#fbbf24";
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (isWaitingB) {
+          ctx.save();
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 2.2;
+          drawRoundedRect(ctx, kr.x + 1, hitY + 2, Math.max(1, kr.w - 2), blackH - 3, 3);
+          ctx.stroke();
+          ctx.fillStyle = "#facc15";
+          ctx.beginPath();
+          ctx.arc(kr.x + kr.w / 2, hitY + Math.min(13, blackH * 0.22), Math.max(2.5, Math.min(4.5, kr.w * 0.24)), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
         }
 
         if (

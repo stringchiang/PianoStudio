@@ -331,4 +331,74 @@ function wrapScore(measuresXml) {
   assert.strictEqual(PianoRoll.getKeyInfoAtWn(pMod.keyChanges, 1.0).doPc, 2);
 }
 
+// 4. PianoRollView MIDI overlay (setMidiOverlay, getMidiOverlay, out-of-range safety, draw order)
+{
+  const noopGrad = () => ({ addColorStop() {} });
+  const mockCtx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    globalAlpha: 1,
+    globalCompositeOperation: "source-over",
+    font: "",
+    textAlign: "left",
+    textBaseline: "alphabetic",
+    save() {},
+    restore() {},
+    scale() {},
+    fillRect() {},
+    strokeRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    closePath() {},
+    arc() {},
+    fill() {},
+    stroke() {},
+    clip() {},
+    rect() {},
+    setLineDash() {},
+    strokeText() {},
+    fillText() {},
+    createLinearGradient: noopGrad,
+    createRadialGradient: noopGrad,
+  };
+  const mockCanvas = {
+    width: 600,
+    height: 300,
+    parentElement: { clientWidth: 600, clientHeight: 300 },
+    getBoundingClientRect: () => ({ width: 600, height: 300 }),
+    getContext: () => mockCtx,
+  };
+  const view = new PianoRoll.PianoRollView(mockCanvas, {});
+  view.cssWidth = 600;
+  view.cssHeight = 300;
+  view._recomputeGeometry();
+
+  assert.strictEqual(typeof view.setMidiOverlay, "function", "setMidiOverlay must exist");
+  assert.strictEqual(typeof view.getMidiOverlay, "function", "getMidiOverlay must exist");
+
+  // Includes MIDI 21 which is outside default 48..83 keyRects -> must not throw
+  view.setMidiOverlay({
+    pressedMidis: new Set([60, 21]),
+    waitingMidis: [64, 67, 61],
+    flashes: new Map([[60, { kind: "hit", untilMs: Infinity }]]),
+  });
+  const ov = view.getMidiOverlay();
+  assert.deepStrictEqual(ov.pressedMidis.slice().sort((a, b) => a - b), [21, 60]);
+  assert.deepStrictEqual(ov.waitingMidis.slice().sort((a, b) => a - b), [61, 64, 67]);
+  assert.strictEqual(Array.isArray(ov.flashes), true);
+  assert.strictEqual(ov.flashes.length, 1);
+  assert.strictEqual(ov.flashes[0].midi, 60);
+  assert.strictEqual(ov.flashes[0].kind, "hit");
+
+  // Clear overlay
+  view.setMidiOverlay({});
+  const ovCleared = view.getMidiOverlay();
+  assert.deepStrictEqual(ovCleared.pressedMidis, []);
+  assert.deepStrictEqual(ovCleared.waitingMidis, []);
+  assert.deepStrictEqual(ovCleared.flashes, []);
+}
+
 console.log("ALL ASSERTIONS PASSED");

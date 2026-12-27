@@ -1910,6 +1910,55 @@ def _test_22_shifted_stems_api_and_static_bank() -> str:
     return "shifted stems API, 3-segment file route/guards, static sample bank, and PackExportManager prewarm PASS"
 
 
+def _test_23_project3_ui_wiring() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = tdp / "uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        try:
+            c = Client(app, Response)
+            html = c.get("/").data.decode("utf-8")
+            for marker in (
+                "/static/piano_sampler.js",
+                "practice-hand-group",
+                'data-hand="both"',
+                'data-hand="lh"',
+                'data-hand="rh"',
+                "stand-focus-hand-btn",
+                "piano-solfege-system-select",
+                "piano-solfege-key-badge",
+                "hand-legend-lh",
+                "hand-legend-rh",
+            ):
+                assert marker in html, f"index.html missing Project 3 marker: {marker}"
+
+            idx_sampler = html.find("/static/piano_sampler.js")
+            idx_app = html.find("/static/app.js")
+            assert 0 <= idx_sampler < idx_app, "piano_sampler.js must be loaded before app.js"
+
+            for asset in ("style.css", "app.js", "piano_sampler.js", "piano_roll.js"):
+                txt = c.get(f"/static/{asset}").data.decode("utf-8")
+                assert "/static/" not in txt, f"Forbidden '/static/' literal found in {asset}"
+
+            app_js = c.get("/static/app.js").data.decode("utf-8")
+            for marker in (
+                "resolveActiveStemsEntry",
+                "handPracticeMode",
+                "piano_sampler",
+                "pianosheet_solfege_system",
+                "/api/stems/shift",
+                "PianoStudioDebug",
+                "setRate",
+            ):
+                assert marker in app_js, f"app.js missing Project 3 marker: {marker}"
+        finally:
+            if hasattr(app, "close_lan_share"):
+                app.close_lan_share()
+    return "Project 3 UI markers, script order, /static/ cleanliness, and app.js hooks PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -1934,6 +1983,7 @@ def run_self_test() -> int:
         ("20 LAN QR share modal & routes", _test_20_lan_share_modal_and_routes),
         ("21 Practice tools wiring", _test_21_practice_tools_wiring),
         ("22 Shifted stems API & static sample bank", _test_22_shifted_stems_api_and_static_bank),
+        ("23 Project 3 UI wiring", _test_23_project3_ui_wiring),
     ]
     passed = 0
     for name, fn in tests:

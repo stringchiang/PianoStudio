@@ -1477,4 +1477,33 @@ body.stand-focus-mode #stage-workspace {
   min-height: 0;
 }
 
+/* ---- Project 3: Hand Practice Group, Muted Legend & Movable-do Key Badge ---- */
+.practice-hand-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.practice-hand-group .vp-btn,
+#stand-focus-hand-btn {
+  min-height: 36px;
+}
+.hand-legend.is-muted {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+.solfege-key-badge {
+  font-weight: 700;
+  font-size: 12px;
+  padding: 3px 8px;
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+  white-space: nowrap;
+}
+.solfege-key-badge.hidden {
+  display: none;
+}
+
+
 

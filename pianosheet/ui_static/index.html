@@ -378,10 +378,15 @@
           </label>
         </div>
 
-        <!-- Practice Tools Bar: Count-in, A-B Loop, Sections, Stand Focus -->
+        <!-- Practice Tools Bar: Count-in, Hand Mute, A-B Loop, Sections, Stand Focus -->
         <div id="practice-bar" class="practice-bar">
           <div class="practice-group">
             <button id="practice-countin-btn" type="button" class="vp-btn" title="播放前數一小節預備拍 (C)" aria-pressed="false">🥁 預備拍</button>
+          </div>
+          <div id="practice-hand-group" class="practice-group practice-hand-group" role="group" aria-label="左右手跟練切換">
+            <button type="button" class="vp-btn active" data-hand="both" title="雙手播放（完整合成琴譜）">🎹 雙手</button>
+            <button type="button" class="vp-btn" data-hand="lh" title="只聽左手，靜音右手（自己練習右手）">🟣 只聽左手</button>
+            <button type="button" class="vp-btn" data-hand="rh" title="只聽右手，靜音左手（自己練習左手）">🔵 只聽右手</button>
           </div>
           <div class="practice-group practice-ab-group">
             <button id="practice-ab-a-btn" type="button" class="vp-btn" title="設循環起點 A ([)">A</button>
@@ -408,6 +413,7 @@
           <option value="1" selected>1.0x</option>
         </select>
         <button id="stand-focus-countin-btn" type="button" class="vp-btn" aria-pressed="false" title="預備拍">🥁</button>
+        <button id="stand-focus-hand-btn" type="button" class="vp-btn" title="切換雙手／只聽左手／只聽右手">🎹 雙手</button>
         <button id="stand-focus-ab-toggle-btn" type="button" class="vp-btn" disabled title="切換 A–B 循環">🔁</button>
         <select id="stand-section-select" class="compact-select" aria-label="段落跳轉">
           <option value="">段落跳轉…</option>
@@ -452,8 +458,8 @@
           <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
         </div>
         <div id="piano-controls" class="osmd-controls">
-          <span class="hand-legend"><span class="hand-dot hand-dot-lh"></span>左手</span>
-          <span class="hand-legend"><span class="hand-dot hand-dot-rh"></span>右手</span>
+          <span id="hand-legend-lh" class="hand-legend"><span class="hand-dot hand-dot-lh"></span><span class="hand-legend-label">左手</span></span>
+          <span id="hand-legend-rh" class="hand-legend"><span class="hand-dot hand-dot-rh"></span><span class="hand-legend-label">右手</span></span>
           <select id="piano-range-select" class="compact-select" title="鍵盤顯示範圍">
             <option value="auto" selected>鍵盤：自動範圍</option>
             <option value="88">鍵盤：88 鍵</option>
@@ -469,6 +475,11 @@
             <option value="note">琴鍵：英文 C-B</option>
             <option value="none">琴鍵：不顯示</option>
           </select>
+          <select id="piano-solfege-system-select" class="compact-select" title="簡譜唱名系統">
+            <option value="fixed" selected>簡譜：固定調 (C=1)</option>
+            <option value="movable">簡譜：首調 (1=主音)</option>
+          </select>
+          <span id="piano-solfege-key-badge" class="pill solfege-key-badge hidden"></span>
           <select id="ktv-font-size-select" class="compact-select" title="卡拉OK字幕大小">
             <option value="16">字幕：小</option>
             <option value="22" selected>字幕：中</option>
@@ -622,6 +633,7 @@
   <script src="/static/vendor/fflate.min.js"></script>
   <script src="/static/storage_adapter.js"></script>
   <script src="/static/piano_roll.js"></script>
+  <script src="/static/piano_sampler.js"></script>
   <script src="/static/lyrics_ui.js"></script>
   <script src="/static/practice_tools.js"></script>
   <script src="/static/app.js"></script>

@@ -44,7 +44,7 @@ sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from stage3_common import BP_CHOSEN_SET, LeadSheetError  # noqa: E402
 from stage3_pipeline import (  # noqa: E402
-    collect_inputs, output_is_ready, process_song)
+    collect_inputs, output_is_ready, process_song, sanitize_stage3_song_id)
 from stage3_separate import DEMUCS_DEFAULT_MODEL  # noqa: E402
 from stage3_selftest import run_self_test  # noqa: E402
 
@@ -100,9 +100,10 @@ def main(argv: list | None = None) -> int:
     failures: dict[str, str] = {}
     n_ok = 0
     for i, (song_id, jp, ap) in enumerate(picked, 1):
-        song_out = args.out_dir / song_id
-        if not args.force and output_is_ready(song_out):
-            print(f"[{i}/{len(picked)}] {song_id}:resume(輸出已存在且過 schema)→ 跳過")
+        safe_id = sanitize_stage3_song_id(song_id)
+        song_out = args.out_dir / safe_id
+        if not args.force and output_is_ready(song_out, bp_set=args.bp_params, key_override=args.key):
+            print(f"[{i}/{len(picked)}] {safe_id}:resume(輸出已存在且過 schema)→ 跳過")
             n_ok += 1
             continue
         print(f"[{i}/{len(picked)}] {song_id} …", end=" ", flush=True)

@@ -170,8 +170,8 @@ def quantize_notes(notes: list[RawNote], qg: QuantGrid) -> QuantResult:
         dropped = False
         while kept and kept[-1]["slot_off"] > w["slot_on"]:
             last = kept[-1]
-            if last["slot_off"] >= w["slot_off"]:
-                # w 被 last 包住(或同 span):留強者(amplitude 大;tie → 低音)
+            if last["slot_on"] == w["slot_on"] or last["slot_off"] >= w["slot_off"]:
+                # 同 onset 或 w 被 last 包住:留強者(amplitude 大;tie → 低音)
                 if (w["amplitude"] > last["amplitude"]
                         or (w["amplitude"] == last["amplitude"] and w["midi"] < last["midi"])):
                     res.replacements.append({"dropped_idx": last["idx"],
@@ -180,8 +180,8 @@ def quantize_notes(notes: list[RawNote], qg: QuantGrid) -> QuantResult:
                     kept.pop()
                 else:
                     res.replacements.append({"dropped_idx": w["idx"],
-                                             "kept_idx": last["idx"], "midi": w["midi"],
-                                             "reason": "被前 note 包住且較弱 → 剔除(單聲部)"})
+                                             "kept_idx": last["idx"], "midi": last["midi"],
+                                             "reason": "同/包含位置且較弱 → 剔除(單聲部)"})
                     dropped = True
                 break
             # w 延伸超過 last → 截斷 last 至 w.onset

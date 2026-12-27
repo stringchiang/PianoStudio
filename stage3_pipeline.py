@@ -80,6 +80,8 @@ def place_chords(chord_segments: list[dict], beats: list[float], qg: QuantGrid,
     respells: list[dict] = []
     snap_events: list[dict] = []
     n_rest = n_fallback = 0
+    origin_beat = min(range(len(beats)), key=lambda j: abs(beats[j] - qg.t0)) if beats else 0
+    seen_slots: dict[int, int] = {}
     for i, seg in enumerate(chord_segments):
         symbol = seg["chord"]
         parsed = parse_chord(symbol)
@@ -91,11 +93,13 @@ def place_chords(chord_segments: list[dict], beats: list[float], qg: QuantGrid,
                       None)
         snapped = False
         if anchor is None:
-            anchor = min(range(len(beats)), key=lambda j: abs(beats[j] - (s + e) / 2))
+            # Align with stage2 beat-index snap semantics (snap segment start to nearest beat)
+            anchor = min(range(len(beats)), key=lambda j: abs(beats[j] - s))
             snapped = True
             snap_events.append({"seg": i, "symbol": symbol, "anchor_beat": anchor,
-                                "reason": "段内無 beat → 就近吸附(沿 stage2 §5 慣例)"})
-        slot = int(round((beats[anchor] - qg.t0) / qg.slot_dur))
+                                "reason": "段内無 beat → 依段首就近吸附(沿 stage2 §5 慣例)"})
+        # Preserve stage2 beat-index grid semantics even on non-uniform beat arrays (H5)
+        slot = (anchor - origin_beat) * 4
         if slot < 0:
             snap_events.append({"seg": i, "symbol": symbol, "anchor_beat": anchor,
                                 "reason": "錨點早於網格 origin → clamp 至 slot 0"})
@@ -111,10 +115,19 @@ def place_chords(chord_segments: list[dict], beats: list[float], qg: QuantGrid,
             respells.append({"seg": i, "symbol": symbol,
                              "from": parsed.root_name, "to": new_root,
                              "key": f"{tonic} {mode}"})
-        placements.append(ChordPlacement(symbol=symbol, root_name=new_root,
-                                         kind=kind, slot=slot, source=source,
-                                         reason=reason, anchor_beat=anchor,
-                                         anchor_snapped=snapped))
+        cp = ChordPlacement(symbol=symbol, root_name=new_root,
+                            kind=kind, slot=slot, source=source,
+                            reason=reason, anchor_beat=anchor,
+                            anchor_snapped=snapped)
+        # Deduplicate overlapping chord placements snapped to the same slot (H4)
+        if slot in seen_slots:
+            prev_idx = seen_slots[slot]
+            snap_events.append({"seg": i, "symbol": symbol, "slot": slot,
+                                "reason": f"同 slot={slot} 重疊和弦合併（覆寫先前 {placements[prev_idx].symbol}）"})
+            placements[prev_idx] = cp
+        else:
+            seen_slots[slot] = len(placements)
+            placements.append(cp)
     return placements, respells, snap_events, n_rest, n_fallback
 
 
@@ -156,11 +169,25 @@ def check_violations(qres: QuantResult, qg: QuantGrid, n_measures: int,
         if per_note.get(i, 0) != q.dur_slots:
             v.append({"kind": "split_conservation", "idx": i,
                       "detail": f"fragment 總時值 {per_note.get(i, 0)} != {q.dur_slots}"})
+    chord_slots_seen: set[int] = set()
     for cp in placements:
         if cp.slot < 0 or cp.slot >= limit:
             v.append({"kind": "chord_out_of_range", "idx": -1,
                       "detail": f"{cp.symbol} slot={cp.slot} 超出 [0,{limit})"})
+        if cp.slot in chord_slots_seen:
+            v.append({"kind": "chord_overlap", "idx": -1,
+                      "detail": f"{cp.symbol} 與其他和弦重疊於 slot={cp.slot}"})
+        chord_slots_seen.add(cp.slot)
     return v
+
+
+def sanitize_stage3_song_id(raw_stem: str) -> str:
+    """Sanitize a filename stem so stage3 outputs can never escape out_dir."""
+    import re
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(raw_stem or "").strip())
+    s = re.sub(r"\.{2,}", "_", s)
+    s = re.sub(r"[\s_]+", "_", s).strip("._- ")
+    return s[:80] if s else "song"
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +243,7 @@ def build_from_artifacts(json_path: Path, audio_path: Path, out_dir: Path,
     # -- [S] Score + 匯出(§8.2;陷阱①⑧:永远显式 fp)------------------------------
     score = build_leadsheet_score(qres.fragments, qres.notes, placements, qg,
                                   tonic, mode, n_measures)
+    song_id = sanitize_stage3_song_id(json_path.stem)
     song_out = out_dir / song_id
     song_out.mkdir(parents=True, exist_ok=True)
     mid_path = song_out / f"{song_id}.leadsheet.mid"
@@ -531,11 +559,13 @@ def render_proofread(song_id: str, data: dict, grid, qg: QuantGrid,
 # ---------------------------------------------------------------------------
 # resume / 輸出就緒判断(§11;沿 stage2 output_is_ready 慣例)
 # ---------------------------------------------------------------------------
-def output_is_ready(song_out: Path) -> bool:
-    """resume 判断:核心產物齐 + leadsheet.json/melody.json 過 schema(§11)。
-
-    PDF:leadsheet.json 記 ok → 檔案必须存在;記 skipped → 不要求。
-    """
+def output_is_ready(
+    song_out: Path,
+    *,
+    bp_set: str | None = None,
+    key_override: str | None = None,
+) -> bool:
+    """resume 判断:核心產物齐 + leadsheet.json/melody.json 過 schema、零違規、roundtrip/pdf 成功且參數相符。"""
     song_id = song_out.name
     required = ["melody.json", "leadsheet.json", "proofread.md", "vocals.wav",
                 f"{song_id}.leadsheet.mid", f"{song_id}.leadsheet.musicxml"]
@@ -545,7 +575,7 @@ def output_is_ready(song_out: Path) -> bool:
     try:
         ls = json.loads((song_out / "leadsheet.json").read_text(encoding="utf-8"))
         ml = json.loads((song_out / "melody.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not (isinstance(ls, dict) and isinstance(ml, dict)):
         return False
@@ -553,9 +583,26 @@ def output_is_ready(song_out: Path) -> bool:
         return False
     if not all(k in ml for k in MELODY_REQUIRED_KEYS):
         return False
-    if ls.get("pdf", {}).get("ok") and \
-            not (song_out / f"{song_id}.leadsheet.pdf").is_file():
+    if not isinstance(ls.get("violations"), list) or len(ls["violations"]) > 0:
         return False
+    rt = ls.get("roundtrip")
+    if not isinstance(rt, dict):
+        return False
+    if not (isinstance(rt.get("midi"), dict) and rt["midi"].get("ok") is True):
+        return False
+    if not (isinstance(rt.get("musicxml"), dict) and rt["musicxml"].get("ok") is True):
+        return False
+    pdf = ls.get("pdf")
+    if not isinstance(pdf, dict) or not (pdf.get("ok") is True or bool(pdf.get("skipped"))):
+        return False
+    if pdf.get("ok") and not (song_out / f"{song_id}.leadsheet.pdf").is_file():
+        return False
+    if bp_set is not None and ml.get("bp_param_set") not in (None, bp_set):
+        return False
+    if key_override is not None:
+        key_blk = ls.get("key") if isinstance(ls.get("key"), dict) else {}
+        if key_blk.get("override_arg") != key_override:
+            return False
     return True
 
 

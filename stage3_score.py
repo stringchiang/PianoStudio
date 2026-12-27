@@ -194,7 +194,7 @@ def export_musescore_pdf(musicxml_path: Path, pdf_path: Path,
 # ---------------------------------------------------------------------------
 def _want_sets(fragments: list[SplitFragment], qnotes: list[QuantNote],
                slot_dur: float) -> tuple[Counter, set, float]:
-    want = Counter((qnotes[f.note_idx].midi, f.dur_slots) for f in fragments)
+    want = Counter((f.slot_on, qnotes[f.note_idx].midi, f.dur_slots) for f in fragments)
     pc_set = {qnotes[f.note_idx].midi % 12 for f in fragments}
     dur_total = sum(f.dur_slots * slot_dur for f in fragments)
     return want, pc_set, dur_total
@@ -202,19 +202,17 @@ def _want_sets(fragments: list[SplitFragment], qnotes: list[QuantNote],
 
 def roundtrip_midi(mid_path: Path, fragments: list[SplitFragment],
                    qnotes: list[QuantNote], slot_dur: float) -> dict:
-    """写出 .mid → pretty_midi 重讀 → note 數/pc 集合/時值總和 == 譜面片段?"""
+    """写出 .mid → pretty_midi 重讀 → (onset_slot, midi, dur_slots) / pc / 時值總和 == 譜面片段?"""
     import pretty_midi
     want, want_pc, want_dur = _want_sets(fragments, qnotes, slot_dur)
     pm = pretty_midi.PrettyMIDI(str(mid_path))
     got_notes = [nt for inst in pm.instruments for nt in inst.notes]
-    # pretty_midi 0.2.11 的 nt.start/end/pitch 可能是 numpy 標量 → 邊界一律
-    # 转 Python 型(JSON 序列化;合成 self-test 实測 np.bool_/np.float64 洩漏)
-    got = Counter((int(nt.pitch),
+    got = Counter((int(round(float(nt.start) / slot_dur)),
+                   int(nt.pitch),
                    int(round((float(nt.end) - float(nt.start)) / slot_dur)))
                   for nt in got_notes)
     got_pc = {int(nt.pitch) % 12 for nt in got_notes}
     got_dur = float(sum(float(nt.end) - float(nt.start) for nt in got_notes))
-    # MIDI tempo 標記為整數 μs/quarter → 秒長有 <1ms 級誤差;容差 = max(20ms, 0.1%)
     dur_ok = bool(abs(got_dur - want_dur) <= max(0.02, 0.001 * want_dur))
     n_ok = len(got_notes) == sum(want.values())
     ok = bool((got == want) and (got_pc == want_pc) and dur_ok and n_ok)
@@ -227,32 +225,27 @@ def roundtrip_midi(mid_path: Path, fragments: list[SplitFragment],
 
 def roundtrip_musicxml(xml_path: Path, fragments: list[SplitFragment],
                        qnotes: list[QuantNote]) -> dict:
-    """写出 .musicxml → music21 重解析 → (midi, quarterLength) multiset/pc/時值相等?
-
-    ChordSymbol 在重解析後会出现在 recurse().notes(實測)→ 以 Harmony 排除。
-    """
+    """写出 .musicxml → music21 重解析 → (onset_ql, midi, quarterLength) multiset/pc/時值相等?"""
     from music21 import converter, harmony  # type: ignore
-    want = Counter((qnotes[f.note_idx].midi, round(f.dur_slots / 4.0, 6))
+    want = Counter((round(f.slot_on / 4.0, 6), qnotes[f.note_idx].midi, round(f.dur_slots / 4.0, 6))
                    for f in fragments)
     want_pc = {qnotes[f.note_idx].midi % 12 for f in fragments}
     want_dur_ql = sum(f.dur_slots / 4.0 for f in fragments)
     s = converter.parse(str(xml_path))
-    # 非標準時值(如 1.25/2.5 QL)导出时拆成 tie 链(probe13 実據:5 note 元素/4 tie;
-    # 重讀不自动合并)→ stripTies 还原譜面意圖。只合并显式 tie 链、不碰無 tie
-    # 相鄰同音高音符(stripTies 文档:"Find all notes that are tied");跨線切割片段
-    # 無 tie、不受影響。实曲煙霧実據:合并前 1.25 QL 音符 13 支誤報 diff。
     s.stripTies(inPlace=True)
     got: Counter = Counter()
     for el in s.recurse().notes:
         if isinstance(el, harmony.Harmony):
             continue
+        onset_ql = round(float(el.getOffsetInHierarchy(s)), 6)
+        ql = round(float(el.quarterLength), 6)
         if getattr(el, "isChord", False):
             for p in el.pitches:
-                got[(p.midi, round(float(el.quarterLength), 6))] += 1
+                got[(onset_ql, p.midi, ql)] += 1
         else:
-            got[(el.pitch.midi, round(float(el.quarterLength), 6))] += 1
-    got_pc = {m % 12 for (m, _q) in got}
-    got_dur_ql = sum(ql for (_m, ql) in got.elements())
+            got[(onset_ql, el.pitch.midi, ql)] += 1
+    got_pc = {m % 12 for (_o, m, _q) in got}
+    got_dur_ql = sum(ql for (_o, _m, ql) in got.elements())
     n_got = sum(got.values())
     dur_ok = bool(abs(got_dur_ql - want_dur_ql) <= 1e-6)
     ok = bool((got == want) and (got_pc == want_pc) and dur_ok

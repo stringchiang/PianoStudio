@@ -263,6 +263,12 @@ def score_vocabulary(
         comparisons = compare(ref_labs, est_labs)
         comparisons = np.asarray(comparisons, dtype=float)
 
+    # Local contract (H-01): predicted 'X' against GT 'N' (or non-'X' GT) in root must be mismatch (0.0), not 1.0
+    if vocabulary == "root":
+        for i, (r_lab, e_lab) in enumerate(zip(ref_labs, est_labs)):
+            if e_lab == "X" and r_lab != "X" and comparisons[i] >= 0:
+                comparisons[i] = 0.0
+
     scorable_mask = comparisons >= 0
     scorable = float(durations[scorable_mask].sum())
     excluded = float(durations[~scorable_mask].sum())
@@ -482,9 +488,11 @@ def main(argv: list | None = None) -> int:
                 vocab = infer_vocabulary(gt_path)
                 results.append(evaluate_lab_file(gt_path, vocab, args.pred,
                                                  args.lenient_gt))
-                # root 分數:由 majmin.lab(缺時 majmin7.lab)計算,只算一次
+                # root 分數:每個 GT 所在目錄(曲目)由 majmin.lab(缺時 majmin7.lab)各計算一次
+                gt_parent = gt_path.resolve().parent
                 if vocab in ("majmin", "sevenths") and not any(
-                    r["vocabulary"] == "root" for r in results
+                    r["vocabulary"] == "root" and Path(r["gt"]).resolve().parent == gt_parent
+                    for r in results
                 ):
                     results.append(
                         evaluate_lab_file(gt_path, "root", args.pred, args.lenient_gt)

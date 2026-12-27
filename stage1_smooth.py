@@ -582,17 +582,20 @@ def run(args) -> int:
     if not song_ids:
         raise SmoothError(f"没有處理目标(baseline_dir={baseline_dir})")
 
-    # -- resume 掃描(雨臂分别判断;§8)--
+    # -- resume 掃描(兩臂分別判斷;§8)--
     todo: list = []
+    missing_inputs: list[str] = []
     for song_id in song_ids:
         audio = find_audio(audio_dir, song_id)
         baseline_path = find_baseline(baseline_dir, song_id)
         if audio is None:
             print(f"  [警告] {song_id}:音檔缺({audio_dir})——跳過", file=sys.stderr)
+            missing_inputs.append(f"{song_id}:missing_audio")
             continue
         if baseline_path is None:
             print(f"  [警告] {song_id}:baseline JSON 缺({baseline_dir})——跳過",
                   file=sys.stderr)
+            missing_inputs.append(f"{song_id}:missing_baseline")
             continue
         hmm_out = out_dir / f"{song_id}.json"
         snap_out = None if snap_out_dir is None else snap_out_dir / f"{song_id}.json"
@@ -604,7 +607,10 @@ def run(args) -> int:
             continue
         todo.append((song_id, audio, baseline_path))
     if not todo:
-        print("\n没有需要处理的曲(全部 resume 完成,或缺檔已於上方跳過)。")
+        if missing_inputs:
+            print(f"\n[錯誤] 缺少輸入檔導致無法處理({len(missing_inputs)} 項): {', '.join(missing_inputs[:5])}", file=sys.stderr)
+            return 1
+        print("\n没有需要处理的曲(全部 resume 完成)。")
         return 0
 
     print(f"\n待処理 {len(todo)} 首(共盤點 {len(song_ids)};"

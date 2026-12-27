@@ -273,6 +273,12 @@ def score_json_is_valid(path: Path) -> tuple:
     files = data.get("files") if isinstance(data, dict) else None
     if not isinstance(files, list) or not files:
         return True, False, "計分 JSON 無 files"
+    required_keys = {"vocabulary", "csr", "scorable_s", "excluded_s", "gt_duration_s"}
+    for idx, row in enumerate(files):
+        if not isinstance(row, dict) or not required_keys.issubset(row.keys()):
+            return True, False, f"計分 JSON 第 {idx} 列缺必要欄位"
+        if not isinstance(row.get("vocabulary"), str) or not row["vocabulary"]:
+            return True, False, f"計分 JSON 第 {idx} 列 vocabulary 無效"
     return True, True, f"{len(files)} 列"
 
 
@@ -465,14 +471,23 @@ def run(args) -> int:
     for pair in pairs:
         jp = find_json(json_dir, pair)
         json_ok = jp is not None and json_is_valid(jp)[1]
-        if json_ok and not args.force:
+        will_run_stage0 = not (json_ok and not args.force)
+        if not will_run_stage0:
             n_json_ok += 1
         else:
             # --force 連 stage0 一起重跑(昂貴;只改平移用 --shift-seconds,
             # 只重計分可刪 score-dir——stage0 JSON 不受平移/計分影響)
             need_stage0.append(pair)
         pp = pred_path(pred_dir, pair)
-        if not args.force and not stale and pp.is_file():
+        jp_mtime = jp.stat().st_mtime_ns if (jp is not None and jp.is_file()) else 0
+        pred_fresh = (
+            not will_run_stage0
+            and not args.force
+            and not stale
+            and pp.is_file()
+            and pp.stat().st_mtime_ns >= jp_mtime
+        )
+        if pred_fresh:
             n_pred_ok += 1
         else:
             need_convert.append(pair)
@@ -482,7 +497,13 @@ def run(args) -> int:
         else:
             need_stage_gt.append(pair)
         sp = score_path(score_dir, pair)
-        score_ok = (not args.force) and (not stale) and score_json_is_valid(sp)[1]
+        score_ok = (
+            pred_fresh
+            and not args.force
+            and not stale
+            and score_json_is_valid(sp)[1]
+            and sp.stat().st_mtime_ns >= pp.stat().st_mtime_ns
+        )
         if score_ok:
             n_score_ok += 1
         else:
@@ -526,15 +547,32 @@ def run(args) -> int:
         return 2 if problems else 0
 
     # -- Step 4:stage0 批次 --
+    failed: dict = {}  # song_id -> 原因
     if need_stage0:
         print(f"[4/6] stage0 分析:{len(need_stage0)} 首(單次批次呼叫,"
               f"模型只載入一次;output={json_dir})")
         json_dir.mkdir(parents=True, exist_ok=True)
+        prev_stats: dict[str, tuple[int, int]] = {}
+        if args.force:
+            for p in need_stage0:
+                old_jp = find_json(json_dir, p)
+                if old_jp is not None and old_jp.is_file():
+                    st = old_jp.stat()
+                    prev_stats[p.song_id] = (st.st_mtime_ns, st.st_size)
         cmd = build_stage0_cmd([p.audio for p in need_stage0], json_dir, args.device)
         r = subprocess.run(cmd)  # 继承 stdout/stderr:进度直接可见
         if r.returncode != 0:
             print(f"  [錯誤] stage0 exit={r.returncode};已完成的 JSON 会被下次 resume 识别",
                   file=sys.stderr)
+            if args.force:
+                for p in need_stage0:
+                    cur_jp = find_json(json_dir, p)
+                    if cur_jp is None or not cur_jp.is_file():
+                        failed[p.song_id] = f"stage0 --force 失敗(exit={r.returncode})"
+                    elif p.song_id in prev_stats:
+                        st = cur_jp.stat()
+                        if (st.st_mtime_ns, st.st_size) == prev_stats[p.song_id]:
+                            failed[p.song_id] = f"stage0 --force 失敗(exit={r.returncode})且未更新舊 JSON"
         still = [p for p in need_stage0 if find_json(json_dir, p) is None
                  or not json_is_valid(find_json(json_dir, p))[1]]
         if still:
@@ -544,8 +582,9 @@ def run(args) -> int:
         print("[4/6] stage0:無缺口(全部复用)")
 
     # 损坏 JSON 的曲(有檔但不可用)→ 记入失败,继续其他曲
-    failed: dict = {}  # song_id -> 原因
     for pair in pairs:
+        if pair.song_id in failed:
+            continue
         jp = find_json(json_dir, pair)
         if jp is None or not json_is_valid(jp)[1]:
             failed[pair.song_id] = f"stage0 JSON 缺失/损坏({jp})"

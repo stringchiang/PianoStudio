@@ -78,7 +78,7 @@ def parse_chord(symbol: str) -> tuple[int, list[int]] | None:
 
     回傳 None 代表無和弦;未知性質不报错,用 fallback 並由呼叫端記錄警告。
     """
-    if symbol == "N" or not symbol:
+    if symbol in ("N", "X") or not symbol:
         return None
     root_s, _, qual = symbol.partition(":")
     root_pc = ROOTS.get(root_s)

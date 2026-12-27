@@ -217,6 +217,10 @@ def main(argv: list[str] | None = None) -> int:
     file2beats = load_beat_this(device, args.checkpoint)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    stem_counts: dict[str, int] = {}
+    for ap in args.audio:
+        stem_counts[ap.stem] = stem_counts.get(ap.stem, 0) + 1
+    seen_stems: dict[str, int] = {}
     for audio_path in args.audio:
         result = analyze_one(audio_path, btc, file2beats)
         result["meta"] = {
@@ -224,7 +228,13 @@ def main(argv: list[str] | None = None) -> int:
             "beat_this_checkpoint": args.checkpoint,
             "device": device,
         }
-        out_path = args.output_dir / f"{audio_path.stem}.json"
+        if stem_counts.get(audio_path.stem, 0) > 1:
+            idx = seen_stems.get(audio_path.stem, 0) + 1
+            seen_stems[audio_path.stem] = idx
+            out_name = f"{audio_path.parent.name}__{audio_path.stem}_{idx}.json"
+        else:
+            out_name = f"{audio_path.stem}.json"
+        out_path = args.output_dir / out_name
         out_path.write_text(
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
         )

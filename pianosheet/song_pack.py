@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 from typing import Callable
 import zipfile
 
@@ -645,4 +646,254 @@ def export_song_pack(
         "schema_version": SCHEMA_VERSION,
         "app_version": APP_VERSION,
         "exported_at": exported_at,
+    }
+
+
+BUNDLE_SCHEMA_VERSION = 1
+MAX_BUNDLE_SONGS = 50
+MAX_BUNDLE_BYTES = int(3.5 * 1024 * 1024 * 1024)
+DEFAULT_PREWARM_OPTIONS: dict[str, bool] = {
+    "accomp_novice": True,
+    "accomp_beginner": True,
+    "solo_simplified": False,
+    "white_key": False,
+    "lyrics_pdf": True,
+}
+
+
+def normalize_prewarm_options(raw: dict | None) -> dict[str, bool]:
+    out = dict(DEFAULT_PREWARM_OPTIONS)
+    if isinstance(raw, dict):
+        for key in DEFAULT_PREWARM_OPTIONS:
+            if key in raw:
+                out[key] = bool(raw[key])
+    return out
+
+
+def resolve_prewarm_targets(
+    song_id: str, results_root: Path, options: dict | None = None
+) -> list[tuple[str, str, bool]]:
+    opts = normalize_prewarm_options(options)
+
+    from pianosheet.simplify import resolve_song_sources
+
+    srcs = resolve_song_sources(song_id, results_root)
+    has_raw_mid = srcs.get("raw_transkun_mid") is not None
+    has_ss2 = srcs.get("ss2_dir") is not None
+
+    targets: list[tuple[str, str, bool]] = []
+    seen: set[tuple[str, str, bool]] = set()
+
+    def add(profile: str, key_mode: str, fingering: bool) -> None:
+        target = (profile, key_mode, fingering)
+        if target not in seen:
+            seen.add(target)
+            targets.append(target)
+
+    if has_raw_mid:
+        if opts["white_key"]:
+            add("original", "c_am", False)
+
+        if opts["accomp_novice"]:
+            add("accomp_novice", "original", True)
+            if opts["white_key"]:
+                add("accomp_novice", "c_am", True)
+
+        if opts["accomp_beginner"]:
+            add("accomp_beginner", "original", True)
+            if opts["white_key"]:
+                add("accomp_beginner", "c_am", True)
+
+        if opts["solo_simplified"]:
+            add("solo_novice", "original", True)
+            add("solo_beginner", "original", True)
+            if opts["white_key"]:
+                add("solo_novice", "c_am", True)
+                add("solo_beginner", "c_am", True)
+
+    elif has_ss2:
+        if opts["solo_simplified"] or opts["accomp_novice"]:
+            add("solo_novice", "original", True)
+            if opts["white_key"]:
+                add("solo_novice", "c_am", True)
+
+        if opts["solo_simplified"] or opts["accomp_beginner"]:
+            add("solo_beginner", "original", True)
+            if opts["white_key"]:
+                add("solo_beginner", "c_am", True)
+
+    return targets
+
+
+def prewarm_and_pack_song(
+    song_id: str,
+    results_root: Path,
+    options: dict | None = None,
+    *,
+    run_variant_fn: Callable | None = None,
+    render_lyrics_pdf_fn: Callable | None = None,
+    pack_exporter: Callable | None = None,
+    variant_lock: threading.Lock | None = None,
+    audio_bitrate: str = "160k",
+    log_cb: Callable[[str], None] | None = None,
+) -> dict:
+    from contextlib import nullcontext
+
+    from pianosheet.score_assets import get_song_op_lock
+    from pianosheet.simplify import make_variant_key
+
+    _validate_song_id(song_id)
+    opts = normalize_prewarm_options(options)
+
+    with get_song_op_lock(song_id):
+        targets = resolve_prewarm_targets(song_id, results_root, opts)
+
+        for profile, key_mode, fingering in targets:
+            vkey = make_variant_key(profile, key_mode, fingering)
+            variant_dir = results_root / "v2-variants" / song_id / vkey
+            report_path = variant_dir / "report.json"
+            musicxml_path = variant_dir / f"{song_id}.piano.musicxml"
+
+            if not (report_path.is_file() and musicxml_path.is_file()):
+                if run_variant_fn is not None:
+                    if log_cb is not None:
+                        log_cb(f"正在預熱 {song_id}：{vkey}")
+
+                    lock_context = variant_lock if variant_lock is not None else nullcontext()
+                    with lock_context:
+                        run_variant_fn(song_id, profile, key_mode, fingering, force=False)
+
+        if opts["lyrics_pdf"] and render_lyrics_pdf_fn is not None:
+            lyr_data, lyr_rev = _safe_lyrics_revision(song_id, results_root)
+
+            if lyr_data is not None and lyr_rev is not None:
+                pdf_cache_dir = results_root / "v2-lyrics" / song_id / "pdf_cache"
+                candidates: list[tuple[str, str | None, str]] = []
+
+                if (results_root / "v2-track-a" / song_id / f"{song_id}.piano.musicxml").is_file():
+                    candidates.append(("a_piano", None, "a_piano"))
+                if (results_root / "v2-track-b" / song_id / f"{song_id}.piano.musicxml").is_file():
+                    candidates.append(("b_piano", None, "b_piano"))
+                if (results_root / "v2-track-b" / song_id / f"{song_id}.leadsheet.musicxml").is_file():
+                    candidates.append(("b_leadsheet", None, "b_leadsheet"))
+
+                variants_root = results_root / "v2-variants" / song_id
+                if variants_root.is_dir():
+                    for vdir in sorted(variants_root.iterdir()):
+                        if not vdir.is_dir():
+                            continue
+                        if (vdir / f"{song_id}.piano.musicxml").is_file():
+                            candidates.append(("variant", vdir.name, f"variant_{vdir.name}"))
+
+                for target, variant_key, prefix in candidates:
+                    expected_pdf = pdf_cache_dir / f"{prefix}_r{lyr_rev}_l1.pdf"
+                    if not (expected_pdf.is_file() and expected_pdf.stat().st_size > 0):
+                        if log_cb is not None:
+                            log_cb(f"正在產生歌詞 PDF：{song_id} / {prefix}")
+                        render_lyrics_pdf_fn(song_id, target, variant_key, results_root)
+
+        return (pack_exporter or export_song_pack)(
+            song_id,
+            results_root,
+            audio_bitrate=audio_bitrate,
+            log_cb=log_cb,
+        )
+
+
+def build_song_bundle(
+    song_entries: list[dict],
+    out_zip_path: Path,
+    *,
+    max_songs: int = MAX_BUNDLE_SONGS,
+    max_bytes: int = MAX_BUNDLE_BYTES,
+) -> dict:
+    if len(song_entries) < 2:
+        raise PianoSheetError("合輯至少需要 2 首曲目")
+    if len(song_entries) > max_songs:
+        raise PianoSheetError(f"單次合輯最多支援 {max_songs} 首曲目，請分批傳送")
+
+    seen_song_ids: set[str] = set()
+    validated_entries: list[tuple[str, str, Path, int, str]] = []
+
+    for entry in song_entries:
+        try:
+            song_id = entry["song_id"]
+            title = entry["title"]
+            zip_path = Path(entry["zip_path"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PianoSheetError("合輯曲目資訊不完整或格式錯誤") from exc
+
+        _validate_song_id(song_id)
+
+        if not isinstance(title, str):
+            raise PianoSheetError("合輯曲目標題必須為字串")
+        if song_id in seen_song_ids:
+            raise PianoSheetError(f"合輯包含重複曲目：{song_id}")
+        if not zip_path.is_file():
+            raise PianoSheetError(f"曲目封包檔案不存在：{zip_path}")
+
+        seen_song_ids.add(song_id)
+        size = int(zip_path.stat().st_size)
+        arcname = f"packs/{song_id}.pianosheet.zip"
+        validated_entries.append((song_id, title, zip_path, size, arcname))
+
+    total_size = sum(item[3] for item in validated_entries) + 64 * 1024
+    if total_size >= max_bytes:
+        raise PianoSheetError("合輯總大小超過 3.5 GiB 上限，請分批傳送")
+
+    out_zip_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_zip_path.with_name(f".{out_zip_path.name}.tmp")
+
+    songs_manifest = [
+        {
+            "song_id": song_id,
+            "title": title,
+            "arcname": arcname,
+            "size_bytes": size,
+        }
+        for song_id, title, _zip_path, size, arcname in validated_entries
+    ]
+    manifest = {
+        "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
+        "kind": "pianosheet_bundle",
+        "app_version": APP_VERSION,
+        "exported_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "song_count": len(songs_manifest),
+        "songs": songs_manifest,
+    }
+
+    try:
+        with zipfile.ZipFile(
+            tmp_path,
+            "w",
+            compression=zipfile.ZIP_STORED,
+            allowZip64=False,
+        ) as bundle_zip:
+            bundle_zip.writestr(
+                "bundle_manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+                compress_type=zipfile.ZIP_STORED,
+            )
+
+            for _song_id, _title, zip_path, _size, arcname in validated_entries:
+                bundle_zip.write(
+                    zip_path,
+                    arcname=arcname,
+                    compress_type=zipfile.ZIP_STORED,
+                )
+
+        os.replace(tmp_path, out_zip_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    return {
+        "zip_path": str(out_zip_path),
+        "song_count": len(songs_manifest),
+        "size_bytes": int(out_zip_path.stat().st_size),
+        "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
+        "songs": songs_manifest,
     }

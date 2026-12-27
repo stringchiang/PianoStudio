@@ -668,6 +668,85 @@ def _default_pipeline_runner(job: dict, results_root: Path, log_cb: Callable[[st
                     pass
 
 
+def render_cached_lyrics_pdf(
+    song_id: str,
+    target: str,
+    variant_key: str | None,
+    results_root: Path,
+    *,
+    lyrics_data: dict | None = None,
+    pdf_renderer: Callable | None = None,
+    xml_path: Path | None = None,
+    view_kind: str | None = None,
+    sync_map: dict | None = None,
+    solo_source: str | None = None,
+    cache_prefix: str | None = None,
+    cache_filename: str | None = None,
+    revision: int | None = None,
+) -> Path:
+    """Render and atomically cache a lyrics-injected PDF for a song score view."""
+    from pianosheet.lyrics_align import load_lyrics
+    from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
+
+    if lyrics_data is None:
+        lyrics_data = load_lyrics(song_id, results_root)
+    if not lyrics_data:
+        raise ValueError(f"找不到 {song_id} 的歌詞快照資料")
+
+    if xml_path is None or view_kind is None or cache_prefix is None:
+        resolved = _resolve_lyrics_pdf_target(song_id, target, variant_key, results_root)
+        if resolved is None:
+            raise FileNotFoundError(f"找不到 {song_id} ({target}) 對應的 MusicXML 樂譜檔案")
+        xml_path, view_kind, sync_map, solo_source, cache_prefix = resolved
+
+    rev = int(revision if revision is not None else (lyrics_data.get("revision") or 1))
+    fname = cache_filename or f"{cache_prefix}_r{rev}_l1.pdf"
+    pdf_cache_dir = results_root / "v2-lyrics" / song_id / "pdf_cache"
+    pdf_cache_dir.mkdir(parents=True, exist_ok=True)
+    final_pdf = pdf_cache_dir / fname
+    if final_pdf.is_file() and final_pdf.stat().st_size > 0:
+        return final_pdf
+
+    xml_bytes = Path(xml_path).read_bytes()
+    injected = inject_lyrics_into_musicxml(
+        xml_bytes,
+        lyrics_data,
+        view_kind,
+        sync_map=sync_map,
+        solo_source=solo_source,
+    )
+    tmp_pdf = pdf_cache_dir / f".{fname}.{uuid.uuid4().hex[:8]}.tmp.pdf"
+    moved = False
+
+    if pdf_renderer is None:
+        from pianosheet.audio_render import render_pdf
+
+        pdf_renderer = render_pdf
+
+    style_p = LYRICS_CJK_STYLE_PATH if LYRICS_CJK_STYLE_PATH.is_file() else None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_xml = Path(td) / f"{song_id}.lyrics.musicxml"
+            tmp_xml.write_bytes(injected)
+            res = pdf_renderer(tmp_xml, tmp_pdf, timeout_s=300, style_path=style_p)
+        if isinstance(res, dict) and res.get("ok") is False:
+            raise RuntimeError(f"PDF 匯出失敗：{res.get('error') or res}")
+        if isinstance(res, dict) and res.get("skipped"):
+            raise RuntimeError(f"PDF 匯出已跳過：{res['skipped']}")
+        if not tmp_pdf.is_file():
+            raise RuntimeError("PDF 匯出失敗：未產生檔案")
+        os.replace(tmp_pdf, final_pdf)
+        moved = True
+    finally:
+        if not moved and tmp_pdf.exists():
+            try:
+                tmp_pdf.unlink()
+            except OSError:
+                pass
+    _prune_old_lyrics_pdfs(pdf_cache_dir, cache_prefix, rev)
+    return final_pdf
+
+
 class JobManager:
     """Thread-safe single-worker FIFO queue protecting RTX 5070 Ti VRAM from parallel jobs."""
 
@@ -960,53 +1039,22 @@ class JobManager:
                         f"歌詞對齊完成：rev={doc.get('revision')} · {len(doc.get('syllables') or [])} syllables",
                     )
                 elif job.get("source_type") == "lyrics_pdf":
-                    from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
-
                     self._log(job_id, f"匯出含歌詞 PDF（{job['cache_filename']}）...")
-                    lyrics_data = job.get("lyrics_data")
-                    if not lyrics_data:
-                        raise ValueError(f"找不到 {job['song_id']} 的歌詞快照資料")
-                    xml_bytes = Path(job["xml_path"]).read_bytes()
-                    injected = inject_lyrics_into_musicxml(
-                        xml_bytes,
-                        lyrics_data,
-                        job["view_kind"],
+                    final_pdf = render_cached_lyrics_pdf(
+                        job["song_id"],
+                        job.get("target") or "",
+                        job.get("variant_key"),
+                        self.results_root,
+                        lyrics_data=job.get("lyrics_data"),
+                        pdf_renderer=self.lyrics_pdf_renderer,
+                        xml_path=Path(job["xml_path"]),
+                        view_kind=job["view_kind"],
                         sync_map=job.get("sync_map"),
                         solo_source=job.get("solo_source"),
+                        cache_prefix=job["cache_prefix"],
+                        cache_filename=job["cache_filename"],
+                        revision=int(job.get("revision") or 1),
                     )
-                    pdf_cache_dir = self.results_root / "v2-lyrics" / job["song_id"] / "pdf_cache"
-                    pdf_cache_dir.mkdir(parents=True, exist_ok=True)
-                    final_pdf = pdf_cache_dir / job["cache_filename"]
-                    tmp_pdf = pdf_cache_dir / f".{job['cache_filename']}.{job_id}.tmp.pdf"
-                    moved = False
-
-                    pdf_renderer = self.lyrics_pdf_renderer
-                    if pdf_renderer is None:
-                        from pianosheet.audio_render import render_pdf
-
-                        pdf_renderer = render_pdf
-
-                    style_p = LYRICS_CJK_STYLE_PATH if LYRICS_CJK_STYLE_PATH.is_file() else None
-                    try:
-                        with tempfile.TemporaryDirectory() as td:
-                            tmp_xml = Path(td) / f"{job['song_id']}.lyrics.musicxml"
-                            tmp_xml.write_bytes(injected)
-                            res = pdf_renderer(tmp_xml, tmp_pdf, timeout_s=300, style_path=style_p)
-                        if isinstance(res, dict) and res.get("ok") is False:
-                            raise RuntimeError(f"PDF 匯出失敗：{res.get('error') or res}")
-                        if isinstance(res, dict) and res.get("skipped"):
-                            raise RuntimeError(f"PDF 匯出已跳過：{res['skipped']}")
-                        if not tmp_pdf.is_file():
-                            raise RuntimeError("PDF 匯出失敗：未產生檔案")
-                        os.replace(tmp_pdf, final_pdf)
-                        moved = True
-                    finally:
-                        if not moved and tmp_pdf.exists():
-                            try:
-                                tmp_pdf.unlink()
-                            except OSError:
-                                pass
-                    _prune_old_lyrics_pdfs(pdf_cache_dir, job["cache_prefix"], int(job.get("revision") or 1))
                     self._log(job_id, f"含歌詞 PDF 匯出完成：{final_pdf.name}")
                 elif job.get("source_type") == "stems":
                     self._log(job_id, f"抽取練習分軌（模式={job['sep_mode']}，產生去鋼琴／純人聲／去人聲 MP3）...")

@@ -636,6 +636,162 @@ class SongPackTests(unittest.TestCase):
             fp2, _ = compute_pack_fingerprint("rename_fp_song", root)
             self.assertNotEqual(fp1, fp2)
 
+    def test_resolve_prewarm_targets_dual_and_track_b_fallback(self) -> None:
+        from pianosheet.song_pack import DEFAULT_PREWARM_OPTIONS, resolve_prewarm_targets
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Case 1: Dual track WITH raw_transkun.mid
+            ta_dir = root / "v2-track-a" / "dual_song"
+            tb_ss2 = root / "v2-track-b" / "dual_song" / "ss2"
+            ta_dir.mkdir(parents=True, exist_ok=True)
+            tb_ss2.mkdir(parents=True, exist_ok=True)
+            (ta_dir / "report.json").write_text(json.dumps({"song_id": "dual_song"}), encoding="utf-8")
+            (ta_dir / "raw_transkun.mid").write_bytes(b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60")
+            (tb_ss2 / "events.json").write_text("{}", encoding="utf-8")
+            (tb_ss2 / "playback.json").write_text("{}", encoding="utf-8")
+
+            targets_default = resolve_prewarm_targets("dual_song", root, DEFAULT_PREWARM_OPTIONS)
+            self.assertEqual(
+                targets_default,
+                [
+                    ("accomp_novice", "original", True),
+                    ("accomp_beginner", "original", True),
+                ],
+            )
+            targets_wk = resolve_prewarm_targets(
+                "dual_song", root, {**DEFAULT_PREWARM_OPTIONS, "white_key": True}
+            )
+            self.assertIn(("original", "c_am", False), targets_wk)
+            self.assertIn(("accomp_novice", "c_am", True), targets_wk)
+            self.assertIn(("accomp_beginner", "c_am", True), targets_wk)
+
+            # Case 2: Track A report exists, NO raw_transkun.mid, Track B ss2 exists -> fallback to solo_novice/solo_beginner
+            ta_no_raw = root / "v2-track-a" / "tb_only_song"
+            tb_only_ss2 = root / "v2-track-b" / "tb_only_song" / "ss2"
+            ta_no_raw.mkdir(parents=True, exist_ok=True)
+            tb_only_ss2.mkdir(parents=True, exist_ok=True)
+            (ta_no_raw / "report.json").write_text(json.dumps({"song_id": "tb_only_song"}), encoding="utf-8")
+            (tb_only_ss2 / "events.json").write_text("{}", encoding="utf-8")
+            (tb_only_ss2 / "playback.json").write_text("{}", encoding="utf-8")
+
+            targets_fb = resolve_prewarm_targets("tb_only_song", root, DEFAULT_PREWARM_OPTIONS)
+            self.assertEqual(
+                targets_fb,
+                [
+                    ("solo_novice", "original", True),
+                    ("solo_beginner", "original", True),
+                ],
+            )
+
+    def test_prewarm_and_pack_song_calls_variant_and_lyrics_pdf(self) -> None:
+        from pianosheet.song_pack import prewarm_and_pack_song
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "pw_song", include_variants=False, include_lyrics=True, lyrics_revision=1)
+            (root / "v2-track-a" / "pw_song" / "raw_transkun.mid").write_bytes(b"MThd")
+            # Remove pre-created lyrics pdf cache so pre-warmer must generate them
+            pdf_cache = root / "v2-lyrics" / "pw_song" / "pdf_cache"
+            if pdf_cache.is_dir():
+                for p in pdf_cache.glob("*.pdf"):
+                    p.unlink()
+
+            var_calls: list[tuple[str, str, str, bool]] = []
+            pdf_calls: list[tuple[str, str, str | None]] = []
+
+            def fake_run_variant(song_id, profile, key_mode, fingering, force=False):
+                var_calls.append((song_id, profile, key_mode, bool(fingering)))
+                vkey = f"{profile}__{key_mode}__{'f1' if fingering else 'f0'}"
+                vdir = root / "v2-variants" / song_id / vkey
+                vdir.mkdir(parents=True, exist_ok=True)
+                (vdir / "report.json").write_text(
+                    json.dumps({"song_id": song_id, "profile": profile, "key_mode": key_mode, "fingering": fingering}),
+                    encoding="utf-8",
+                )
+                (vdir / f"{song_id}.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
+                (vdir / f"{song_id}.piano.pdf").write_bytes(b"%PDF-1.4 var")
+
+            def fake_render_lyrics_pdf(song_id, target, variant_key, results_root):
+                pdf_calls.append((song_id, target, variant_key))
+                cdir = results_root / "v2-lyrics" / song_id / "pdf_cache"
+                cdir.mkdir(parents=True, exist_ok=True)
+                prefix = f"variant_{variant_key}" if target == "variant" and variant_key else target
+                out = cdir / f"{prefix}_r1_l1.pdf"
+                out.write_bytes(b"%PDF-1.4 lyrics")
+                return out
+
+            res = prewarm_and_pack_song(
+                "pw_song",
+                root,
+                {"accomp_novice": True, "accomp_beginner": False, "solo_simplified": False, "white_key": False, "lyrics_pdf": True},
+                run_variant_fn=fake_run_variant,
+                render_lyrics_pdf_fn=fake_render_lyrics_pdf,
+            )
+            self.assertEqual(var_calls, [("pw_song", "accomp_novice", "original", True)])
+            self.assertTrue(len(pdf_calls) >= 3, f"Expected lyrics PDFs generated, got {pdf_calls}")
+            self.assertTrue(Path(res["zip_path"]).is_file())
+
+    def test_build_song_bundle_zip_stored_32bit(self) -> None:
+        from pianosheet.song_pack import BUNDLE_SCHEMA_VERSION, build_song_bundle, export_song_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "s1", include_track_b=False, include_variants=False, include_stems=False, include_lyrics=False)
+            _create_full_song_fixture(root, "s2", include_track_b=False, include_variants=False, include_stems=False, include_lyrics=False)
+            r1 = export_song_pack("s1", root)
+            r2 = export_song_pack("s2", root)
+            p1, p2 = Path(r1["zip_path"]), Path(r2["zip_path"])
+
+            out_bundle = root / "v2-packs" / "_bundles" / "test_bundle.pianosheet.zip"
+            info = build_song_bundle(
+                [
+                    {"song_id": "s1", "title": "Song One", "zip_path": p1},
+                    {"song_id": "s2", "title": "Song Two", "zip_path": p2},
+                ],
+                out_bundle,
+            )
+            self.assertTrue(out_bundle.is_file())
+            self.assertEqual(info["song_count"], 2)
+
+            with zipfile.ZipFile(out_bundle, "r") as zf:
+                mi = zf.getinfo("bundle_manifest.json")
+                self.assertEqual(mi.compress_type, zipfile.ZIP_STORED)
+                manifest = json.loads(zf.read("bundle_manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["bundle_schema_version"], BUNDLE_SCHEMA_VERSION)
+                self.assertEqual(manifest["kind"], "pianosheet_bundle")
+                self.assertEqual(manifest["song_count"], 2)
+                self.assertEqual(len(manifest["songs"]), 2)
+                for entry, orig_p in zip(manifest["songs"], (p1, p2)):
+                    zi = zf.getinfo(entry["arcname"])
+                    self.assertEqual(zi.compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual(entry["size_bytes"], orig_p.stat().st_size)
+                    self.assertEqual(zi.file_size, orig_p.stat().st_size)
+                    self.assertEqual(zi.compress_size, orig_p.stat().st_size)
+
+    def test_build_song_bundle_limits(self) -> None:
+        from pianosheet.song_pack import build_song_bundle
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dummy = root / "d.pianosheet.zip"
+            dummy.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            out_bundle = root / "out.zip"
+            # 51 songs exceeds MAX_BUNDLE_SONGS (50)
+            too_many = [{"song_id": f"s{i}", "title": f"S{i}", "zip_path": dummy} for i in range(51)]
+            with self.assertRaises(PianoSheetError):
+                build_song_bundle(too_many, out_bundle)
+            # Exceeds max_bytes
+            with self.assertRaises(PianoSheetError):
+                build_song_bundle(
+                    [
+                        {"song_id": "s1", "title": "S1", "zip_path": dummy},
+                        {"song_id": "s2", "title": "S2", "zip_path": dummy},
+                    ],
+                    out_bundle,
+                    max_bytes=10,
+                )
+
 
 def run_self_test() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SongPackTests)

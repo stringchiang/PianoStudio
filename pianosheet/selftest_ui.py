@@ -1746,6 +1746,21 @@ def _test_21_practice_tools_wiring() -> str:
             for marker in ("stand-focus-mode", "#stand-focus-bar", ".practice-ab-overlay", "pointer-events: none"):
                 assert marker in css, f"style.css missing practice selector: {marker}"
             assert "/static/" not in css, "Forbidden '/static/' literal in style.css"
+
+            app_js = c.get("/static/app.js").data.decode("utf-8")
+            for marker in (
+                "getActivePlaybackState",
+                "prepareActiveTransportForCountIn",
+                "requestPlay",
+                "RenderMultipleRestMeasures",
+                "AutoGenerateMultipleRestMeasuresFromRestMeasures",
+                "initPracticeController",
+                "isWrapInProgress",
+                "notifyExternalSeek",
+                "isAutoScrollSuppressed",
+            ):
+                assert marker in app_js, f"app.js missing practice bridge marker: {marker}"
+            assert "/static/" not in app_js, "Forbidden '/static/' literal in app.js"
         finally:
             if hasattr(app, "close_lan_share"):
                 app.close_lan_share()

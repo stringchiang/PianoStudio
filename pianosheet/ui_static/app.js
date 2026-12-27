@@ -140,6 +140,7 @@
   const stageSplitter = document.getElementById("stage-splitter");
   const pianoRollCanvas = document.getElementById("piano-roll-canvas");
   const osmdWrap = document.getElementById("osmd-wrap");
+  const osmdStageInner = document.getElementById("osmd-stage-inner");
   const osmdStatus = document.getElementById("osmd-status");
   const osmdContainer = document.getElementById("osmd-container");
   const pdfWrap = document.getElementById("pdf-wrap");
@@ -496,6 +497,7 @@
     }
   }
   function hydrateSongPrefs(song) {
+    practiceCtrl?.onScoreReset?.();
     hydratedSongId = song ? song.song_id : null;
     activeProfile = "original";
     activeKeyMode = "original";
@@ -1214,6 +1216,7 @@
   }
   function scrollCursorIntoView() {
     if (!autoScrollCheck.checked || !osmd?.cursor?.cursorElement) return;
+    if (practiceCtrl?.isAutoScrollSuppressed?.()) return;
     const cRect = osmd.cursor.cursorElement.getBoundingClientRect();
     const wRect = osmdWrap.getBoundingClientRect();
     if (cRect.height === 0 && cRect.width === 0) return;
@@ -1354,7 +1357,7 @@
     pianoWa.bufferUrl = "";
     pianoWa.duration = 0;
   }
-  async function startPianoWaPlayback(url, offsetSec, rate) {
+  async function startPianoWaPlayback(url, offsetSec, rate, startAtCtxTime = null) {
     if (!url) return;
     stopPianoWa(false);
     const seq = pianoWa.seq;
@@ -1384,7 +1387,10 @@
       const dur = pianoWa.duration || buf.duration || 0;
       const off = Math.max(0, Math.min(Math.max(0, dur - 0.05), offsetSec || 0));
       const effRate = rate || 1.0;
-      const t0 = ctx.currentTime + 0.02;
+      const t0 =
+        typeof startAtCtxTime === "number" && startAtCtxTime > ctx.currentTime + 0.005
+          ? startAtCtxTime
+          : ctx.currentTime + 0.02;
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = effRate;
@@ -1407,19 +1413,87 @@
       }
     }
   }
-  function getActiveTimeAndMode() {
+  let playRequestGen = 0;
+  let practiceCtrl = null;
+  function getActivePlaybackState() {
     if (activeAudioMode === "compare" && !audioCompare.paused) {
-      return { t: audioCompare.currentTime || 0, mode: "compare", playing: true };
+      return { t: audioCompare.currentTime || 0, mode: "compare", path: "compare_html", playing: true };
     }
     if (transportSource === "stems") {
-      return { t: getStemCurrentTime(), mode: "compare", playing: stemPlaying };
+      const path = stemMediaActive ? "stems_media" : "stems_wa";
+      return { t: getStemCurrentTime(), mode: "compare", path, playing: stemPlaying };
     }
     if (pianoWa.playing || pianoWa.useFallback) {
-      return { t: getPianoWaCurrentTime(), mode: "piano", playing: pianoWa.playing };
+      return { t: getPianoWaCurrentTime(), mode: "piano", path: "piano_wa", playing: pianoWa.playing };
     }
-    return { t: audioPiano.currentTime || 0, mode: "piano", playing: !audioPiano.paused };
+    return { t: audioPiano.currentTime || 0, mode: "piano", path: "piano_html", playing: !audioPiano.paused };
+  }
+  function getActiveTimeAndMode() {
+    const st = getActivePlaybackState();
+    return { t: st.t, mode: st.mode, playing: st.playing };
+  }
+  async function prepareActiveTransportForCountIn() {
+    const song = getActiveSong();
+    if (!song) return false;
+    const reqGen = ++playRequestGen;
+    if (transportSource === "stems" && song.stems) {
+      const bufs = await ensureStemBuffers(song);
+      if (reqGen !== playRequestGen) return false;
+      if (!bufs) return false;
+      const spd = getSpeed();
+      if (Math.abs(spd - 1.0) >= 0.001 && !stemMediaFallback) {
+        try {
+          await ensureStemMediaNodes(bufs);
+        } catch (_) {
+          // Will gracefully fall back to BufferSource inside startStemPlayback
+        }
+        if (reqGen !== playRequestGen) return false;
+      }
+      return true;
+    }
+    if (audioPiano.dataset.src && (pianoWa.useFallback || audioPiano.error)) {
+      const ctx = audioCtx;
+      if (!ctx) return false;
+      if (pianoWa.bufferUrl !== audioPiano.dataset.src || !pianoWa.buffer) {
+        try {
+          const resp = await fetch(audioPiano.dataset.src);
+          if (!resp.ok) return false;
+          const arr = await resp.arrayBuffer();
+          if (reqGen !== playRequestGen) return false;
+          const buf = await ctx.decodeAudioData(arr);
+          if (reqGen !== playRequestGen) return false;
+          pianoWa.buffer = buf;
+          pianoWa.bufferUrl = audioPiano.dataset.src;
+          pianoWa.duration = buf.duration || 0;
+        } catch (_) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return Boolean(audioPiano.dataset.src);
+  }
+  async function requestPlay() {
+    unlockAudioContextSync();
+    const song = getActiveSong();
+    if (!song) return;
+    if (practiceCtrl?.isCountInActive?.()) return;
+    const reqGen = ++playRequestGen;
+    const st = getActivePlaybackState();
+    if (st.path === "compare_html" || !practiceCtrl) {
+      await playActiveTransport();
+      return;
+    }
+    const prepared = await prepareActiveTransportForCountIn();
+    if (reqGen !== playRequestGen) return;
+    if (!prepared) return;
+    practiceCtrl.startCountInThenPlay();
   }
   function stopAllPlayback(resetToStart = false) {
+    // User-initiated stop ALWAYS takes priority over A-B wrapInProgress and Count-in
+    playRequestGen += 1;
+    practiceCtrl?.cancelCountIn?.();
+    practiceCtrl?.setWrapInProgress?.(false);
     stopRaf();
     stopStemNodes(resetToStart);
     stopPianoWa(resetToStart);
@@ -1584,12 +1658,19 @@
   }
 
   function transportTick() {
+    // Check A-B loop wrap BEFORE any automatic ended/duration stop checks
+    if (practiceCtrl?.checkAbLoopWrap?.(getActivePlaybackState())) {
+      rafId = requestAnimationFrame(transportTick);
+      return;
+    }
     if (activeAudioMode === "stems") {
       if (!stemPlaying) { rafId = null; return; }
       const cur = getStemCurrentTime();
-      if (stemMasterEl?.ended || cur >= stemDurationSec - (stemMasterEl ? 0.02 : 0)) {
-        stopAllPlayback(true);
-        return;
+      if (!practiceCtrl?.isWrapInProgress?.() && (stemMasterEl?.ended || cur >= stemDurationSec - (stemMasterEl ? 0.02 : 0))) {
+        if (!practiceCtrl?.handleEndedForLoop?.(getActivePlaybackState())) {
+          stopAllPlayback(true);
+          return;
+        }
       }
       if (stemMediaActive && stemMasterEl) {
         for (const n of Object.values(stemMediaActive)) {
@@ -1603,9 +1684,11 @@
       syncVisualsToTime(cur, "compare", true);
     } else if (activeAudioMode === "piano" && pianoWa.playing) {
       const cur = getPianoWaCurrentTime();
-      if (pianoWa.duration > 0 && cur >= pianoWa.duration - 0.02) {
-        stopAllPlayback(true);
-        return;
+      if (!practiceCtrl?.isWrapInProgress?.() && pianoWa.duration > 0 && cur >= pianoWa.duration - 0.02) {
+        if (!practiceCtrl?.handleEndedForLoop?.(getActivePlaybackState())) {
+          stopAllPlayback(true);
+          return;
+        }
       }
       updateTransportReadout(cur, pianoWa.duration || 0);
       syncVisualsToTime(cur, "piano", true);
@@ -1619,8 +1702,11 @@
     rafId = requestAnimationFrame(transportTick);
   }
 
-  function startStemBufferSources(bufs, off, rate) {
-    const t0 = audioCtx.currentTime + 0.03;
+  function startStemBufferSources(bufs, off, rate, startAtCtxTime = null) {
+    const t0 =
+      typeof startAtCtxTime === "number" && startAtCtxTime > audioCtx.currentTime + 0.005
+        ? startAtCtxTime
+        : audioCtx.currentTime + 0.03;
     const sources = {};
     const gains = {};
     for (const k of ["vocals", "piano", "band"]) {
@@ -1648,7 +1734,7 @@
     acquireWakeLock();
   }
 
-  async function startStemPlayback(song, offsetSec) {
+  async function startStemPlayback(song, offsetSec, startAtCtxTime = null) {
     if (!song?.stems || stemLoading) return;
     stopStemNodes(false);
     const seq = ++stemStartSeq;
@@ -1663,7 +1749,7 @@
     const off = Math.max(0, Math.min(Math.max(0, stemDurationSec - 0.05), offsetSec || 0));
 
     if (Math.abs(stemRate - 1.0) < 0.001 || stemMediaFallback) {
-      startStemBufferSources(bufs, off, stemRate);
+      startStemBufferSources(bufs, off, stemRate, startAtCtxTime);
       return;
     }
 
@@ -1742,19 +1828,20 @@
     }, 300);
   }
 
-  async function playActiveTransport() {
+  async function playActiveTransport(opts = {}) {
+    const startAtCtxTime = opts && typeof opts.startAtCtxTime === "number" ? opts.startAtCtxTime : null;
     unlockAudioContextSync();
     const song = getActiveSong();
     if (!song) return;
     if (transportSource === "stems" && song.stems) {
       stopPianoWa(false);
-      if (!stemPlaying) await startStemPlayback(song, stemOffsetSec);
+      if (!stemPlaying) await startStemPlayback(song, stemOffsetSec, startAtCtxTime);
     } else if (audioPiano.dataset.src) {
       const url = audioPiano.dataset.src;
       stopStemNodes(false);
       if (!audioCompare.paused) audioCompare.pause();
       if (pianoWa.useFallback || audioPiano.error) {
-        await startPianoWaPlayback(url, pianoWa.offsetSec, getSpeed());
+        await startPianoWaPlayback(url, pianoWa.offsetSec, getSpeed(), startAtCtxTime);
         return;
       }
       if (pianoWa.fallbackTimer !== null) {
@@ -1795,6 +1882,9 @@
   }
 
   function pauseActiveTransport() {
+    playRequestGen += 1;
+    practiceCtrl?.cancelCountIn?.();
+    practiceCtrl?.setWrapInProgress?.(false);
     if (stemPlaying) {
       stopRaf();
       stopStemNodes(false);
@@ -1847,13 +1937,14 @@
   }
 
   btnPlay?.addEventListener("click", () => {
+    btnPlay.blur();
     unlockAudioContextSync();
-    playActiveTransport().catch((err) => {
+    requestPlay().catch((err) => {
       window.LyricsUI?.showToast?.(`播放失敗：${err?.message || err}`, "error", 5000);
     });
   });
-  btnPause?.addEventListener("click", pauseActiveTransport);
-  btnStop?.addEventListener("click", () => stopAllPlayback(true));
+  btnPause?.addEventListener("click", () => { btnPause.blur(); pauseActiveTransport(); });
+  btnStop?.addEventListener("click", () => { btnStop.blur(); stopAllPlayback(true); });
   transportSeek?.addEventListener("change", () => {
     const dur =
       transportSource === "stems"
@@ -1861,14 +1952,21 @@
         : (pianoWa.useFallback || pianoWa.playing)
         ? (pianoWa.duration || audioPiano.duration || 0)
         : (audioPiano.duration || 0);
-    if (dur > 0) seekActiveTransport((Number(transportSeek.value) / 1000) * dur);
+    if (dur > 0) {
+      const target = (Number(transportSeek.value) / 1000) * dur;
+      practiceCtrl?.notifyExternalSeek?.(target);
+      seekActiveTransport(target);
+    }
   });
   speedSelect?.addEventListener("change", () => {
     const spd = getSpeed();
+    practiceCtrl?.notifyExternalSeek?.(getActivePlaybackState().t);
     audioPiano.preservesPitch = true;
     audioCompare.preservesPitch = true;
     audioPiano.playbackRate = spd;
     audioCompare.playbackRate = spd;
+    const focusSpd = document.getElementById("stand-focus-speed-select");
+    if (focusSpd) focusSpd.value = String(spd);
     if (pianoWa.playing && audioPiano.dataset.src) {
       startPianoWaPlayback(audioPiano.dataset.src, getPianoWaCurrentTime(), spd);
     } else if (stemPlaying) {
@@ -1936,6 +2034,7 @@
       const song = getActiveSong();
       if (!song || btn.disabled) return;
       const mode = btn.dataset.mode;
+      practiceCtrl?.notifyExternalSeek?.(getActivePlaybackState().t);
       if (mode === "piano") {
         const wasPlaying = isCurrentlyPlaying();
         stopStemNodes(false);
@@ -2013,9 +2112,15 @@
     if (!isCurrentlyPlaying()) releaseWakeLock();
   });
   audioPiano.addEventListener("ended", () => {
-    if (activeAudioMode === "piano") stopAllPlayback(true);
+    if (activeAudioMode === "piano") {
+      if (practiceCtrl?.handleEndedForLoop?.(getActivePlaybackState())) return;
+      stopAllPlayback(true);
+    }
   });
-  audioPiano.addEventListener("seeked", () => syncVisualsToTime(audioPiano.currentTime || 0, "piano", !audioPiano.paused));
+  audioPiano.addEventListener("seeked", () => {
+    practiceCtrl?.setWrapInProgress?.(false);
+    syncVisualsToTime(audioPiano.currentTime || 0, "piano", !audioPiano.paused);
+  });
 
   audioCompare.addEventListener("play", () => {
     if (stemPlaying) stopStemNodes(false);
@@ -2043,35 +2148,66 @@
   });
   audioCompare.addEventListener("seeked", () => syncVisualsToTime(audioCompare.currentTime || 0, "compare", !audioCompare.paused));
 
-  // Keyboard shortcuts: Space (Play/Pause), Escape (Close modal/drawer or Stop), Arrows (±5s)
+  // Single bubble-phase keyboard & Bluetooth pedal handler
   document.addEventListener("keydown", (e) => {
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const activeEl = document.activeElement;
+    if (
+      activeEl &&
+      (["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName) || activeEl.isContentEditable)
+    ) {
+      return;
+    }
     if (e.code === "Escape") {
       const pop = document.getElementById("lyric-popover");
+      const renameM = document.getElementById("rename-modal");
+      const lanM = document.getElementById("lan-share-modal");
       if (pop && !pop.classList.contains("hidden")) {
         pop.classList.add("hidden");
+      } else if (renameM && !renameM.classList.contains("hidden")) {
+        renameM.classList.add("hidden");
       } else if (deleteModal && !deleteModal.classList.contains("hidden")) {
         pendingDeleteId = null;
         deleteModal.classList.add("hidden");
+      } else if (lanM && !lanM.classList.contains("hidden")) {
+        lanM.classList.add("hidden");
       } else if (downloadMenu && !downloadMenu.classList.contains("hidden")) {
         downloadMenu.classList.add("hidden");
+      } else if (practiceCtrl?.isFocusMode?.()) {
+        practiceCtrl.exitFocusMode();
       } else {
         stopAllPlayback(true);
       }
       return;
     }
     if (e.code === "Space") {
+      if (activeEl && activeEl.tagName === "BUTTON") return; // Preserve native button Space activation
       e.preventDefault();
-      if (isCurrentlyPlaying()) pauseActiveTransport();
-      else playActiveTransport();
-    } else if (e.code === "ArrowLeft") {
+      if (isCurrentlyPlaying() || practiceCtrl?.isCountInActive?.()) pauseActiveTransport();
+      else requestPlay();
+    } else if (e.code === "PageUp" || e.code === "PageDown") {
+      if (osmdWrap) {
+        e.preventDefault();
+        const delta = Math.max(120, Math.round(osmdWrap.clientHeight * 0.8));
+        osmdWrap.scrollTop += e.code === "PageDown" ? delta : -delta;
+        practiceCtrl?.onManualScroll?.();
+      }
+    } else if (e.code === "ArrowLeft" || e.code === "ArrowRight") {
       e.preventDefault();
-      const cur = transportSource === "stems" ? getStemCurrentTime() : (audioPiano.currentTime || 0);
-      seekActiveTransport(cur - 5);
-    } else if (e.code === "ArrowRight") {
-      e.preventDefault();
-      const cur = transportSource === "stems" ? getStemCurrentTime() : (audioPiano.currentTime || 0);
-      seekActiveTransport(cur + 5);
+      const cur = getActivePlaybackState().t;
+      const target = e.code === "ArrowLeft" ? cur - 5 : cur + 5;
+      practiceCtrl?.notifyExternalSeek?.(target);
+      seekActiveTransport(target);
+    } else if (e.key === "[") {
+      practiceCtrl?.handleMeasurePointShortcut?.("A");
+    } else if (e.key === "]") {
+      practiceCtrl?.handleMeasurePointShortcut?.("B");
+    } else if (e.key === "l" || e.key === "L") {
+      practiceCtrl?.toggleAbLoop?.();
+    } else if (e.key === "c" || e.key === "C") {
+      practiceCtrl?.toggleCountIn?.();
+    } else if (e.key === "f" || e.key === "F") {
+      practiceCtrl?.toggleFocusMode?.();
     }
   });
 
@@ -2098,6 +2234,7 @@
     osmdStatus.textContent = "正在渲染互動樂譜...";
     osmdStatus.classList.remove("hidden");
     try {
+      practiceCtrl?.onScoreReset?.();
       osmdContainer.innerHTML = "";
       osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay(osmdContainer, {
         autoResize: true,
@@ -2107,9 +2244,15 @@
         followCursor: false,
         drawingParameters: "compacttight",
       });
+      if (osmd.EngravingRules) {
+        osmd.EngravingRules.RenderMultipleRestMeasures = false;
+        osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = false;
+      }
       await osmd.load(xmlText);
       if (token !== renderToken || keySnap !== currentXmlKey) return;
       if (osmd.EngravingRules) {
+        osmd.EngravingRules.RenderMultipleRestMeasures = false;
+        osmd.EngravingRules.AutoGenerateMultipleRestMeasuresFromRestMeasures = false;
         if (opensheetmusicdisplay.TextAlignmentEnum) {
           osmd.EngravingRules.UnknownExpressionTextAlignment =
             opensheetmusicdisplay.TextAlignmentEnum.LeftBottom;
@@ -2124,6 +2267,7 @@
       osmdStatus.classList.add("hidden");
       syncStatus.textContent = "跟隨：就緒";
       notifyLyricsOsmdRendered();
+      practiceCtrl?.onScoreRendered?.(token, xmlText, window.LyricsUI?.getCurrentLyrics?.() || null);
       const { t, mode } = getActiveTimeAndMode();
       if (t > 0) syncCursorToTime(t, mode);
     } catch (err) {
@@ -2246,6 +2390,7 @@
     try {
       osmd.render();
       buildCursorTimeline();
+      practiceCtrl?.onLayoutChanged?.();
       notifyLyricsOsmdRendered();
       const { t, mode } = getActiveTimeAndMode();
       if (t > 0) syncCursorToTime(t, mode);
@@ -2955,6 +3100,90 @@
     applyPreviewMode();
     if (stageLayout !== "sheet") {
       requestAnimationFrame(() => pianoRoll?.resize());
+    }
+  }
+
+  // ---- Practice Tools Controller (Tap Measure, Sections, Count-in, A-B Loop, Stand Focus) ----
+  if (window.PianoPractice && typeof window.PianoPractice.initPracticeController === "function") {
+    practiceCtrl = window.PianoPractice.initPracticeController({
+      getSyncMap: () => currentSyncMap,
+      getActivePlaybackState,
+      getSpeed,
+      getSongMeta: () => {
+        const song = getActiveSong();
+        if (!song) return null;
+        const primary = song.track_b || song.track_a || {};
+        return {
+          meter: primary.meter || null,
+          bpm: primary.bpm || null,
+          lyrics_grid_source: song.lyrics_grid_source || null,
+        };
+      },
+      getActiveViewKey: () => activeViewKey,
+      getAudioCtx: () => audioCtx,
+      unlockAudio: unlockAudioContextSync,
+      prepareForCountIn: prepareActiveTransportForCountIn,
+      requestPlay,
+      seekToSec: (sec, opts) => {
+        const wasPlaying = isCurrentlyPlaying();
+        seekActiveTransport(sec);
+        if (opts?.fromLoop && !wasPlaying) {
+          playActiveTransport().catch(() => {});
+        }
+      },
+      playDirect: (opts) => playActiveTransport(opts),
+      pause: pauseActiveTransport,
+      stop: () => stopAllPlayback(true),
+      setSpeed: (rate) => {
+        if (speedSelect) {
+          speedSelect.value = String(rate);
+          speedSelect.dispatchEvent(new Event("change"));
+        }
+      },
+      getOsmd: () => osmd,
+      getOsmdContainer: () => osmdContainer,
+      getOsmdStageInner: () => osmdStageInner,
+      getOsmdWrap: () => osmdWrap,
+      getCurrentRenderToken: () => renderToken,
+      isLyricPopoverOpen: () => {
+        const pop = document.getElementById("lyric-popover");
+        return Boolean(pop && !pop.classList.contains("hidden"));
+      },
+      showToast: (msg, type, ms) => window.LyricsUI?.showToast?.(msg, type, ms),
+    });
+
+    // Manual scroll detection: wheel & touchmove >= 8px ONLY (never plain pointerdown!)
+    let touchStartY = null;
+    osmdWrap?.addEventListener(
+      "wheel",
+      () => {
+        practiceCtrl?.onManualScroll?.();
+      },
+      { passive: true }
+    );
+    osmdWrap?.addEventListener(
+      "touchstart",
+      (e) => {
+        touchStartY = e.touches && e.touches[0] ? e.touches[0].clientY : null;
+      },
+      { passive: true }
+    );
+    osmdWrap?.addEventListener(
+      "touchmove",
+      (e) => {
+        if (touchStartY === null || !e.touches || !e.touches[0]) return;
+        if (Math.abs(e.touches[0].clientY - touchStartY) >= 8) {
+          practiceCtrl?.onManualScroll?.();
+        }
+      },
+      { passive: true }
+    );
+
+    if (typeof ResizeObserver === "function" && osmdWrap) {
+      const ro = new ResizeObserver(() => {
+        practiceCtrl?.onLayoutChanged?.();
+      });
+      ro.observe(osmdWrap);
     }
   }
 

@@ -859,6 +859,9 @@
       }
       songCount.textContent = String(songs.length);
       if (!songs.length) {
+        stopAllPlayback(true);
+        handPracticeMode = "both";
+        tempoWarningShownXmlKey = "";
         activeSongId = null;
         activeSongObj = null;
         hydratedSongId = null;
@@ -871,11 +874,18 @@
         }
       } else {
         if (!songs.some((s) => s.song_id === activeSongId)) {
+          stopAllPlayback(true);
+          handPracticeMode = "both";
+          tempoWarningShownXmlKey = "";
           if (prevSongId && prevSongId !== songs[0].song_id) {
             disposeStemBufferCache(prevSongId);
           }
           activeSongId = songs[0].song_id;
           persistLastSongId(activeSongId);
+        } else if (prevSongId && prevSongId !== activeSongId) {
+          stopAllPlayback(true);
+          handPracticeMode = "both";
+          tempoWarningShownXmlKey = "";
         }
         const rawActive = songs.find((s) => s.song_id === activeSongId) || null;
         if (OFFLINE_PWA) {
@@ -1401,11 +1411,15 @@
     window.LyricsUI?.updateKaraokeTime?.(audioSec);
   }
   function getPianoDuration() {
+    let audioDur = 0;
     if (pianoSampler?.isPlaying?.() && pianoSampler.getDuration() > 0) {
-      return pianoSampler.getDuration();
+      audioDur = pianoSampler.getDuration();
+    } else if (pianoWa.duration > 0) {
+      audioDur = pianoWa.duration;
+    } else if (Number.isFinite(audioPiano.duration) && audioPiano.duration > 0) {
+      audioDur = audioPiano.duration;
     }
-    if (pianoWa.duration > 0) return pianoWa.duration;
-    if (Number.isFinite(audioPiano.duration) && audioPiano.duration > 0) return audioPiano.duration;
+    let notesDur = 0;
     const notes = pianoRoll?.getNotes?.() || [];
     const bpm = currentSyncMap?.bpm || 120;
     if (notes.length && window.PianoSampler?.wnToPianoSec) {
@@ -1414,9 +1428,9 @@
         const e = window.PianoSampler.wnToPianoSec(n.wnEnd, bpm);
         if (e > maxEnd) maxEnd = e;
       }
-      return maxEnd + 0.5;
+      if (maxEnd > 0) notesDur = maxEnd + 0.5;
     }
-    return 0;
+    return Math.max(audioDur, notesDur);
   }
   function getSamplerCurrentTime() {
     if (pianoSampler?.isPlaying?.()) return pianoSampler.getCurrentTime();
@@ -1484,7 +1498,7 @@
     }
   }
   function canUseSingleHandSplit() {
-    return Boolean(pianoRoll?.getHandSplitMeta?.()?.canSplitHands);
+    return Boolean(pianoSampler && pianoRoll?.getHandSplitMeta?.()?.canSplitHands);
   }
   function syncHandPracticeUi() {
     const canSplit = canUseSingleHandSplit();
@@ -1698,7 +1712,10 @@
       const path = stemMediaActive ? "stems_media" : "stems_wa";
       return { t: getStemCurrentTime(), mode: "compare", path, playing: stemPlaying };
     }
-    if (pianoSampler?.isPlaying?.() || handPracticeMode !== "both") {
+    if (!audioPiano.paused && !audioPiano.ended && !pianoSampler?.isPlaying?.() && !pianoWa.playing) {
+      return { t: audioPiano.currentTime || 0, mode: "piano", path: "piano_html", playing: true };
+    }
+    if (pianoSampler?.isPlaying?.() || (handPracticeMode !== "both" && pianoSampler)) {
       return {
         t: getSamplerCurrentTime(),
         mode: "piano",
@@ -1831,7 +1848,7 @@
       audioCtx = new Ctx();
     }
     if (audioCtx.state !== "running") await audioCtx.resume();
-    if (reqSongId !== activeSongId || reqGen !== stemCacheGen) return null;
+    if (reqSongId !== activeSongId || reqGen !== stemCacheGen || resolved.cacheKey !== activeStemCacheKey) return null;
     stemLoading = true;
     if (stemStatus) stemStatus.textContent = "載入分軌中...";
     const ownedCreatedUrls = [];
@@ -1876,6 +1893,9 @@
         duration: maxDur || resolved.entry.duration_s || song.stems?.duration_s || 0,
       };
       stemBufferCache[fullCacheKey] = entry;
+      if (resolved.cacheKey !== activeStemCacheKey) {
+        return null;
+      }
       if (stemStatus) stemStatus.textContent = "";
       return entry;
     } catch (err) {
@@ -2522,6 +2542,10 @@
   audioPiano.addEventListener("play", () => {
     if (stemPlaying) stopStemNodes(false);
     if (pianoSampler?.isPlaying?.()) stopPianoSampler(false);
+    if (handPracticeMode !== "both") {
+      handPracticeMode = "both";
+      syncHandPracticeUi();
+    }
     if (!audioCompare.paused) audioCompare.pause();
     activeAudioMode = "piano";
     syncStatus.textContent = "▶ 跟隨合成琴譜";
@@ -2546,6 +2570,7 @@
 
   audioCompare.addEventListener("play", () => {
     if (stemPlaying) stopStemNodes(false);
+    if (pianoSampler?.isPlaying?.()) stopPianoSampler(false);
     if (!audioPiano.paused) audioPiano.pause();
     activeAudioMode = "compare";
     syncStatus.textContent = "▶ 跟隨 compare.wav";
@@ -2831,6 +2856,12 @@
     currentXmlKey = key;
     osmdRenderedKey = "";
     pendingOsmdXml = null;
+    if (pianoSampler?.isPlaying?.()) {
+      stopPianoSampler(false);
+      stopRaf();
+    }
+    currentSyncMap = null;
+    practiceCtrl?.onScoreReset?.();
     const token = ++renderToken;
     clearHighlights();
     cursorTimeline = [];
@@ -2841,6 +2872,7 @@
       osmdStatus.classList.remove("hidden");
       osmdContainer.innerHTML = "";
       pianoRoll?.clear();
+      syncHandPracticeUi();
       return;
     }
     osmdStatus.textContent = "正在渲染互動樂譜...";
@@ -2870,6 +2902,10 @@
       await renderPendingOsmdIfNeeded();
     } catch (err) {
       if (token !== renderToken) return;
+      currentSyncMap = null;
+      practiceCtrl?.onScoreReset?.();
+      pianoRoll?.clear();
+      syncHandPracticeUi();
       osmdStatus.textContent = `互動樂譜載入失敗：${err.message}`;
       osmdStatus.classList.remove("hidden");
       syncStatus.textContent = "跟隨：載入失敗";
@@ -3150,8 +3186,10 @@
           return;
         }
         if (res.imported.length > 0) {
+          stopAllPlayback(true);
+          handPracticeMode = "both";
+          tempoWarningShownXmlKey = "";
           for (const rec of res.imported) {
-            if (activeSongId === rec.song_id) stopAllPlayback(true);
             disposeStemBufferCache(rec.song_id);
           }
           const lastRec = res.imported[res.imported.length - 1];
@@ -3193,7 +3231,9 @@
         },
       });
       if (imported?.song_id) {
-        if (activeSongId === imported.song_id) stopAllPlayback(true);
+        stopAllPlayback(true);
+        handPracticeMode = "both";
+        tempoWarningShownXmlKey = "";
         disposeStemBufferCache(imported.song_id);
         activeSongId = imported.song_id;
         persistLastSongId(activeSongId);
@@ -3411,11 +3451,12 @@
     const prevTranspose = activeTransposeSemitones;
     const transposeSemitones = useVariant ? Number(info.transpose_semitones) || 0 : 0;
     const isTransposed = transposeSemitones !== 0;
-    if (prevTranspose !== transposeSemitones && stemPlaying) {
+    if (prevTranspose !== transposeSemitones) {
       stopStemNodes(false);
     }
     activeTransposeSemitones = transposeSemitones;
     const resolvedStems = resolveActiveStemsEntry(song, transposeSemitones);
+    activeStemCacheKey = resolvedStems.cacheKey;
     const canUseStems = Boolean(resolvedStems.entry?.urls);
     if (!canUseStems && transportSource === "stems") {
       if (stemPlaying) stopStemNodes(false);

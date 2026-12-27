@@ -602,6 +602,27 @@ for (const badPath of ["../evil.mp3", "/etc/passwd", "C:\\Windows\\foo"]) {
   assert.strictEqual(offlineLegacy.stems.urls.vocals, "blob:test/stems/vocals.mp3");
   assert.deepStrictEqual(offlineLegacy.stems.shifted, {});
 
+  // 10. Bundle outer/inner song_id mismatch must be rejected (cannot bypass overwrite confirmation)
+  const mismatchInnerZip = makeMinimalSongZip("song-1", "Inner Song 1");
+  const mismatchBundleManifest = {
+    bundle_schema_version: 1,
+    kind: "pianosheet_bundle",
+    app_version: "2.0.0",
+    exported_at: "2026-12-27T10:00:00Z",
+    song_count: 1,
+    songs: [
+      { song_id: "spoofed-outer-id", title: "Spoofed", arcname: "packs/spoofed.pianosheet.zip", size_bytes: mismatchInnerZip.length },
+    ],
+  };
+  const mismatchBundleBuf = buildStoredZip([
+    { name: "bundle_manifest.json", data: JSON.stringify(mismatchBundleManifest) },
+    { name: "packs/spoofed.pianosheet.zip", data: mismatchInnerZip },
+  ]);
+  const mismatchRes = await importSongPacks([new Blob([mismatchBundleBuf], { type: "application/zip" })], {});
+  assert.strictEqual(mismatchRes.imported.length, 0, "Mismatched outer/inner song_id must not import");
+  assert.strictEqual(mismatchRes.failed.length, 1, "Mismatched outer/inner song_id must be reported as failed");
+  assert(/不一致/.test(mismatchRes.failed[0].error), `Expected mismatch error, got ${mismatchRes.failed[0].error}`);
+
   console.log("test_storage_adapter.js: ALL ASSERTIONS PASSED");
 })().catch((err) => {
   console.error(err);

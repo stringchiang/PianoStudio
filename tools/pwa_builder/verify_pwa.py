@@ -794,16 +794,20 @@ def _run_viewport_check(
             """() => {
                 const ctrl = window.PianoPractice.getActiveController();
                 const sm = ctrl.getEffectiveSyncMap();
+                const startSec = window.PianoPractice.measureToTransportSec(sm, 2, "piano", "start");
                 const endSec = window.PianoPractice.measureToTransportSec(sm, 4, "piano", "end");
                 const wrapped = ctrl.checkAbLoopWrap({ t: endSec, mode: "piano", path: "piano_sampler", playing: true });
                 ctrl.setWrapInProgress(false);
-                return wrapped;
+                return { wrapped, startSec, afterT: window.PianoStudioDebug.getPlaybackState().t };
             }"""
         )
-        assert wrap_sampler is True, "Expected A-B loop wrap to work on piano_sampler path"
+        assert wrap_sampler["wrapped"] is True, f"Expected A-B loop wrap to work on piano_sampler path: {wrap_sampler}"
+        assert abs(wrap_sampler["afterT"] - wrap_sampler["startSec"]) < 0.6, (
+            f"Expected sampler clock to wrap back near m.2 start ({wrap_sampler['startSec']:.2f}s), got {wrap_sampler['afterT']:.2f}s"
+        )
         page.locator("#practice-ab-clear-btn").click()
         page.wait_for_timeout(50)
-        print(f"  [OK] Single-hand LH piano_sampler active offline (t={st_lh['t']:.2f}s, A-B wrap OK)")
+        print(f"  [OK] Single-hand LH piano_sampler active offline (t={st_lh['t']:.2f}s, A-B wrap -> {wrap_sampler['afterT']:.2f}s OK)")
 
         # (2) Live mid-playback speed change 1.0x -> 0.75x with quantitative advancement ratio check
         page.locator("#speed-select").select_option("0.75")
@@ -884,6 +888,21 @@ def _run_viewport_check(
             st_rev = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
             assert st_rev["transportSource"] == "piano" and st_rev["handPracticeMode"] == "rh" and st_rev["stemPlaying"] is False, st_rev
             print("  [OK] Bidirectional single-hand <-> 3-stem switching verified")
+
+        # (6b) Switching variant while piano_sampler is playing must stop old score's sampler cleanly (#1)
+        page.locator("#btn-play").click()
+        page.wait_for_function("() => window.PianoStudioDebug.getPlaybackState().samplerPlaying === true", timeout=5000)
+        novice_btn = page.locator('#profile-pills .vp-btn[data-profile="accomp_novice"]')
+        if novice_btn.count() and novice_btn.is_enabled():
+            novice_btn.click()
+            _wait_osmd_settled()
+            st_after_var = page.evaluate("() => window.PianoStudioDebug.getPlaybackState()")
+            assert st_after_var["samplerPlaying"] is False and st_after_var["samplerVoices"] == 0, (
+                f"Expected sampler to stop on variant switch, got {st_after_var}"
+            )
+            orig_prof_btn.click()
+            _wait_osmd_settled()
+            print("  [OK] Variant switch during sampler playback stopped old score cleanly")
 
         page.locator("#btn-stop").click()
         page.wait_for_timeout(80)

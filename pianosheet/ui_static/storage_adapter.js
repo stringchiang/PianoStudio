@@ -526,6 +526,7 @@
     opts = opts || {};
     var onProgress = typeof opts.onProgress === "function" ? opts.onProgress : function () {};
     var onConfirmOverwrite = typeof opts.onConfirmOverwrite === "function" ? opts.onConfirmOverwrite : null;
+    var expectedSongId = opts.expectedSongId ? String(opts.expectedSongId) : null;
     var skipOverwriteCheck = Boolean(opts.skipOverwriteCheck);
 
     if (!file || typeof file.arrayBuffer !== "function") {
@@ -550,10 +551,13 @@
       var validated = validateManifest(manifest, entries);
       var songMeta = manifest.song;
       var songId = validated.songId;
+      if (expectedSongId && songId !== expectedSongId) {
+        throw new Error("合輯項目曲目 ID（" + expectedSongId + "）與內部 manifest（" + songId + "）不一致。");
+      }
 
       onProgress("檢查本機曲庫…", 50);
       return _openDb().then(function (db) {
-        if (skipOverwriteCheck) {
+        if (skipOverwriteCheck && (!expectedSongId || songId === expectedSongId)) {
           return { db: db, songMeta: songMeta, declaredPaths: validated.declaredPaths, entries: entries };
         }
         var checkTx = db.transaction(STORE_SONGS, "readonly");
@@ -577,7 +581,14 @@
       // Keep raw `files` maps in IndexedDB so activateSongAssets can recreate Blob URLs later.
       if (songRecord.track_a) delete songRecord.track_a.urls;
       if (songRecord.track_b) delete songRecord.track_b.urls;
-      if (songRecord.stems) delete songRecord.stems.urls;
+      if (songRecord.stems) {
+        delete songRecord.stems.urls;
+        if (songRecord.stems.shifted && typeof songRecord.stems.shifted === "object") {
+          Object.keys(songRecord.stems.shifted).forEach(function (sk) {
+            if (songRecord.stems.shifted[sk]) delete songRecord.stems.shifted[sk].urls;
+          });
+        }
+      }
       if (songRecord.variants) {
         Object.keys(songRecord.variants).forEach(function (vk) {
           if (songRecord.variants[vk]) delete songRecord.variants[vk].urls;
@@ -904,6 +915,7 @@
           var rec = await _importSingleSongPack(subBlob, {
             onProgress: function () {},
             onConfirmOverwrite: opts.onConfirmOverwrite,
+            expectedSongId: item.songId || null,
             skipOverwriteCheck: Boolean(batchOverwriteApproved && item.songId && duplicateIds.has(String(item.songId))),
           });
           imported.push(rec);

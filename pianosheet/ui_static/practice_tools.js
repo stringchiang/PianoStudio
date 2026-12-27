@@ -382,43 +382,41 @@
         }
       }
 
-      if (list.length === 0) {
-        return [];
+      if (list.length > 0) {
+        const sections = [];
+        const first = list[0];
+
+        if (first.measureIndex > 0) {
+          sections.push({
+            id: "rehearsal_intro_0",
+            label: "Intro",
+            startMeasure: 0,
+            endMeasure: first.measureIndex - 1,
+            source: "rehearsal"
+          });
+        }
+
+        for (let i = 0; i < list.length; i += 1) {
+          const r = list[i];
+          const endMeasure =
+            i + 1 < list.length
+              ? Math.max(
+                  r.measureIndex,
+                  list[i + 1].measureIndex - 1
+                )
+              : nMeasures - 1;
+
+          sections.push({
+            id: `rehearsal_${r.measureIndex}_${i}`,
+            label: r.label,
+            startMeasure: r.measureIndex,
+            endMeasure,
+            source: "rehearsal"
+          });
+        }
+
+        return sections;
       }
-
-      const sections = [];
-      const first = list[0];
-
-      if (first.measureIndex > 0) {
-        sections.push({
-          id: "rehearsal_intro_0",
-          label: "Intro",
-          startMeasure: 0,
-          endMeasure: first.measureIndex - 1,
-          source: "rehearsal"
-        });
-      }
-
-      for (let i = 0; i < list.length; i += 1) {
-        const r = list[i];
-        const endMeasure =
-          i + 1 < list.length
-            ? Math.max(
-                r.measureIndex,
-                list[i + 1].measureIndex - 1
-              )
-            : nMeasures - 1;
-
-        sections.push({
-          id: `rehearsal_${r.measureIndex}_${i}`,
-          label: r.label,
-          startMeasure: r.measureIndex,
-          endMeasure,
-          source: "rehearsal"
-        });
-      }
-
-      return sections;
     }
 
     if (

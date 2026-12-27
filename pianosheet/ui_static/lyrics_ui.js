@@ -246,7 +246,10 @@
   }
 
   // ---- Audio Snippet Playback (lazy vocals.mp3) ----
+  let snippetReqSeq = 0;
+
   function stopSnippet() {
+    snippetReqSeq += 1;
     if (snippetSource) {
       try { snippetSource.stop(); } catch { /* ignore */ }
       try { snippetSource.disconnect(); } catch { /* ignore */ }
@@ -291,15 +294,23 @@
   async function playVocalsSnippet(startS, endS) {
     const song = currentSong || ctx?.getActiveSong?.();
     if (!song) return;
+    const reqSongId = song.song_id;
+    const reqSeq = ++snippetReqSeq;
     try {
       const buf = await getVocalsBuffer(song);
+      if (reqSeq !== snippetReqSeq || (currentSong && currentSong.song_id !== reqSongId)) return;
       if (!buf) {
         showToast("此歌曲尚無乾聲軌 (vocals.mp3)，請先補抽練習分軌", "warn");
         return;
       }
       const audioCtx = ensureAudioContext();
       if (audioCtx.state === "suspended") await audioCtx.resume();
-      stopSnippet();
+      if (reqSeq !== snippetReqSeq || (currentSong && currentSong.song_id !== reqSongId)) return;
+      if (snippetSource) {
+        try { snippetSource.stop(); } catch { /* ignore */ }
+        try { snippetSource.disconnect(); } catch { /* ignore */ }
+        snippetSource = null;
+      }
       const s0 = Math.max(0, Math.min(buf.duration - 0.1, Number(startS) || 0));
       const rawDur = (Number(endS) > s0 ? Number(endS) - s0 : 2.5);
       const dur = Math.max(0.4, Math.min(buf.duration - s0, rawDur));

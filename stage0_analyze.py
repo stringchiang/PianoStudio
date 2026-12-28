@@ -74,6 +74,10 @@ def resolve_device(requested: str) -> str:
     return requested
 
 
+AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"}
+DEFAULT_BTC_REVISION: str | None = None
+
+
 def expand_inputs(paths: list[Path]) -> list[Path]:
     """展開輸入:支援目录、萬用字串(PowerShell 不会自動展開 glob)、單檔。"""
     out: list[Path] = []
@@ -81,7 +85,7 @@ def expand_inputs(paths: list[Path]) -> list[Path]:
         if p.is_file():
             out.append(p)
         elif p.is_dir():
-            out.extend(sorted(q for q in p.iterdir() if q.is_file()))
+            out.extend(sorted(q for q in p.iterdir() if q.is_file() and q.suffix.lower() in AUDIO_EXTS))
         elif p.parent.exists():
             matches = sorted(m for m in p.parent.glob(p.name) if m.is_file())
             if matches:
@@ -93,7 +97,7 @@ def expand_inputs(paths: list[Path]) -> list[Path]:
     return out
 
 
-def load_btc(device: str, large_voca: bool):
+def load_btc(device: str, large_voca: bool, revision: str | None = DEFAULT_BTC_REVISION):
     """載入 BTC 和弦模型。
 
     注意:刻意不走 AutoModel——實測 transformers 5.x 的
@@ -106,7 +110,12 @@ def load_btc(device: str, large_voca: bool):
     from huggingface_hub import snapshot_download
 
     print(f"載入 BTC 和弦模型(large_voca={large_voca}, device={device})…", file=sys.stderr)
-    repo = snapshot_download("puar-playground/btc-chord")
+    dl_kwargs = {}
+    if revision:
+        dl_kwargs["revision"] = revision
+    else:
+        print("  [警告] BTC revision 未固定；建議指定 --btc-revision 以確保可重現性", file=sys.stderr)
+    repo = snapshot_download("puar-playground/btc-chord", **dl_kwargs)
     if repo not in sys.path:
         sys.path.insert(0, repo)
     mod = importlib.import_module("modeling_btc")
@@ -163,8 +172,9 @@ def print_summary(result: dict, merged: list[dict], preview_n: int) -> None:
     r = result
     print(f"\n──── {Path(r['audio']).name} ────")
     tempo = r["tempo_bpm_estimate"]
+    tempo_str = f"{tempo:.1f} BPM" if tempo is not None else "N/A"
     print(
-        f"速度 ≈ {tempo:.1f} BPM(全局粗估)| "
+        f"速度 ≈ {tempo_str}(全局粗估)| "
         f"beats={r['n_beats']} 小節數≈{r['n_measures']} | "
         f"和弦段={r['n_chord_segments']}(合并後 {len(merged)})"
     )
@@ -202,6 +212,10 @@ def main(argv: list[str] | None = None) -> int:
         "--preview", type=int, default=40,
         help="stdout 預覽的和弦段數(預設 40;0=不預覽)",
     )
+    parser.add_argument(
+        "--btc-revision", default=DEFAULT_BTC_REVISION,
+        help="固定 puar-playground/btc-chord 的 git commit/tag revision",
+    )
     args = parser.parse_args(argv)
 
     args.audio = expand_inputs(args.audio)
@@ -213,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     device = resolve_device(args.device)
     large_voca = not args.majmin
 
-    btc = load_btc(device, large_voca)
+    btc = load_btc(device, large_voca, revision=args.btc_revision)
     file2beats = load_beat_this(device, args.checkpoint)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

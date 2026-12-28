@@ -123,6 +123,9 @@ def validate_labels(chords: list, source: Path) -> None:
 # ---------------------------------------------------------------------------
 def convert_chords(chords: list, shift: float = 0.0) -> tuple:
     """回傳 (intervals, stats);intervals=[(start, end, label), …] 已排序、相接、無重疊。"""
+    import math
+    if not math.isfinite(float(shift)):
+        raise ConvertError(f"--shift-seconds 必須為有限數值，實際 {shift!r}")
     stats = {
         "n_in": len(chords),
         "shift": shift,
@@ -135,6 +138,8 @@ def convert_chords(chords: list, shift: float = 0.0) -> tuple:
     # 1) 平移 + 負時間截斷
     shifted = []
     for s, e, lab in chords:
+        if not (math.isfinite(float(s)) and math.isfinite(float(e))):
+            raise ConvertError(f"輸入區間含非有限時間: ({s!r}, {e!r}, {lab!r})")
         s2, e2 = s - shift, e - shift
         if e2 <= 0.0:
             stats["dropped_nonpositive"] += 1
@@ -192,6 +197,9 @@ def format_lab(intervals: list) -> str:
         if len(fields) != 3:
             raise ConvertError(f"自我檢查失敗:第 {lineno} 欄數 !=3:{line!r}")
         s, e = float(fields[0]), float(fields[1])
+        import math
+        if not (math.isfinite(s) and math.isfinite(e)):
+            raise ConvertError(f"自我檢查失敗:第 {lineno} 行含非有限時間:{line!r}")
         if e <= s:
             raise ConvertError(
                 f"自我檢查失敗:第 {lineno} 行 end<=start(3 位小數退化):{line!r}"

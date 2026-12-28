@@ -41,7 +41,8 @@ QUALITIES = {
     "7": [0, 4, 7, 10], "dom7": [0, 4, 7, 10],
     "maj7": [0, 4, 7, 11],
     "min7": [0, 3, 7, 10], "m7": [0, 3, 7, 10],
-    "minMaj7": [0, 3, 7, 11], "mMaj7": [0, 3, 7, 11],
+    "hdim7": [0, 3, 6, 10],
+    "minMaj7": [0, 3, 7, 11], "mMaj7": [0, 3, 7, 11], "minmaj7": [0, 3, 7, 11],
     "6": [0, 4, 7, 9], "maj6": [0, 4, 7, 9],
     "min6": [0, 3, 7, 9], "m6": [0, 3, 7, 9],
     "sus4": [0, 5, 7], "sus2": [0, 2, 7],
@@ -61,7 +62,7 @@ def expand_inputs(paths: list[Path]) -> list[Path]:
         if p.is_file():
             out.append(p)
         elif p.is_dir():
-            out.extend(sorted(q for q in p.iterdir() if q.is_file()))
+            out.extend(sorted(q for q in p.iterdir() if q.is_file() and q.suffix.lower() == ".json"))
         elif p.parent.exists():
             matches = sorted(m for m in p.parent.glob(p.name) if m.is_file())
             if matches:
@@ -84,7 +85,10 @@ def parse_chord(symbol: str) -> tuple[int, list[int]] | None:
     root_pc = ROOTS.get(root_s)
     if root_pc is None:
         raise ValueError(f"无法解析的根音:{root_s!r}(来自 {symbol!r})")
-    intervals = QUALITIES.get(qual)
+    qual_base, _, _bass = qual.partition("/")
+    intervals = QUALITIES.get(qual_base)
+    if intervals is None:
+        intervals = QUALITIES.get(qual_base.lower())
     if intervals is None:
         intervals = FALLBACK_INTERVALS
         print(f"  警告:未知和弦性質 {qual!r}({symbol!r}),用根音+降三度+五度代替", file=sys.stderr)
@@ -164,6 +168,7 @@ def write_midi(notes: list[tuple[float, float, int, int]], path: Path) -> None:
 
 # 类钢琴谐波堆叠(基音 + 4 次谐波,衰减随音高变慢)
 _HARMONICS = [(1, 1.0), (2, 0.45), (3, 0.22), (4, 0.11), (5, 0.05)]
+MAX_RENDER_DURATION_S = 1800.0
 
 
 def render_wav(
@@ -175,8 +180,10 @@ def render_wav(
     if not notes:
         raise ValueError("没有可渲染的音符('N' 全曲?)")
     max_end = max(end for _, end, _, _ in notes)
+    if max_end > MAX_RENDER_DURATION_S:
+        raise ValueError(f"渲染總長 {max_end:.1f}s 超過安全上限 {MAX_RENDER_DURATION_S:.0f}s")
     n = int((max_end + 0.6) * sr)  # 0.6s 尾巴
-    buf = np.zeros(n, dtype=np.float64)
+    buf = np.zeros(n, dtype=np.float32)
 
     for start, end, midi, vel in notes:
         s0 = int(start * sr)
@@ -184,7 +191,7 @@ def render_wav(
         if s1 <= s0:
             continue
         f0 = 440.0 * 2.0 ** ((midi - 69) / 12.0)
-        t = np.arange(s1 - s0) / sr
+        t = np.arange(s1 - s0, dtype=np.float32) / sr
         sig = np.zeros_like(t)
         for k, amp in _HARMONICS:
             sig += amp * np.sin(2 * np.pi * f0 * k * t + k * 0.7)
@@ -192,16 +199,18 @@ def render_wav(
         env = np.exp(-t / tau)
         atk = min(int(0.008 * sr), len(env))
         if atk > 0:
-            env[:atk] *= np.linspace(0.0, 1.0, atk)
+            env[:atk] *= np.linspace(0.0, 1.0, atk, dtype=np.float32)
         rel = min(int(0.06 * sr), len(env))
         if rel > 0:
-            env[-rel:] *= np.linspace(1.0, 0.0, rel)
+            env[-rel:] *= np.linspace(1.0, 0.0, rel, dtype=np.float32)
         buf[s0:s1] += (vel / 127.0) * sig * env
 
     peak = float(np.max(np.abs(buf)))
     if peak > 0:
-        buf = buf / peak * 0.85
-    pcm = (buf * 32767).astype(np.int16)
+        buf *= (0.85 / peak)
+    buf *= 32767.0
+    np.clip(buf, -32768.0, 32767.0, out=buf)
+    pcm = buf.astype(np.int16)
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)

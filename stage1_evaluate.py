@@ -154,6 +154,10 @@ def load_lab(path: Path) -> tuple[np.ndarray, list]:
             raise LabFormatError(
                 f"{path}:{lineno}: start/end 必須為數字:{raw!r}"
             ) from exc
+        if not (np.isfinite(start) and np.isfinite(end)):
+            raise LabFormatError(
+                f"{path}:{lineno}: start/end 必須為有限數值:{raw!r}"
+            )
         if start < 0.0:
             raise LabFormatError(f"{path}:{lineno}: start 不可為負:{raw!r}")
         if end <= start:
@@ -405,9 +409,10 @@ def print_score_table(results: list, mode: str, pred_path: Path | None) -> None:
     wcsr = aggregate_wcsr(results)
     den_by_vocab: dict = {}
     for res in results:
-        den_by_vocab[res["vocabulary"]] = (
-            den_by_vocab.get(res["vocabulary"], 0.0) + res["gt_duration_s"]
-        )
+        if res["csr"] is not None:
+            den_by_vocab[res["vocabulary"]] = (
+                den_by_vocab.get(res["vocabulary"], 0.0) + res["gt_duration_s"]
+            )
 
     print(f"\n模式:{mode}" + (f"|預測:{pred_path}" if pred_path else "|預測:GT 自身"))
     print(f"{'檔案':<52} {'詞彙':<14} {'CSR':>9} {'WCSR':>9} "

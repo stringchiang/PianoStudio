@@ -402,8 +402,13 @@ def validate_output_schema(data) -> list:
         if i + 1 < len(chords):
             nxt = chords[i + 1]
             try:
-                if float(nxt["start"]) < s - 1e-9:
+                nxt_s = float(nxt["start"])
+                if nxt_s < s - 1e-9:
                     problems.append(f"chords[{i}] 時間不單調:{c!r} → {nxt!r}")
+                elif nxt_s < e - 1e-6:
+                    problems.append(f"chords[{i}] 與下一段重疊:{c!r} → {nxt!r}")
+                elif nxt_s > e + 1e-3:
+                    problems.append(f"chords[{i}] 與下一段有縫隙:{c!r} → {nxt!r}")
             except (KeyError, TypeError, ValueError):
                 pass  # 已在上一輪報告
     if data.get("n_chord_segments") != len(chords):
@@ -506,8 +511,11 @@ def process_song(song_id: str, audio_path: Path, baseline_path: Path,
         problems = validate_output_schema(doc)
         if problems:
             raise SmoothError(f"{song_id} HMM 臂輸出未過 schema:{problems}")
-        out_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
+        import os as _os, tempfile as _tf
+        with _tf.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False) as _f:
+            _tmp = Path(_f.name)
+            _f.write(json.dumps(doc, ensure_ascii=False, indent=2))
+        _os.replace(_tmp, out_path)
 
     # -- snap 臂(§5;與 HMM 臂共用同一份後驗/解碼,不重跑模型)--
     if snap_out_dir is not None:
@@ -539,8 +547,11 @@ def process_song(song_id: str, audio_path: Path, baseline_path: Path,
             problems = validate_output_schema(doc)
             if problems:
                 raise SmoothError(f"{song_id} snap 臂輸出未過 schema:{problems}")
-            snap_out_path.write_text(
-                json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            import os as _os, tempfile as _tf
+            with _tf.NamedTemporaryFile(mode="w", encoding="utf-8", dir=snap_out_path.parent, prefix=f".{snap_out_path.name}.", suffix=".tmp", delete=False) as _f:
+                _tmp = Path(_f.name)
+                _f.write(json.dumps(doc, ensure_ascii=False, indent=2))
+            _os.replace(_tmp, snap_out_path)
 
     summary["note"] = f"recon ok | HMM {n_before}→{len(hmm_chords)} 段"
     if snap_out_dir is not None:

@@ -246,16 +246,38 @@ def json_is_valid(path: Path) -> tuple:
     return True, True, f"{len(chords)} 段"
 
 
-def staging_complete(song_staging: Path, gt_src: Path) -> bool:
-    """四詞彙 staging 完整 = 四檔皆存在且大小與來源 GT 相同。"""
+def _atomic_write_text(path: Path, text: str) -> None:
+    import os
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
     try:
-        src_size = gt_src.stat().st_size
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(text)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def staging_complete(song_staging: Path, gt_src: Path) -> bool:
+    """四詞彙 staging 完整 = 四檔皆存在且內容 SHA-256 與來源 GT 相同。"""
+    import hashlib
+    try:
+        src_hash = hashlib.sha256(gt_src.read_bytes()).hexdigest()
     except OSError:
         return False
     for stem in VOCAB_STEMS:
         p = song_staging / f"{stem}.lab"
         try:
-            if not p.is_file() or p.stat().st_size != src_size:
+            if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != src_hash:
                 return False
         except OSError:
             return False
@@ -293,11 +315,11 @@ def read_manifest(score_dir: Path) -> dict | None:
 
 
 def write_manifest(score_dir: Path, shift: float) -> None:
-    score_dir.mkdir(parents=True, exist_ok=True)
-    (score_dir / MANIFEST_NAME).write_text(
+    _atomic_write_text(
+        score_dir / MANIFEST_NAME,
         json.dumps({"tool": "stage1_rwc", "version": __version__,
                     "shift_seconds": shift}, ensure_ascii=False, indent=2),
-        encoding="utf-8")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -729,8 +751,7 @@ def run(args) -> int:
         "calibration": CALIBRATION,
     }
     summary_path = score_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
+    _atomic_write_text(summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"\nsummary → {summary_path}")
     return 1 if failed else 0
 

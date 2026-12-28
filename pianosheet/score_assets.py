@@ -362,6 +362,9 @@ def rename_song_metadata(
 
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
+    # Phase 1: load and prepare all Track A/B report updates & MusicXML updates before writing anything
+    prepared_reports: list[tuple[Path, dict]] = []
+    prepared_xmls: list[tuple[Path, str]] = []
     for report_path in report_paths.values():
         if not report_path.is_file():
             continue
@@ -372,10 +375,10 @@ def rename_song_metadata(
         data["title"] = clean
         data["custom_title"] = True
         data["title_updated_at"] = now_iso
-        _atomic_write_json(report_path, data)
+        prepared_reports.append((report_path, data))
 
         for musicxml_path in report_path.parent.glob("*.musicxml"):
-            update_musicxml_titles(musicxml_path, clean)
+            prepared_xmls.append((musicxml_path, clean))
 
     variants_root = results_root / "v2-variants" / song_id
     if variants_root.is_dir():
@@ -398,10 +401,16 @@ def rename_song_metadata(
             if vrep_path.is_file():
                 vrep["title"] = variant_title
                 vrep["custom_title"] = True
-                _atomic_write_json(vrep_path, vrep)
+                prepared_reports.append((vrep_path, vrep))
 
             for musicxml_path in vdir.glob("*.musicxml"):
-                update_musicxml_titles(musicxml_path, variant_title)
+                prepared_xmls.append((musicxml_path, variant_title))
+
+    # Phase 2: commit all atomic writes only after Phase 1 succeeded without error
+    for rpath, payload in prepared_reports:
+        _atomic_write_json(rpath, payload)
+    for xml_path, title_text in prepared_xmls:
+        update_musicxml_titles(xml_path, title_text)
 
     pdf_cache = results_root / "v2-lyrics" / song_id / "pdf_cache"
     if pdf_cache.is_dir():

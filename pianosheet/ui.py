@@ -48,6 +48,7 @@ from pianosheet.score_assets import (
 )
 from pianosheet.song_pack import (
     SCHEMA_VERSION as PACK_SCHEMA_VERSION,
+    _is_valid_pack_zip,
     compute_pack_fingerprint,
     export_song_pack,
     pack_meta_path,
@@ -162,9 +163,23 @@ def _serve_file(req: Request, path: Path, download: bool = False) -> Response:
             headers["Content-Range"] = f"bytes */{size}"
             return Response(status=416, headers=headers)
 
-    data = path.read_bytes()
-    headers["Content-Length"] = str(len(data))
-    return Response(data, status=200, mimetype=mime, headers=headers)
+    # Stream large files (>4 MB) in 256 KB chunks to avoid loading multi-GB assets into RAM;
+    # small files return bytes directly so file handles close deterministically on Windows.
+    if size <= 4 * 1024 * 1024:
+        data = path.read_bytes()
+        headers["Content-Length"] = str(len(data))
+        return Response(data, status=200, mimetype=mime, headers=headers)
+
+    def _stream_file():
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+
+    headers["Content-Length"] = str(size)
+    return Response(_stream_file(), status=200, mimetype=mime, headers=headers, direct_passthrough=True)
 
 
 def _json_response(payload: dict, status: int = 200) -> Response:
@@ -1303,6 +1318,8 @@ def _cached_pack_info(song_id: str, results_root: Path, audio_bitrate: str = "16
     except Exception:
         return None
     if meta.get("fingerprint") != fp or meta.get("schema_version") != PACK_SCHEMA_VERSION:
+        return None
+    if not _is_valid_pack_zip(zp):
         return None
     try:
         size_bytes = int(zp.stat().st_size)

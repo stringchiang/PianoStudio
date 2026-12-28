@@ -95,16 +95,26 @@ def _run_audio_separator(
     )
 
 
-def _encode_wav_array_to_mp3(data, sr: int, out_mp3: Path, bitrate: str = "192k") -> Path:
+def _encode_wav_array_to_mp3(
+    data,
+    sr: int,
+    out_mp3: Path,
+    bitrate: str = "192k",
+    *,
+    normalize: bool = True,
+) -> Path:
     """Encode a float32 stereo numpy array to MP3 via ffmpeg."""
     import numpy as np
     import soundfile as sf
 
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     arr = np.asarray(data, dtype=np.float32)
-    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-    if peak > 0.98:
-        arr = arr * (0.98 / peak)
+    if normalize:
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if peak > 0.98:
+            arr = arr * (0.98 / peak)
+    else:
+        arr = np.clip(arr, -1.0, 1.0)
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=str(out_mp3.parent)) as tf:
         tmp_wav = Path(tf.name)
     tmp_mp3 = out_mp3.with_name(f".{out_mp3.stem}.tmp.mp3")
@@ -194,18 +204,22 @@ def build_practice_stems_from_wavs(
         for ba in band_arrs:
             band += ba[:min_len]
 
-    # Shared headroom scaling so 100%+100%+100% sum never clips while preserving relative balance
+    # Shared headroom scaling across all stems & derived mixes so nothing clips while preserving relative balance
+    no_piano = (voc + band) if band is not None else voc
+    no_vocals = (pno + band) if band is not None else pno
     full_sum = voc + pno + (band if band is not None else 0.0)
-    sum_peak = float(np.max(np.abs(full_sum))) if full_sum.size else 0.0
-    if sum_peak > 0.98:
-        scale = 0.98 / sum_peak
+    peak_candidates = [full_sum, voc, pno, no_piano, no_vocals]
+    if band is not None:
+        peak_candidates.append(band)
+    max_peak = max((float(np.max(np.abs(a))) if a.size else 0.0) for a in peak_candidates)
+    if max_peak > 0.98:
+        scale = 0.98 / max_peak
         voc = voc * scale
         pno = pno * scale
         if band is not None:
             band = band * scale
-
-    no_piano = (voc + band) if band is not None else voc
-    no_vocals = (pno + band) if band is not None else pno
+        no_piano = no_piano * scale
+        no_vocals = no_vocals * scale
 
     stems_dir.mkdir(parents=True, exist_ok=True)
     # Prune any stale shifted stems from previous extractions
@@ -213,16 +227,16 @@ def build_practice_stems_from_wavs(
         if old_shift.is_dir():
             shutil.rmtree(old_shift, ignore_errors=True)
     files: list[str] = []
-    _encode_wav_array_to_mp3(voc, sr, stems_dir / "vocals.mp3")
+    _encode_wav_array_to_mp3(voc, sr, stems_dir / "vocals.mp3", normalize=False)
     files.append("vocals.mp3")
-    _encode_wav_array_to_mp3(pno, sr, stems_dir / "piano.mp3")
+    _encode_wav_array_to_mp3(pno, sr, stems_dir / "piano.mp3", normalize=False)
     files.append("piano.mp3")
     if band is not None:
-        _encode_wav_array_to_mp3(band, sr, stems_dir / "band.mp3")
+        _encode_wav_array_to_mp3(band, sr, stems_dir / "band.mp3", normalize=False)
         files.append("band.mp3")
-    _encode_wav_array_to_mp3(no_piano, sr, stems_dir / "no_piano.mp3")
+    _encode_wav_array_to_mp3(no_piano, sr, stems_dir / "no_piano.mp3", normalize=False)
     files.append("no_piano.mp3")
-    _encode_wav_array_to_mp3(no_vocals, sr, stems_dir / "no_vocals.mp3")
+    _encode_wav_array_to_mp3(no_vocals, sr, stems_dir / "no_vocals.mp3", normalize=False)
     files.append("no_vocals.mp3")
 
     meta = {
@@ -549,19 +563,22 @@ def build_shifted_stems(
                 bnd_arr = bnd_arr[:min_len]
 
             full_sum = voc_arr + pno_arr + (bnd_arr if bnd_arr is not None else 0.0)
-            sum_peak = float(np.max(np.abs(full_sum))) if full_sum.size else 0.0
-            if sum_peak > 0.98:
-                scale = 0.98 / sum_peak
+            peak_candidates = [full_sum, voc_arr, pno_arr]
+            if bnd_arr is not None:
+                peak_candidates.extend([bnd_arr, voc_arr + bnd_arr, pno_arr + bnd_arr])
+            max_peak = max((float(np.max(np.abs(a))) if a.size else 0.0) for a in peak_candidates)
+            if max_peak > 0.98:
+                scale = 0.98 / max_peak
                 voc_arr = voc_arr * scale
                 pno_arr = pno_arr * scale
                 if bnd_arr is not None:
                     bnd_arr = bnd_arr * scale
 
             out_dir.mkdir(parents=True, exist_ok=True)
-            _encode_wav_array_to_mp3(voc_arr, sr, out_dir / "vocals.mp3", bitrate=str(audio_bitrate))
-            _encode_wav_array_to_mp3(pno_arr, sr, out_dir / "piano.mp3", bitrate=str(audio_bitrate))
+            _encode_wav_array_to_mp3(voc_arr, sr, out_dir / "vocals.mp3", bitrate=str(audio_bitrate), normalize=False)
+            _encode_wav_array_to_mp3(pno_arr, sr, out_dir / "piano.mp3", bitrate=str(audio_bitrate), normalize=False)
             if bnd_arr is not None:
-                _encode_wav_array_to_mp3(bnd_arr, sr, out_dir / "band.mp3", bitrate=str(audio_bitrate))
+                _encode_wav_array_to_mp3(bnd_arr, sr, out_dir / "band.mp3", bitrate=str(audio_bitrate), normalize=False)
             else:
                 (out_dir / "band.mp3").unlink(missing_ok=True)
 

@@ -1,6 +1,7 @@
 """Safe single-video YouTube audio downloader via yt-dlp + ffmpeg."""
 from __future__ import annotations
 
+import math
 import re
 import urllib.parse
 from pathlib import Path
@@ -127,7 +128,15 @@ def download_youtube_audio(
         raise PianoSheetError("無法取得 YouTube 影片資訊")
     if info.get("is_live"):
         raise PianoSheetError("不支援 YouTube 直播串流")
-    duration = float(info.get("duration") or 0.0)
+    raw_dur = info.get("duration")
+    if raw_dur is None:
+        raise PianoSheetError("無法確認影片長度，為避免超長音訊已拒絕下載")
+    try:
+        duration = float(raw_dur)
+    except (TypeError, ValueError) as exc:
+        raise PianoSheetError("無法解析影片長度，已拒絕下載") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise PianoSheetError("影片長度異常，已拒絕下載")
     if duration > max_duration_s:
         raise PianoSheetError(
             f"影片長度超過 {max_duration_s // 60} 分鐘上限，請改用單曲影片"

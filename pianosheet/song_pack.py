@@ -182,18 +182,54 @@ def _collect_input_files(song_id: str, results_root: Path) -> list[tuple[str, Pa
     return items
 
 
+def _is_valid_pack_zip(zip_path: Path) -> bool:
+    """Return True iff zip_path is a readable ZIP containing a valid JSON manifest.json."""
+    if not zip_path.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            if "manifest.json" not in zf.namelist():
+                return False
+            data = json.loads(zf.read("manifest.json").decode("utf-8"))
+            return isinstance(data, dict)
+    except (OSError, zipfile.BadZipFile, KeyError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+
+
+def _file_content_digest(path: Path, size_bytes: int) -> str:
+    """Full SHA-256[:16] for files <=2MB; size + head/tail 64KB SHA-256[:16] for larger binaries."""
+    h = hashlib.sha256()
+    if size_bytes <= 2 * 1024 * 1024:
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+    else:
+        chunk_sz = 65536
+        h.update(str(size_bytes).encode("ascii"))
+        h.update(b"\0")
+        with path.open("rb") as f:
+            h.update(f.read(chunk_sz))
+            f.seek(max(0, size_bytes - chunk_sz))
+            h.update(f.read(chunk_sz))
+    return h.hexdigest()[:16]
+
+
 def compute_pack_fingerprint(
     song_id: str,
     results_root: Path,
     audio_bitrate: str = "160k",
 ) -> tuple[str, list[dict]]:
-    """Compute a deterministic SHA-256 fingerprint over schema/app version, bitrate, and source stats."""
+    """Compute a deterministic SHA-256 fingerprint over schema/app version, bitrate, and source stats + content digest."""
     _validate_song_id(song_id)
     raw_items = _collect_input_files(song_id, results_root)
     entries: list[dict] = []
     for rel_path, path in raw_items:
         try:
             st = path.stat()
+            content_fp = _file_content_digest(path, int(st.st_size))
         except OSError:
             continue
         entries.append(
@@ -201,6 +237,7 @@ def compute_pack_fingerprint(
                 "rel_path": rel_path.replace("\\", "/"),
                 "size_bytes": int(st.st_size),
                 "mtime_ns": int(st.st_mtime_ns),
+                "content_fp": content_fp,
             }
         )
     entries.sort(key=lambda e: e["rel_path"])
@@ -209,7 +246,7 @@ def compute_pack_fingerprint(
         "schema_version": SCHEMA_VERSION,
         "app_version": APP_VERSION,
         "audio_bitrate": str(audio_bitrate),
-        "sources": [[e["rel_path"], e["size_bytes"], e["mtime_ns"]] for e in entries],
+        "sources": [[e["rel_path"], e["size_bytes"], e["mtime_ns"], e["content_fp"]] for e in entries],
     }
     digest = hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
     return digest, entries
@@ -305,7 +342,12 @@ def export_song_pack(
     fp_before, _ = compute_pack_fingerprint(song_id, results_root, audio_bitrate=audio_bitrate)
     if not force and zip_path.is_file() and meta_path.is_file():
         cached_meta = _read_json_safe(meta_path)
-        if cached_meta and cached_meta.get("fingerprint") == fp_before and cached_meta.get("schema_version") == SCHEMA_VERSION:
+        if (
+            cached_meta
+            and cached_meta.get("fingerprint") == fp_before
+            and cached_meta.get("schema_version") == SCHEMA_VERSION
+            and _is_valid_pack_zip(zip_path)
+        ):
             log(f"Pack cache hit for {song_id} ({fp_before[:10]})")
             return {
                 "song_id": song_id,
@@ -869,15 +911,25 @@ def prewarm_and_pack_song(
             variant_dir = results_root / "v2-variants" / song_id / vkey
             report_path = variant_dir / "report.json"
             musicxml_path = variant_dir / f"{song_id}.piano.musicxml"
+            pdf_path = variant_dir / f"{song_id}.piano.pdf"
 
-            if not (report_path.is_file() and musicxml_path.is_file()):
+            has_meta_and_xml = report_path.is_file() and musicxml_path.is_file()
+            pdf_skipped = False
+            if has_meta_and_xml:
+                rep_doc = _read_json_safe(report_path) or {}
+                pdf_info = rep_doc.get("pdf") if isinstance(rep_doc.get("pdf"), dict) else {}
+                pdf_skipped = bool(pdf_info.get("skipped"))
+            has_pdf_or_skip = pdf_path.is_file() or pdf_skipped
+
+            if not (has_meta_and_xml and has_pdf_or_skip):
                 if run_variant_fn is not None:
+                    need_force = has_meta_and_xml and not has_pdf_or_skip
                     if log_cb is not None:
                         log_cb(f"正在預熱 {song_id}：{vkey}")
 
                     lock_context = variant_lock if variant_lock is not None else nullcontext()
                     with lock_context:
-                        run_variant_fn(song_id, profile, key_mode, fingering, force=False)
+                        run_variant_fn(song_id, profile, key_mode, fingering, force=need_force)
 
         ensure_white_key_shifted_stems(
             song_id,

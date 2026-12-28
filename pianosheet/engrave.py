@@ -521,15 +521,62 @@ def export_musicxml_and_midi(score, xml_path: Path, mid_path: Path) -> None:
     mid_path.parent.mkdir(parents=True, exist_ok=True)
     score.write("musicxml", fp=str(xml_path))
 
-    # Extract initial tempo
-    bpm = 120.0
-    for mm in score.recurse().getElementsByClass(tempo.MetronomeMark):
-        if mm.number is not None:
-            bpm = max(30.0, float(mm.number))
-            break
-    sec_per_ql = 60.0 / bpm
+    # Extract all tempo marks along the score timeline for piecewise-linear ql -> sec mapping
+    tempo_events: list[tuple[float, float]] = []
+    if score.parts:
+        bar_ql_acc = 0.0
+        for m in score.parts[0].getElementsByClass(stream.Measure):
+            for mm in m.getElementsByClass(tempo.MetronomeMark):
+                if mm.number is not None:
+                    off_ql = bar_ql_acc + float(mm.offset or 0.0)
+                    bpm_val = max(30.0, float(mm.number))
+                    if tempo_events and abs(tempo_events[-1][0] - off_ql) < 1e-6:
+                        tempo_events[-1] = (off_ql, bpm_val)
+                    else:
+                        tempo_events.append((off_ql, bpm_val))
+            bar_ql = float(m.highestTime)
+            if bar_ql <= 0.0 and getattr(m, "barDuration", None) is not None:
+                bar_ql = float(m.barDuration.quarterLength)
+            bar_ql_acc += bar_ql
+    if not tempo_events:
+        for mm in score.recurse().getElementsByClass(tempo.MetronomeMark):
+            if mm.number is not None:
+                tempo_events.append((0.0, max(30.0, float(mm.number))))
+                break
+    if not tempo_events:
+        tempo_events = [(0.0, 120.0)]
+    if tempo_events[0][0] > 1e-6:
+        tempo_events.insert(0, (0.0, tempo_events[0][1]))
 
-    pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
+    # Build piecewise-linear segments: (seg_start_ql, seg_start_sec, bpm)
+    tempo_segs: list[tuple[float, float, float]] = []
+    cur_sec = 0.0
+    for idx, (t_ql, t_bpm) in enumerate(tempo_events):
+        if idx > 0:
+            prev_ql, prev_bpm = tempo_events[idx - 1]
+            cur_sec += (t_ql - prev_ql) * (60.0 / prev_bpm)
+        tempo_segs.append((t_ql, cur_sec, t_bpm))
+
+    def ql_to_sec(ql: float) -> float:
+        seg_ql, seg_sec, seg_bpm = tempo_segs[0]
+        for s_ql, s_sec, s_bpm in tempo_segs:
+            if ql >= s_ql - 1e-9:
+                seg_ql, seg_sec, seg_bpm = s_ql, s_sec, s_bpm
+            else:
+                break
+        return max(0.0, seg_sec + (ql - seg_ql) * (60.0 / seg_bpm))
+
+    initial_bpm = tempo_segs[0][2]
+    pm = pretty_midi.PrettyMIDI(initial_tempo=initial_bpm)
+    if len(tempo_segs) > 1:
+        res = pm.resolution
+        pm._tick_scales = [
+            (int(round(s_ql * res)), 60.0 / (s_bpm * res))
+            for s_ql, _s_sec, s_bpm in tempo_segs
+        ]
+        if hasattr(pm, "_update_tick_to_time"):
+            last_ql = max(s_ql for s_ql, _s_sec, _s_bpm in tempo_segs)
+            pm._update_tick_to_time(int(round((last_ql + 16.0) * res)))
 
     # Copy time signature changes from first part
     if score.parts:
@@ -538,7 +585,7 @@ def export_musicxml_and_midi(score, xml_path: Path, mid_path: Path) -> None:
             for ts in m.getElementsByClass(meter.TimeSignature):
                 pm.time_signature_changes.append(
                     pretty_midi.TimeSignature(
-                        int(ts.numerator), int(ts.denominator), bar_start_ql * sec_per_ql
+                        int(ts.numerator), int(ts.denominator), ql_to_sec(bar_start_ql)
                     )
                 )
             bar_ql = float(m.highestTime)
@@ -560,8 +607,8 @@ def export_musicxml_and_midi(score, xml_path: Path, mid_path: Path) -> None:
                 pretty_midi.Note(
                     velocity=vel,
                     pitch=midi,
-                    start=start_ql * sec_per_ql,
-                    end=(start_ql + dur_ql) * sec_per_ql,
+                    start=ql_to_sec(start_ql),
+                    end=ql_to_sec(start_ql + dur_ql),
                 )
             )
         pm.instruments.append(inst)

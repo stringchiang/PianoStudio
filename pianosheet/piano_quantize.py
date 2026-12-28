@@ -116,17 +116,18 @@ def build_measures_from_beats(
     bar_end_last = max(end_s, bar_starts[-1] + meter_num * med_ibi)
 
     measures: list[MeasureInfo] = []
-    for k, t_start in enumerate(bar_starts):
-        t_end = bar_starts[k + 1] if k + 1 < len(bar_starts) else bar_end_last
-        if t_end <= t_start + 1e-4:
-            t_end = t_start + meter_num * med_ibi
+    slot_cursor = 0
+    m_idx = 0
+    if use_downbeats and db_indices[0] > 0:
+        pickup_beats = db_indices[0]
+        pickup_slots = max(1, pickup_beats * SLOTS_PER_BEAT)
         measures.append(
             MeasureInfo(
-                index=k,
-                start_s=round(t_start, 4),
-                end_s=round(t_end, 4),
-                slot_start=k * bar_slots,
-                slot_end=(k + 1) * bar_slots,
+                index=m_idx,
+                start_s=round(clean_beats[0], 4),
+                end_s=round(bar_starts[0], 4),
+                slot_start=0,
+                slot_end=pickup_slots,
                 leading_rest_slots=0,
                 trailing_rest_slots=0,
                 meter_num=meter_num,
@@ -134,6 +135,29 @@ def build_measures_from_beats(
                 structure="",
             )
         )
+        slot_cursor = pickup_slots
+        m_idx += 1
+
+    for k, t_start in enumerate(bar_starts):
+        t_end = bar_starts[k + 1] if k + 1 < len(bar_starts) else bar_end_last
+        if t_end <= t_start + 1e-4:
+            t_end = t_start + meter_num * med_ibi
+        measures.append(
+            MeasureInfo(
+                index=m_idx,
+                start_s=round(t_start, 4),
+                end_s=round(t_end, 4),
+                slot_start=slot_cursor,
+                slot_end=slot_cursor + bar_slots,
+                leading_rest_slots=0,
+                trailing_rest_slots=0,
+                meter_num=meter_num,
+                meter_den=4,
+                structure="",
+            )
+        )
+        slot_cursor += bar_slots
+        m_idx += 1
     return measures, bpm, meter_num, 4, grid_mode
 
 

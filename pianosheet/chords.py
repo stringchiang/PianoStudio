@@ -54,9 +54,20 @@ QUALITY_TABLE: dict[str, tuple[tuple[int, ...], str]] = {
     "sus2": ((0, 2, 7), "suspended-second"),
     "sus4(b7)": ((0, 5, 7, 10), "suspended-fourth"),
     "9": ((0, 4, 7, 10, 14), "dominant-ninth"),
+    "7b9": ((0, 4, 7, 10, 13), "dominant-ninth"),
+    "7(b9)": ((0, 4, 7, 10, 13), "dominant-ninth"),
+    "7#9": ((0, 4, 7, 10, 15), "dominant-ninth"),
+    "7(#9)": ((0, 4, 7, 10, 15), "dominant-ninth"),
+    "add9": ((0, 4, 7, 14), "major"),
+    "maj(9)": ((0, 4, 7, 14), "major"),
+    "maj(2)": ((0, 2, 4, 7), "major"),
+    "min(9)": ((0, 3, 7, 14), "minor"),
+    "madd9": ((0, 3, 7, 14), "minor"),
     "maj9": ((0, 4, 7, 11, 14), "major-ninth"),
     "min9": ((0, 3, 7, 10, 14), "minor-ninth"),
     "m9": ((0, 3, 7, 10, 14), "minor-ninth"),
+    "11": ((0, 4, 7, 10, 14, 17), "dominant-11th"),
+    "13": ((0, 4, 7, 10, 14, 21), "dominant-13th"),
     "5": ((0, 7), "power"),
 }
 
@@ -224,6 +235,18 @@ def parse_harte_chord(symbol: str, key_tonic: str = "C", key_mode: str = "major"
         intervals, kind = QUALITY_TABLE["7"]
     else:
         intervals, kind = ((0, 4, 7), "major")
+
+    # Apply common parenthesized degree additions (e.g. "(9)", "(b9)", "(#9)", "(b5)") when not exact-matched
+    if quality not in QUALITY_TABLE:
+        deg_add_map = {"9": 14, "b9": 13, "#9": 15, "11": 17, "#11": 18, "13": 21, "b13": 20, "b5": 6, "#5": 8, "2": 2, "4": 5, "6": 9, "7": 11, "b7": 10}
+        extra_iv = list(intervals)
+        for grp in re.findall(r"\(([^)]+)\)", quality):
+            for tok in grp.split(","):
+                tk = tok.strip()
+                if tk in deg_add_map and deg_add_map[tk] not in extra_iv:
+                    extra_iv.append(deg_add_map[tk])
+        if len(extra_iv) != len(intervals):
+            intervals = tuple(sorted(extra_iv))
 
     bass_name: str | None = None
     bass_pc = root_pc

@@ -53,6 +53,14 @@ def _get_song_lock(song_id: str) -> threading.Lock:
 
 def lyrics_path(song_id: str, results_root: Path) -> Path:
     """Return canonical path `results_root / 'v2-lyrics' / song_id / 'lyrics.json'`."""
+    from pianosheet.score_assets import _is_valid_segment
+
+    if not _is_valid_segment(song_id):
+        raise ValueError(f"Invalid song_id: {song_id!r}")
+    base = (results_root / "v2-lyrics").resolve()
+    target = (base / song_id / "lyrics.json").resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"Invalid song_id path escape: {song_id!r}")
     return results_root / "v2-lyrics" / song_id / "lyrics.json"
 
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pianosheet.common as common_mod
 from pianosheet.common import (
     APP_VERSION,
     LYRICS_VENV_PYTHON,
@@ -25,6 +26,7 @@ from pianosheet.common import (
     SS2_VENV_PYTHON,
     TRACK_A_MODELS_DIR,
     TRACK_A_VENV_PYTHON,
+    UNIFIED_VENV_PYTHON,
     detect_torch_device,
     get_app_dir,
     get_data_dir,
@@ -112,9 +114,17 @@ def test_dev_defaults_when_env_unset() -> str:
         assert get_app_dir() == REPO_ROOT, get_app_dir()
         assert get_data_dir() == REPO_ROOT / "results", get_data_dir()
         assert get_guide_dir() == REPO_ROOT / "Docs" / "guide", get_guide_dir()
-        assert get_python_exe("track_a") == TRACK_A_VENV_PYTHON
-        assert get_python_exe("sheetsage2") == SS2_VENV_PYTHON
-        assert get_python_exe("lyrics") == LYRICS_VENV_PYTHON
+        for role, role_default in (
+            ("track_a", TRACK_A_VENV_PYTHON),
+            ("sheetsage2", SS2_VENV_PYTHON),
+            ("lyrics", LYRICS_VENV_PYTHON),
+        ):
+            expected = (
+                role_default
+                if role_default.is_file()
+                else (UNIFIED_VENV_PYTHON if UNIFIED_VENV_PYTHON.is_file() else role_default)
+            )
+            assert get_python_exe(role) == expected, (role, get_python_exe(role), expected)
         assert get_musescore_exe() == MUSESCORE_EXE
         assert get_ss2_snapshot_dir() == SS2_SNAPSHOT_DIR
         assert get_track_a_models_dir() == TRACK_A_MODELS_DIR
@@ -918,6 +928,69 @@ def test_desktop_headless_smoke() -> str:
     return "headless smoke exited 0, /api/health ok+offline, seeded Data, shut down cleanly without torch"
 
 
+def test_unified_venv_fallback() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        unified_py = root / ".venv" / "Scripts" / "python.exe"
+        unified_py.parent.mkdir(parents=True, exist_ok=True)
+        unified_py.write_bytes(b"")
+
+        legacy_py = root / ".venv-track-a" / "Scripts" / "python.exe"
+        legacy_py.parent.mkdir(parents=True, exist_ok=True)
+        legacy_py.write_bytes(b"")
+
+        override_py = root / "override" / "python.exe"
+        missing_py = root / "missing" / "python.exe"
+        missing_unified = root / "no-venv" / "python.exe"
+
+        # 1. Role venv missing + UNIFIED_VENV_PYTHON exists -> all roles resolve to unified_py
+        with (
+            patch.object(common_mod, "TRACK_A_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "SS2_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "LYRICS_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "UNIFIED_VENV_PYTHON", unified_py),
+            _clean_pianosheet_env(),
+        ):
+            for role in ("track_a", "sheetsage2", "lyrics"):
+                assert get_python_exe(role) == unified_py, (role, get_python_exe(role))
+
+        # 2. Legacy role venv exists -> legacy wins for that role, others fall back to unified_py
+        with (
+            patch.object(common_mod, "TRACK_A_VENV_PYTHON", legacy_py),
+            patch.object(common_mod, "SS2_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "LYRICS_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "UNIFIED_VENV_PYTHON", unified_py),
+            _clean_pianosheet_env(),
+        ):
+            assert get_python_exe("track_a") == legacy_py
+            assert get_python_exe("sheetsage2") == unified_py
+            assert get_python_exe("lyrics") == unified_py
+
+        # 3. PIANOSHEET_PYTHON_EXE env override wins over both legacy and unified
+        with (
+            patch.object(common_mod, "TRACK_A_VENV_PYTHON", legacy_py),
+            patch.object(common_mod, "SS2_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "LYRICS_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "UNIFIED_VENV_PYTHON", unified_py),
+            _clean_pianosheet_env({"PIANOSHEET_PYTHON_EXE": str(override_py)}),
+        ):
+            for role in ("track_a", "sheetsage2", "lyrics"):
+                assert get_python_exe(role) == override_py, (role, get_python_exe(role))
+
+        # 4. Both role venv and UNIFIED_VENV_PYTHON missing -> returns role default
+        with (
+            patch.object(common_mod, "TRACK_A_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "SS2_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "LYRICS_VENV_PYTHON", missing_py),
+            patch.object(common_mod, "UNIFIED_VENV_PYTHON", missing_unified),
+            _clean_pianosheet_env(),
+        ):
+            for role in ("track_a", "sheetsage2", "lyrics"):
+                assert get_python_exe(role) == missing_py, (role, get_python_exe(role))
+
+    return "env override > legacy role venv > unified .venv > role default PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Dev defaults when env unset", test_dev_defaults_when_env_unset),
@@ -940,6 +1013,7 @@ def run_self_test() -> int:
         ("18 seed_sample_songs once & no reseed", test_seed_sample_songs_once_and_no_reseed_after_delete),
         ("19 single-instance mutex & Job Object", test_single_instance_mutex_and_job_object),
         ("20 desktop headless smoke", test_desktop_headless_smoke),
+        ("21 Unified .venv fallback precedence", test_unified_venv_fallback),
     ]
     passed = 0
     for name, fn in tests:

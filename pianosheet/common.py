@@ -17,6 +17,12 @@ SS2_SNAPSHOT_DIR = REPO_ROOT / "Datasets" / "sheetsage2" / "SheetSage2"
 TRACK_A_VENV_PYTHON = REPO_ROOT / ".venv-track-a" / "Scripts" / "python.exe"
 TRACK_A_MODELS_DIR = REPO_ROOT / "Datasets" / "track-a-models"
 LYRICS_VENV_PYTHON = REPO_ROOT / ".venv-lyrics" / "Scripts" / "python.exe"
+UNIFIED_VENV_PYTHON = (
+    REPO_ROOT
+    / ".venv"
+    / ("Scripts" if sys.platform == "win32" else "bin")
+    / ("python.exe" if sys.platform == "win32" else "python")
+)
 
 
 def _env_path(var_name: str, default: Path) -> Path:
@@ -40,7 +46,14 @@ def get_guide_dir() -> Path:
 
 
 def get_python_exe(role: str) -> Path:
-    """Return the worker Python executable for the given role."""
+    """Return the worker Python executable for the given role.
+
+    Resolution precedence:
+    1. ``PIANOSHEET_PYTHON_EXE`` environment override (portable desktop / custom env).
+    2. Role-specific legacy venv (``.venv-track-a``, ``.venv-sheetsage2``, ``.venv-lyrics``) if present.
+    3. Unified repo ``.venv`` (``UNIFIED_VENV_PYTHON``) if present (single-venv GitHub install).
+    4. Role-specific default path (so callers report an actionable path if no venv exists).
+    """
     role_map = {
         "track_a": TRACK_A_VENV_PYTHON,
         "sheetsage2": SS2_VENV_PYTHON,
@@ -48,7 +61,15 @@ def get_python_exe(role: str) -> Path:
     }
     if role not in role_map:
         raise ValueError(f"Unknown python role {role!r}; expected one of {tuple(role_map)}")
-    return _env_path("PIANOSHEET_PYTHON_EXE", role_map[role])
+    env_val = os.environ.get("PIANOSHEET_PYTHON_EXE", "").strip()
+    if env_val:
+        return Path(env_val)
+    role_path = role_map[role]
+    if role_path.is_file():
+        return role_path
+    if UNIFIED_VENV_PYTHON.is_file():
+        return UNIFIED_VENV_PYTHON
+    return role_path
 
 
 def get_musescore_exe() -> Path:

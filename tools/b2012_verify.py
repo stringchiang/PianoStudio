@@ -456,7 +456,6 @@ def check_chroma(audio_path: Path, track_id: str, tracklist: dict, features_dir:
         res["note"] = f"chroma prep failed: {e!r} → degraded"
         return res
 
-    res["available"] = True
     dt = bc["dt_s"] if bc["dt_s"] > 1e-6 else HOP / SR
     ms_same = int(round(search_same_s / dt))
     ms_oth = int(round(search_others_s / dt))
@@ -517,6 +516,7 @@ def check_chroma(audio_path: Path, track_id: str, tracklist: dict, features_dir:
 
     res["others_max_corr"] = round(float(others_max), 4)
     res["margin"] = round(float(same_best["corr"]) - float(others_max), 4)
+    res["available"] = True
     res["ok"] = chroma_margin_ok(same_best["corr"], others_max, same_min, margin_min)
     if not res["ok"]:
         why = []

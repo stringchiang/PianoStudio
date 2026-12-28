@@ -472,7 +472,7 @@ def _read_roformer_inst_urls() -> dict[str, str]:
                 continue
             for key in (ROFORMER_INST_CKPT, ROFORMER_INST_YAML):
                 val = mapping.get(key)
-                if isinstance(val, str) and val.startswith("http"):
+                if isinstance(val, str) and val.startswith("https://"):
                     urls[key] = val
     except (OSError, json.JSONDecodeError):
         pass
@@ -487,19 +487,39 @@ def _find_roformer_inst_local(filename: str) -> Path | None:
     return None
 
 
-def _download_file(url: str, dest: Path, timeout_s: int = 120) -> Path:
+def _download_file(
+    url: str,
+    dest: Path,
+    timeout_s: int = 120,
+    *,
+    expected_sha256: str | None = None,
+    min_bytes: int = 1,
+    allow_http: bool = False,
+) -> Path:
+    if not allow_http and not str(url).lower().startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS download URL: {url}")
+    import hashlib
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "PianoStudio-Builder/2.0"})
     try:
+        hasher = hashlib.sha256()
+        total = 0
         with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp_path.open("wb") as out:
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
+                hasher.update(chunk)
+                total += len(chunk)
                 out.write(chunk)
-        if tmp_path.stat().st_size <= 0:
-            raise RuntimeError(f"Downloaded file is empty: {url}")
+        if total < max(1, min_bytes):
+            raise RuntimeError(f"Downloaded file too small ({total} < {min_bytes} bytes): {url}")
+        if expected_sha256 is not None:
+            got = hasher.hexdigest().lower()
+            want = expected_sha256.strip().lower()
+            if got != want:
+                raise RuntimeError(f"SHA-256 mismatch for {url}: got {got}, expected {want}")
         tmp_path.replace(dest)
     except Exception:
         if tmp_path.exists():

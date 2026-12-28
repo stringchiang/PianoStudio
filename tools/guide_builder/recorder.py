@@ -111,7 +111,11 @@ def start_local_ui_server(port: int = 7891) -> subprocess.Popen[str]:
         stderr=subprocess.DEVNULL,
         text=True,
     )
-    wait_for_server(f"http://127.0.0.1:{port}/api/songs", timeout_s=20.0)
+    try:
+        wait_for_server(f"http://127.0.0.1:{port}/api/songs", timeout_s=20.0)
+    except Exception:
+        stop_local_ui_server(proc)
+        raise
     return proc
 
 

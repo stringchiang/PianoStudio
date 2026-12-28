@@ -42,11 +42,16 @@ def validate_input(data: dict, path: Path) -> None:
     chords = data["chords"]
     if not isinstance(chords, list) or not chords:
         raise ArrangeError(f"{path.name}:chords 為空")
+    prev_start: float | None = None
     for i, c in enumerate(chords):
         if not isinstance(c, dict) or not {"start", "end", "chord"} <= set(c):
             raise ArrangeError(f"{path.name}:chords[{i}] 缺欄位:{c!r}")
-        if not float(c["end"]) > float(c["start"]):
+        s_val, e_val = float(c["start"]), float(c["end"])
+        if not e_val > s_val:
             raise ArrangeError(f"{path.name}:chords[{i}] end<=start:{c!r}")
+        if prev_start is not None and s_val < prev_start - 1e-9:
+            raise ArrangeError(f"{path.name}:chords[{i}] 時間未遞增:{s_val} < {prev_start}")
+        prev_start = s_val
     if len(data["beats"]) < 2:
         raise ArrangeError(f"{path.name}:beats 不足(<2)")
     if not data["downbeats"]:

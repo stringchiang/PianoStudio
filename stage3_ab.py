@@ -125,13 +125,24 @@ def build_times(duration_s: float) -> list[float]:
 # 对比(§9.2)
 # ---------------------------------------------------------------------------
 def event_overlap(ref_notes: list[dict], est_notes: list[dict]) -> dict:
-    """事件級重疊:ref 每 onset ±150ms 内且有同 pc est onset → matched。"""
+    """事件級重疊:1-對-1 匹配(每個 est onset 至多配對 1 個 ref onset, ±150ms 同 pc)。"""
     def onsets(notes):
         return sorted((float(x["start_s"]), int(x["pitch_midi"]) % 12) for x in notes)
     ro, eo = onsets(ref_notes), onsets(est_notes)
+    used_est: set[int] = set()
     matched = 0
     for rt, rpc in ro:
-        if any(abs(rt - et) <= EVENT_WINDOW_S and rpc == epc for et, epc in eo):
+        best_j = None
+        best_dt = float("inf")
+        for j, (et, epc) in enumerate(eo):
+            if j in used_est or rpc != epc:
+                continue
+            dt = abs(rt - et)
+            if dt <= EVENT_WINDOW_S and dt < best_dt:
+                best_dt = dt
+                best_j = j
+        if best_j is not None:
+            used_est.add(best_j)
             matched += 1
     return {"n_ref_onsets": len(ro), "n_matched": matched,
             "ratio": round(matched / len(ro), 4) if ro else None}
@@ -139,6 +150,11 @@ def event_overlap(ref_notes: list[dict], est_notes: list[dict]) -> dict:
 
 def compare_sides(ref_notes: list[dict], est_notes: list[dict]) -> dict:
     """两側 note 列 → mir_eval 五指標(同一時間軸、無聲填 -1)。"""
+    if not ref_notes and not est_notes:
+        empty_metrics = {short: None for short in METRIC_KEYS}
+        empty_metrics["event_overlap_ref_to_est"] = event_overlap(ref_notes, est_notes)
+        return {"metrics": empty_metrics, "empty": True,
+                "n_ref_notes": 0, "n_est_notes": 0, "duration_s": 0.0}
     import mir_eval
     import numpy as np
     dur = max([float(x["end_s"]) for x in ref_notes + est_notes] or [1.0])
@@ -413,14 +429,30 @@ def main(argv: list | None = None) -> int:
             audio = _resolve_audio(melody.get("source_audio", ""))
             ss2_dir = args.out_dir / song_id / "ss2"
             ss2_mid = ss2_dir / "melody_vocal.mid"
+            fp_file = ss2_dir / ".audio_fp"
+            import hashlib as _hl
+            _st = audio.stat() if audio.is_file() else None
+            _cur_fp = ""
+            if _st is not None:
+                _h = _hl.sha256()
+                _h.update(str(_st.st_size).encode("ascii") + b"\0")
+                with audio.open("rb") as _af:
+                    _h.update(_af.read(65536))
+                    if _st.st_size > 65536:
+                        _af.seek(max(0, _st.st_size - 65536))
+                        _h.update(_af.read(65536))
+                _cur_fp = _h.hexdigest()[:16]
+            fp_match = bool(_cur_fp and fp_file.is_file() and fp_file.read_text(encoding="utf-8").strip() == _cur_fp)
             t_infer = None
-            if not args.skip_ss2_run and not ss2_mid.is_file():
+            if not args.skip_ss2_run and not (ss2_mid.is_file() and fp_match):
                 info = run_ss2_infer(audio, ss2_dir)
                 if info["exit"] != 0 or not info["melody_vocal_mid"]:
                     raise LeadSheetError(
                         f"SheetSage2 推理失敗(exit={info['exit']}, "
                         f"melody_vocal.mid={info['melody_vocal_mid']})。"
                         f"stderr 末段:{info['stderr_tail']}")
+                if _cur_fp:
+                    fp_file.write_text(_cur_fp, encoding="utf-8")
                 t_infer = info["elapsed_s"]
             if not ss2_mid.is_file():
                 raise LeadSheetError(f"缺少 SheetSage2 輸出:{ss2_mid}"

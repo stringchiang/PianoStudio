@@ -383,7 +383,11 @@ def process_song(json_path: Path, audio_path: Path, out_dir: Path,
     from stage3_melody import extract_raw_notes, observed_metrics, postprocess_filter
     from stage3_separate import separate_vocals
 
-    song_out = out_dir / json_path.stem
+    # Validate A2 JSON BEFORE running expensive Demucs / Basic Pitch (M9)
+    a2_data = json.loads(json_path.read_text(encoding="utf-8"))
+    validate_input(a2_data, json_path)
+
+    song_out = out_dir / sanitize_stage3_song_id(json_path.stem)
     demucs_info = separate_vocals(audio_path, song_out, model=demucs_model)
     raw_all = extract_raw_notes(Path(demucs_info["vocals_path"]), bp_set)
     n_before = len(raw_all)

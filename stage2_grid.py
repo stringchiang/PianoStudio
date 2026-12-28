@@ -57,6 +57,10 @@ def estimate_grid(beats: list[float], downbeats: list[float],
         if abs(beats[j] - t) > med_ibi / 2 + 1e-6:
             raise ArrangeError(
                 f"downbeat {t:.3f} 无法对到任何 beat(最近偏離 {abs(beats[j]-t):.3f}s)")
+        if db_idx and j <= db_idx[-1]:
+            raise ArrangeError(
+                f"downbeat {t:.3f} 與前一個 downbeat 對映到同一個 beat index {j}（將產生空小節）"
+            )
         db_idx.append(j)
 
     diffs = [b - a for a, b in zip(db_idx, db_idx[1:])]

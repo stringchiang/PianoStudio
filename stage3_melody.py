@@ -67,22 +67,22 @@ def postprocess_filter(notes: list[RawNote]) -> tuple[list[RawNote], int]:
     确定性);單遍扫描(過濾後不重扫——先驗写死、不做迭代收斂)。
     回傳 (保留列, 剔除數)。
     """
-    kept = list(notes)
-    removed = 0
+    n = len(notes)
+    dropped: set[int] = set()
     i = 0
-    while i + 1 < len(kept):
-        a, b = kept[i], kept[i + 1]
+    while i + 1 < n:
+        a, b = notes[i], notes[i + 1]
         dur_a = a.end_s - a.start_s
         dur_b = b.end_s - b.start_s
         if (dur_a * 1000 < SHORT_NOTE_MS and dur_b * 1000 < SHORT_NOTE_MS
                 and abs(a.pitch_midi - b.pitch_midi) > SHORT_INTERVAL_ST):
-            drop = a if dur_a < dur_b else (b if dur_b < dur_a else b)
-            kept.remove(drop)
-            removed += 1
-            # 不移動 i:移除後新的相鄰對需要再検(确定性:由左至右收斂)
+            drop_idx = i if dur_a < dur_b else i + 1
+            dropped.add(drop_idx)
+            i += 2  # True single-pass: do not re-scan newly adjacent pair
         else:
             i += 1
-    return kept, removed
+    kept = [nt for idx, nt in enumerate(notes) if idx not in dropped]
+    return kept, len(dropped)
 
 
 def observed_metrics(notes: list[RawNote]) -> dict:

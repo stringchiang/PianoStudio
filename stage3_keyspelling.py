@@ -90,7 +90,8 @@ def ks_rank(chroma: np.ndarray) -> list[tuple[float, str, str]]:
 
 
 def estimate_key(chroma: np.ndarray) -> dict:
-    """K-S 估計:回傳 {tonic, mode, margin, top2, uncertain}(§7.1)。"""
+    """K-S 估計:回傳 {tonic, mode, margin, top2, uncertain, empty_chroma}(§7.1)。"""
+    empty_chroma = bool(float(np.sum(np.abs(chroma))) <= 1e-12)
     ranked = ks_rank(chroma)
     if not ranked:
         raise LeadSheetError("K-S 估計失敗(空排名)")
@@ -100,7 +101,8 @@ def estimate_key(chroma: np.ndarray) -> dict:
             "r_top1": round(best[0], 4), "r_top2": round(second[0], 4),
             "margin": round(margin, 4),
             "top2": f"{second[1]} {second[2]}",
-            "uncertain": margin < KEY_MARGIN_UNCERTAIN}
+            "uncertain": True if empty_chroma else (margin < KEY_MARGIN_UNCERTAIN),
+            "empty_chroma": empty_chroma}
 
 
 def build_chroma(chord_segments: list[dict], notes: list[RawNote]) -> np.ndarray:
@@ -132,10 +134,11 @@ def diatonic_map(tonic_name: str, mode: str) -> tuple[dict[int, tuple[str, int]]
     字母自 tonic 字母順序推導;alter = (pc − 字母自然 pc) mod 12 映到 (-6, 6]。
     含 E#/B#/Cb 等理論拼法(F# 調的 E#、Gb 調的 Cb 等)——music21 accidental= 可構造。
     """
-    if tonic_name not in ROOTS:
+    key_sig_roots = {**ROOTS, "Cb": 11}
+    if tonic_name not in key_sig_roots:
         raise LeadSheetError(f"tonic 名不在 17 名表内:{tonic_name!r}")
     letter0 = tonic_name[0]
-    tonic_pc = ROOTS[tonic_name]
+    tonic_pc = key_sig_roots[tonic_name]
     deg = MAJOR_DEG if mode == "major" else MINOR_DEG
     out: dict[int, tuple[str, int]] = {}
     names: set[str] = set()
@@ -170,9 +173,17 @@ def spell_melody_note(midi: int, tonic_name: str, mode: str) -> tuple[tuple[str,
     """
     dmap, _names = diatonic_map(tonic_name, mode)
     pc = midi % 12
+    key_sig_roots = {**ROOTS, "Cb": 11}
     if pc in dmap:
         step, alter = dmap[pc]
         override = False
+    elif mode == "minor" and pc == (key_sig_roots[tonic_name] + 11) % 12:
+        # Harmonic-minor leading tone (e.g. C# in D minor, F# in G minor)
+        step = _LETTERS[(_LETTERS.index(tonic_name[0]) + 6) % 7]
+        alter = (pc - _NAT_PC[step]) % 12
+        if alter > 6:
+            alter -= 12
+        override = True
     elif pc in NATURAL_SPELL:
         step, alter = NATURAL_SPELL[pc]
         override = False

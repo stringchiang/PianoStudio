@@ -51,7 +51,8 @@ def parse_key_signature(text: str) -> tuple[str, str]:
     if not m:
         raise ArrangeError(f"无法解析 --key-signature:{text!r}(例:G#m、Cb、Am)")
     root, suffix = m.group(1), (m.group(2) or "")
-    if root not in ROOTS:
+    key_sig_roots = {**ROOTS, "Cb": 11}
+    if root not in key_sig_roots:
         raise ArrangeError(f"--key-signature 根音不在 17 名表内:{root!r}")
     mode = "minor" if suffix[:1] == "m" else "major"   # 小写 m* = minor;M*/無 = major
     return root, mode

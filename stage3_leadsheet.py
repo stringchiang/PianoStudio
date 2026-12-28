@@ -94,7 +94,11 @@ def main(argv: list | None = None) -> int:
         print("錯誤:没有處理目标", file=sys.stderr)
         return 2
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"錯誤:無法建立輸出目錄 {args.out_dir}: {exc}", file=sys.stderr)
+        return 2
     print(f"階段 3 lead sheet v1:{len(picked)} 首 | demucs={args.demucs_model} "
           f"bp={args.bp_params} key={args.key or '(K-S 估計)'} out={args.out_dir}")
     failures: dict[str, str] = {}

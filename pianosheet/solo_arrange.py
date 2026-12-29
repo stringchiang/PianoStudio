@@ -5,15 +5,41 @@ import copy
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-
+from pianosheet.arrange import _build_chord_slices
 from pianosheet.chords import spell_midi_in_key
 from pianosheet.common import (
     MeasureInfo,
+    ParsedChord,
     PianoSheetError,
     ScoreNote,
     SongBlueprint,
 )
+from pianosheet.solo_features import (
+    LowEndGroove,
+    MeasurePianoConf,
+    MelodyBuildResult,
+    build_continuous_melody,
+    coalesce_repeated_melody_notes,
+    compute_measure_piano_confidence,
+    extract_low_end_groove,
+    nearest_active_melody_onset,
+)
+
+__all__ = [
+    "PROFILE_BROKEN_LH_SPAN",
+    "LowEndGroove",
+    "MeasurePianoConf",
+    "MelodyBuildResult",
+    "SoloArrangeResult",
+    "arrange_solo_piano",
+    "build_continuous_melody",
+    "build_safe_solo_fallback",
+    "coalesce_repeated_melody_notes",
+    "compute_measure_piano_confidence",
+    "extract_low_end_groove",
+    "nearest_active_melody_onset",
+    "sanitize_solo_notes",
+]
 
 PROFILE_BROKEN_LH_SPAN: dict[str, int] = {
     "solo_novice": 0,
@@ -22,452 +48,564 @@ PROFILE_BROKEN_LH_SPAN: dict[str, int] = {
     "solo_concert": 16,
 }
 
-_RH_RANGE_BY_LEVEL: dict[str, tuple[int, int]] = {
-    "novice": (60, 79),
-    "beginner": (60, 79),
-    "standard": (60, 81),
-    "concert": (60, 84),
+_LEVEL_LIMITS: dict[str, tuple[int, int, int, int]] = {
+    "standard": (3, 10, 2, 12),
+    "concert": (4, 12, 3, 12),
 }
 
 
 @dataclass(frozen=True)
-class MeasurePianoConf:
-    measure_index: int
-    confident: bool
-    note_count: int
-    mean_velocity: float
-    bar_rms_ratio: float | None
-
-
-@dataclass(frozen=True)
-class LowEndGroove:
-    signal_source: str  # "band_stem_lowpass_180hz" | "orig_audio_lowpass_180hz" | "unavailable"
-    peak_slots: frozenset[int]
-    bar_rel_peak_slots: dict[int, list[int]]
-
-
-@dataclass(frozen=True)
-class MelodyBuildResult:
+class SoloArrangeResult:
     notes: list[ScoreNote]
-    active_melody_onsets: set[int]
-    target_topline: dict[int, int]
-    bar_sources: dict[int, str]
     solo_source: str
-    vocal_bar_count: int
-    ins_filled_bar_count: int
-    vocal_register_anchor: int | None
+    bar_sources: dict[int, str]
+    vocal_bars: list[int]
+    active_melody_onsets: set[int]
+    effective_vocal_onsets: set[int]
+    target_topline: dict[int, int]
+    lyric_coalesce_map: dict[int, int]
+    coalesced_count: int
+    hybrid_fused_bars: int
+    low_end_signal_source: str
+    low_end_peak_slots: frozenset[int]
+    raw_vocal_onsets: set[int]
 
 
-def nearest_active_melody_onset(
-    slot: int,
-    active_onsets: set[int],
-    target_topline: dict[int, int],
-    window: int = 1,
-) -> tuple[int, int] | None:
-    """Return (nearest_onset, topline_midi) within ±window; ties pick lower pitch (stricter ceiling)."""
-    if slot in active_onsets and slot in target_topline:
-        return (slot, target_topline[slot])
-    cands = [
-        s for s in range(slot - window, slot + window + 1)
-        if s in active_onsets and s in target_topline
-    ]
-    if not cands:
-        return None
-    best = min(cands, key=lambda s: (abs(s - slot), target_topline[s], s))
-    return (best, target_topline[best])
+def _is_compound_b9_clash(top: int, p: int) -> bool:
+    """Exact compound flat-9 clash rejection when p <= top - 3 (allows M7 = 11 semitones)."""
+    diff = top - p
+    return diff >= 13 and (diff % 12) == 1
 
 
-def _load_audio_mono(path: Path, sr: int = 22050) -> tuple[np.ndarray, int] | None:
-    if not path.is_file():
-        return None
-    try:
-        import librosa
-
-        y, _ = librosa.load(str(path), sr=sr, mono=True)
-        if y.size == 0:
-            return None
-        return np.asarray(y, dtype=np.float32), sr
-    except Exception:
-        return None
+def _place_bass_root(pc: int, lo: int = 36, hi: int = 52) -> int:
+    cands = [o + (pc % 12) for o in (24, 36, 48) if lo <= o + (pc % 12) <= hi]
+    if cands:
+        return cands[0] if cands[0] >= 36 else cands[-1]
+    return max(24, min(hi, 36 + (pc % 12)))
 
 
-def _seg_rms(y: np.ndarray, sr: int, start_s: float, end_s: float) -> float:
-    i0 = max(0, min(y.size, int(round(start_s * sr))))
-    i1 = max(i0, min(y.size, int(round(end_s * sr))))
-    if i1 <= i0:
-        return 0.0
-    seg = y[i0:i1].astype(np.float64)
-    return float(np.sqrt(np.mean(seg * seg)))
-
-
-def compute_measure_piano_confidence(
-    measures: list[MeasureInfo],
-    track_a_notes: list[ScoreNote],
-    piano_wav_path: Path | None,
-    audio_path: Path | None,
-    ta_rms_ratio: float | None,
-    ta_sep_mode: str | None = None,
-) -> tuple[dict[int, MeasurePianoConf], bool]:
-    """Compute per-bar Track A piano confidence and sparse-aware global bleed guard."""
-    p_audio = _load_audio_mono(piano_wav_path) if piano_wav_path is not None else None
-    o_audio = _load_audio_mono(audio_path) if audio_path is not None else None
-    has_audio = p_audio is not None and o_audio is not None
-
-    confs: dict[int, MeasurePianoConf] = {}
-    for m in measures:
-        bar_notes = [n for n in track_a_notes if m.slot_start <= n.slot_on < m.slot_end]
-        n_cnt = len(bar_notes)
-        mean_vel = float(sum(n.velocity for n in bar_notes) / n_cnt) if n_cnt else 0.0
-        bar_ratio: float | None = None
-        if has_audio:
-            py, sr = p_audio  # type: ignore[misc]
-            oy, _ = o_audio   # type: ignore[misc]
-            p_rms = _seg_rms(py, sr, m.start_s, m.end_s)
-            o_rms = _seg_rms(oy, sr, m.start_s, m.end_s)
-            bar_ratio = p_rms / max(1e-6, o_rms)
-
-        if bar_ratio is None:
-            confident = n_cnt >= 2 and mean_vel >= 32.0
-        else:
-            confident = (
-                n_cnt >= 2
-                and mean_vel >= 32.0
-                and (bar_ratio >= 0.08 or (n_cnt >= 4 and bar_ratio >= 0.045))
-            )
-        confs[m.index] = MeasurePianoConf(
-            measure_index=m.index,
-            confident=confident,
-            note_count=n_cnt,
-            mean_velocity=mean_vel,
-            bar_rms_ratio=bar_ratio,
-        )
-
-    # Pure solo-piano input without separation is never blocked by bleed guard
-    if ta_sep_mode == "none":
-        return confs, False
-
-    global_disabled = False
-    if has_audio:
-        has_strong_bar = any(
-            c.bar_rms_ratio is not None and c.bar_rms_ratio >= 0.15 for c in confs.values()
-        )
-        if ta_rms_ratio is not None and ta_rms_ratio < 0.03 and not has_strong_bar:
-            global_disabled = True
-        else:
-            active_bars = [
-                c for c in confs.values() if c.note_count >= 2 and c.bar_rms_ratio is not None
-            ]
-            if active_bars:
-                ratios = [float(c.bar_rms_ratio) for c in active_bars if c.bar_rms_ratio is not None]
-                if ratios and (sum(ratios) / len(ratios)) < 0.12 and max(ratios) < 0.18:
-                    global_disabled = True
-    elif ta_rms_ratio is not None and ta_rms_ratio < 0.03:
-        global_disabled = True
-
-    return confs, global_disabled
-
-
-def extract_low_end_groove(
-    measures: list[MeasureInfo],
-    band_mp3_path: Path | None,
-    audio_path: Path | None,
-) -> LowEndGroove:
-    """Extract <180 Hz rhythmic onset peaks using pure numpy.fft.rfft (zero scipy dependency)."""
-    if not measures:
-        return LowEndGroove("unavailable", frozenset(), {})
-
-    loaded: tuple[np.ndarray, int] | None = None
-    src_label = "unavailable"
-    if band_mp3_path is not None:
-        loaded = _load_audio_mono(band_mp3_path, sr=22050)
-        if loaded is not None:
-            src_label = "band_stem_lowpass_180hz"
-    if loaded is None and audio_path is not None:
-        loaded = _load_audio_mono(audio_path, sr=22050)
-        if loaded is not None:
-            src_label = "orig_audio_lowpass_180hz"
-    if loaded is None:
-        return LowEndGroove("unavailable", frozenset(), {})
-
-    y, sr = loaded
-    n = y.size
-    if n < 256:
-        return LowEndGroove(src_label, frozenset(), {})
-
-    # Pure numpy FFT zero-phase low-pass mask (< 180 Hz)
-    spec = np.fft.rfft(y.astype(np.float64))
-    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
-    spec[freqs > 180.0] = 0.0
-    y_lp = np.fft.irfft(spec, n=n)
-
-    hop = 256  # ~11.6 ms
-    frame_len = 512
-    n_frames = max(1, (n - frame_len) // hop + 1)
-    rms = np.zeros(n_frames, dtype=np.float64)
-    for idx in range(n_frames):
-        s0 = idx * hop
-        seg = y_lp[s0 : s0 + frame_len]
-        rms[idx] = np.sqrt(np.mean(seg * seg)) if seg.size else 0.0
-
-    # Half-wave rectified energy flux
-    flux = np.zeros_like(rms)
-    if n_frames > 1:
-        flux[1:] = np.maximum(0.0, rms[1:] - rms[:-1])
-
-    abs_peaks: set[int] = set()
-    bar_rel: dict[int, list[int]] = {}
-    for m in measures:
-        dur_s = m.end_s - m.start_s
-        if dur_s <= 1e-4 or m.total_slots <= 0:
-            continue
-        slot_vals = np.zeros(m.total_slots, dtype=np.float64)
-        for rel in range(m.total_slots):
-            t_a = m.start_s + (rel / m.total_slots) * dur_s
-            t_b = m.start_s + ((rel + 1) / m.total_slots) * dur_s
-            f_a = max(0, min(n_frames, int(t_a * sr / hop)))
-            f_b = max(f_a + 1, min(n_frames, int(np.ceil(t_b * sr / hop))))
-            if f_a < n_frames:
-                slot_vals[rel] = float(np.max(flux[f_a:f_b]))
-        mean_v = float(np.mean(slot_vals))
-        std_v = float(np.std(slot_vals))
-        thresh = mean_v + 0.8 * std_v
-        if thresh <= 1e-6:
-            continue
-        rels: list[int] = []
-        for rel in range(m.total_slots):
-            v = slot_vals[rel]
-            if v <= thresh:
-                continue
-            left = slot_vals[rel - 1] if rel > 0 else 0.0
-            right = slot_vals[rel + 1] if rel + 1 < m.total_slots else 0.0
-            if v >= left and v >= right:
-                rels.append(rel)
-                abs_peaks.add(m.slot_start + rel)
-        if rels:
-            bar_rel[m.index] = rels
-
-    return LowEndGroove(src_label, frozenset(abs_peaks), bar_rel)
-
-
-def _clamp_segment_octave(notes: list[ScoreNote], lo: int, hi: int) -> None:
-    if not notes:
-        return
-    med_list = sorted(n.midi for n in notes)
-    med = med_list[len(med_list) // 2]
-    while med > hi - 2:
-        for n in notes:
-            n.midi -= 12
-        med -= 12
-    while med < lo + 2:
-        for n in notes:
-            n.midi += 12
-        med += 12
-    for n in notes:
-        while n.midi > hi and n.midi - 12 >= lo:
-            n.midi -= 12
-        while n.midi < lo and n.midi + 12 <= hi:
-            n.midi += 12
-
-
-def _dedupe_monophonic(notes: list[ScoreNote]) -> list[ScoreNote]:
-    if not notes:
-        return []
-    by_on: dict[int, ScoreNote] = {}
-    for nt in notes:
-        prev = by_on.get(nt.slot_on)
-        if prev is None or (nt.midi, nt.dur_slots, nt.velocity) > (prev.midi, prev.dur_slots, prev.velocity):
-            by_on[nt.slot_on] = nt
-    ordered = [by_on[k] for k in sorted(by_on)]
-    for i in range(len(ordered) - 1):
-        if ordered[i].slot_off > ordered[i + 1].slot_on:
-            ordered[i].slot_off = ordered[i + 1].slot_on
-    return [n for n in ordered if n.slot_off > n.slot_on]
-
-
-def build_continuous_melody(
-    bp: SongBlueprint,
-    track_a_notes: list[ScoreNote] | None,
-    level: str,
-    piano_conf: dict[int, MeasurePianoConf] | None = None,
-    global_disabled: bool = False,
-    ta_sep_mode: str | None = None,
-) -> MelodyBuildResult:
-    """Stitch vocal, instrumental, and confident Track A topline into a continuous RH Voice 1 melody."""
-    lo, hi = _RH_RANGE_BY_LEVEL.get(level, (60, 81))
-    measures = bp.measures
-    if not measures:
-        raise PianoSheetError("No valid vocal, instrumental, or confident piano melody source available for solo arrangement")
-
-    has_any_vocal = bool(bp.vocal_notes)
-    ta_rh = [n for n in (track_a_notes or []) if n.staff == "RH"]
-
-    bar_sources: dict[int, str] = {}
-    vocal_raw: list[ScoreNote] = []
-    nonvocal_by_bar: dict[int, list[ScoreNote]] = {}
-
-    for m in measures:
-        v_hits = [n for n in bp.vocal_notes if n.slot_on < m.slot_end and n.slot_off > m.slot_start]
-        if v_hits:
-            bar_sources[m.index] = "vocal"
-            continue
-        i_hits = [n for n in bp.ins_notes if n.slot_on < m.slot_end and n.slot_off > m.slot_start]
-        if i_hits:
-            bar_sources[m.index] = "ins"
-            nonvocal_by_bar[m.index] = [
-                copy.copy(n) for n in i_hits if m.slot_start <= n.slot_on < m.slot_end
-            ]
-            continue
-        ta_hits = [n for n in ta_rh if m.slot_start <= n.slot_on < m.slot_end]
-        allow_ta = (
-            bool(ta_hits)
-            and not global_disabled
-            and (
-                ta_sep_mode == "none"
-                or piano_conf is None
-                or (m.index in piano_conf and piano_conf[m.index].confident)
-            )
-        )
-        if allow_ta:
-            bar_sources[m.index] = "track_a"
-            by_on: dict[int, ScoreNote] = {}
-            for nt in ta_hits:
-                prev = by_on.get(nt.slot_on)
-                if prev is None or (nt.midi, nt.velocity) > (prev.midi, prev.velocity):
-                    by_on[nt.slot_on] = nt
-            nonvocal_by_bar[m.index] = [copy.copy(by_on[k]) for k in sorted(by_on)]
-        else:
-            bar_sources[m.index] = "empty"
-
-    # Collect vocal notes (preserving full durations including cross-barline sustains)
-    vocal_raw = [copy.copy(n) for n in bp.vocal_notes]
-    for n in vocal_raw:
-        n.staff = "RH"
-        n.voice = 1
-        n.pedal_slot_off = None
-        n.velocity = max(68, n.velocity)
-
-    # Vocal-only octave clamping so added intro/interlude never shifts vocal register
-    vocal_anchor: int | None = None
-    if vocal_raw:
-        _clamp_segment_octave(vocal_raw, lo, hi)
-        vocal_anchor = min(n.midi for n in vocal_raw)
-
-    # Clamp each contiguous non-vocal segment independently
-    nonvocal_notes: list[ScoreNote] = []
-    seg_acc: list[ScoreNote] = []
-    for m in measures:
-        src = bar_sources[m.index]
-        if src in {"ins", "track_a"}:
-            seg_acc.extend(nonvocal_by_bar.get(m.index, []))
-        elif seg_acc:
-            _clamp_segment_octave(seg_acc, lo, hi)
-            nonvocal_notes.extend(seg_acc)
-            seg_acc = []
-    if seg_acc:
-        _clamp_segment_octave(seg_acc, lo, hi)
-        nonvocal_notes.extend(seg_acc)
-
-    for n in nonvocal_notes:
-        n.staff = "RH"
-        n.voice = 1
-        n.pedal_slot_off = None
-        n.velocity = max(66, n.velocity)
-
-    # Clip non-vocal notes so they never overlap into subsequent vocal entries
-    if vocal_raw:
-        first_vocal_on = min(n.slot_on for n in vocal_raw)
-        vocal_onsets_sorted = sorted(n.slot_on for n in vocal_raw)
-        clipped_nv: list[ScoreNote] = []
-        for n in nonvocal_notes:
-            nxt_v = next((vo for vo in vocal_onsets_sorted if vo > n.slot_on), None)
-            if n.slot_on < first_vocal_on and n.slot_off > first_vocal_on:
-                n.slot_off = first_vocal_on
-            elif nxt_v is not None and n.slot_off > nxt_v:
-                n.slot_off = nxt_v
-            if n.slot_off > n.slot_on:
-                clipped_nv.append(n)
-        nonvocal_notes = clipped_nv
-
-    combined = _dedupe_monophonic(sorted(vocal_raw + nonvocal_notes, key=lambda n: (n.slot_on, -n.midi)))
-    if not combined:
-        raise PianoSheetError(
-            "No valid vocal, instrumental, or confident piano melody source available for solo arrangement"
-        )
-
-    for n in combined:
-        n.spelling = spell_midi_in_key(n.midi, bp.key_tonic, bp.key_mode)
-        n.staff = "RH"
-        n.voice = 1
-        n.pedal_slot_off = None
-
-    active_onsets = {n.slot_on for n in combined}
-    topline = {n.slot_on: n.midi for n in combined}
-    vocal_bar_count = sum(1 for v in bar_sources.values() if v == "vocal")
-    ins_filled_count = sum(1 for v in bar_sources.values() if v in {"ins", "track_a"})
-    solo_source = "track_b_vocal" if has_any_vocal else "track_a_topline"
-
-    return MelodyBuildResult(
-        notes=combined,
-        active_melody_onsets=active_onsets,
-        target_topline=topline,
-        bar_sources=bar_sources,
-        solo_source=solo_source,
-        vocal_bar_count=vocal_bar_count,
-        ins_filled_bar_count=ins_filled_count,
-        vocal_register_anchor=vocal_anchor,
-    )
-
-
-def _find_measure(slot: int, measures: list[MeasureInfo]) -> MeasureInfo | None:
-    for m in measures:
-        if m.slot_start <= slot < m.slot_end:
-            return m
+def _active_chord_at(slot: int, slices: list) -> ParsedChord | None:
+    for sl in slices:
+        if sl.slot_on <= slot < sl.slot_off:
+            return sl.chord
     return None
 
 
-def coalesce_repeated_melody_notes(
-    melody_notes: list[ScoreNote],
+def _chord_pcs(ch: ParsedChord | None) -> set[int]:
+    if ch is None or ch.is_rest:
+        return set()
+    return {(ch.root_pc + iv) % 12 for iv in (ch.intervals or (0, 4, 7))}
+
+
+def _fold_or_replace_pitch(
+    raw_p: int,
+    top: int,
+    bass_midi: int,
+    used_pcs: set[int],
+    chord_pcs: set[int],
+) -> int | None:
+    """Shift conflicting Track A pitch down by octaves <= top - 3, respecting b9 & bass rules."""
+    p = raw_p
+    while p > top - 3:
+        p -= 12
+
+    def _ok(cand: int) -> bool:
+        if cand < 36 or cand > top - 3:
+            return False
+        if bass_midi >= 0 and cand < bass_midi and cand < 48:
+            return False
+        if (cand % 12) in used_pcs and cand != bass_midi and cand != bass_midi - 12:
+            return False
+        if _is_compound_b9_clash(top, cand):
+            return False
+        return True
+
+    if _ok(p):
+        return p
+    lo_c = max(48, bass_midi + 5) if bass_midi >= 0 else 48
+    cands = [
+        c for c in range(top - 3, lo_c - 1, -1)
+        if (not chord_pcs or (c % 12) in chord_pcs) and _ok(c)
+    ]
+    return cands[0] if cands else None
+
+
+def _fuse_measure_beta(
+    m: MeasureInfo,
+    ta_notes: list[ScoreNote],
+    mel_notes: list[ScoreNote],
+    active_onsets: set[int],
+    target_topline: dict[int, int],
+    slices: list,
+    level: str,
+    max_rh_notes: int,
+    max_rh_span: int,
+    max_lh_notes: int,
+) -> list[ScoreNote]:
+    """Scheme Beta (Breathing Dialogue) fusion for one confident Track A measure."""
+    out: list[ScoreNote] = []
+    bar_ta = [copy.copy(n) for n in ta_notes if m.slot_start <= n.slot_on < m.slot_end]
+    bar_ta.sort(key=lambda n: (n.slot_on, n.midi))
+    max_rh_inner = 1 if level == "standard" else 2
+    sorted_active = sorted(active_onsets)
+
+    by_on: dict[int, list[ScoreNote]] = {}
+    for nt in bar_ta:
+        nt.pedal_slot_off = None
+        by_on.setdefault(nt.slot_on, []).append(nt)
+
+    def _held_melody_at(slot: int) -> ScoreNote | None:
+        for mn in mel_notes:
+            if mn.slot_on <= slot < mn.slot_off:
+                return mn
+        return None
+
+    emitted_lh = False
+    for s_on, grp in sorted(by_on.items()):
+        ch = _active_chord_at(s_on, slices)
+        c_pcs = _chord_pcs(ch)
+        bass_midi = _place_bass_root(ch.bass_pc if ch.bass_pc >= 0 else ch.root_pc) if ch else -1
+        hit = nearest_active_melody_onset(s_on, active_onsets, target_topline, window=1)
+        nxt_mel_on = next((ao for ao in sorted_active if ao > s_on), m.slot_end)
+
+        lh_cands = [n for n in grp if n.staff == "LH" or n.midi < 55]
+        rh_cands = [n for n in grp if n not in lh_cands]
+
+        if hit is not None:
+            _t_near, top = hit
+            lh_picked: list[ScoreNote] = []
+            for ln in sorted(lh_cands, key=lambda x: x.midi):
+                if len(lh_picked) >= max_lh_notes:
+                    break
+                p = ln.midi
+                while p >= top - 2 and p - 12 >= 28:
+                    p -= 12
+                if p < 28 or p >= top - 2 or _is_compound_b9_clash(top, p):
+                    continue
+                if lh_picked and (p - lh_picked[0].midi) > 12:
+                    continue
+                ln.midi = p
+                ln.staff = "LH"
+                ln.voice = 1
+                ln.reason = "fused_lh"
+                ln.slot_off = min(ln.slot_off, m.slot_end)
+                lh_picked.append(ln)
+            out.extend(lh_picked)
+            if lh_picked:
+                emitted_lh = True
+
+            used_pcs: set[int] = {top % 12}
+            for ln in lh_picked:
+                used_pcs.add(ln.midi % 12)
+            inner_picked: list[ScoreNote] = []
+            for rn in sorted(rh_cands, key=lambda x: (-x.velocity, x.midi)):
+                if len(inner_picked) >= max_rh_inner or len(inner_picked) + 1 >= max_rh_notes:
+                    break
+                fp = _fold_or_replace_pitch(rn.midi, top, bass_midi, used_pcs, c_pcs)
+                if fp is None or (top - fp) > max_rh_span:
+                    continue
+                rn.midi = fp
+                rn.staff = "RH"
+                rn.voice = 2
+                rn.reason = "fused_rh_inner"
+                rn.slot_off = min(rn.slot_off, m.slot_end)
+                if rn.slot_off > rn.slot_on:
+                    inner_picked.append(rn)
+                    used_pcs.add(fp % 12)
+            out.extend(inner_picked)
+        else:
+            held = _held_melody_at(s_on)
+            allow_fill = (held is None) or ((s_on - held.slot_on) >= 4)
+            lh_picked = []
+            for ln in sorted(lh_cands, key=lambda x: x.midi):
+                if len(lh_picked) >= max_lh_notes:
+                    break
+                if lh_picked and (ln.midi - lh_picked[0].midi) > 12:
+                    continue
+                ln.staff = "LH"
+                ln.voice = 1
+                ln.reason = "fused_lh"
+                ln.slot_off = min(ln.slot_off, m.slot_end)
+                lh_picked.append(ln)
+            out.extend(lh_picked)
+            if lh_picked:
+                emitted_lh = True
+
+            if allow_fill:
+                for rn in sorted(rh_cands, key=lambda x: (-x.midi, -x.velocity))[:max_rh_inner]:
+                    rn.staff = "RH"
+                    rn.voice = 2
+                    rn.reason = "fused_fill"
+                    rn.slot_off = min(rn.slot_off, m.slot_end)
+                    if held is not None and rn.midi >= held.midi + 3:
+                        if level == "concert" and (rn.midi - held.midi) <= max_rh_span:
+                            rn.slot_off = min(rn.slot_off, nxt_mel_on)
+                        else:
+                            while rn.midi > held.midi - 3 and rn.midi - 12 >= 48:
+                                rn.midi -= 12
+                            rn.slot_off = min(rn.slot_off, nxt_mel_on)
+                    elif held is not None and rn.midi > held.midi:
+                        rn.slot_off = min(rn.slot_off, nxt_mel_on)
+                    if rn.midi > target_topline.get(nxt_mel_on, 127):
+                        rn.slot_off = min(rn.slot_off, nxt_mel_on)
+                    if rn.slot_off > rn.slot_on:
+                        out.append(rn)
+
+    if not emitted_lh:
+        for sl in slices:
+            if sl.measure_index != m.index:
+                continue
+            r_midi = _place_bass_root(sl.chord.bass_pc if sl.chord.bass_pc >= 0 else sl.chord.root_pc)
+            out.append(ScoreNote(sl.slot_on, sl.slot_off, r_midi, "LH", 68, "inferred", "fused_lh_backfill", voice=1))
+    return out
+
+
+def _pick_chord_tone_below(
+    top: int,
+    chord: ParsedChord | None,
+    min_midi: int,
+    max_span: int,
+    prefer_intervals: tuple[int, ...],
+) -> int | None:
+    c_pcs = _chord_pcs(chord)
+    for iv in prefer_intervals:
+        cand = top - iv
+        if cand >= min_midi and (top - cand) <= max_span and (not c_pcs or (cand % 12) in c_pcs) and not _is_compound_b9_clash(top, cand):
+            return cand
+    for cand in range(top - 3, max(min_midi, top - max_span) - 1, -1):
+        if (not c_pcs or (cand % 12) in c_pcs) and not _is_compound_b9_clash(top, cand):
+            return cand
+    return None
+
+
+def _build_broken_arp_pitches(ch: ParsedChord, max_broken_span: int = 16) -> list[int]:
+    """Build 1-5-8 or 1-5-10 sequential LH arpeggio pitches within max_broken_span."""
+    bass_pc = ch.bass_pc if ch.bass_pc >= 0 else ch.root_pc
+    root = _place_bass_root(bass_pc, 36, 48)
+    fifth = root + ((ch.root_pc + 7 - root) % 12)
+    if fifth <= root:
+        fifth += 12
+    octave = root + 12
+    third_pc = (ch.root_pc + (3 if "min" in ch.quality or "dim" in ch.quality else 4)) % 12
+    tenth = root + 12 + ((third_pc - (root % 12)) % 12)
+    if tenth - root > max_broken_span:
+        tenth = octave
+    if fifth - root > 12:
+        fifth = octave
+    return [root, fifth, octave, tenth]
+
+
+def _generate_measure_texture(
+    m: MeasureInfo,
+    mel_notes: list[ScoreNote],
+    slices: list,
+    level: str,
+    groove: LowEndGroove,
+    max_rh_notes: int,
+    max_rh_span: int,
+) -> list[ScoreNote]:
+    """Stage 4: Multi-layer rule-based solo texture for one non-fused measure."""
+    out: list[ScoreNote] = []
+    sec = (m.structure or "").strip().lower()
+    bar_slices = [sl for sl in slices if sl.measure_index == m.index]
+    is_compound = m.meter_den == 8 and m.meter_num in {6, 9, 12}
+    step = 2
+    broken_lim = PROFILE_BROKEN_LH_SPAN.get(f"solo_{level}", 16)
+
+    for sl in bar_slices:
+        dur = sl.slot_off - sl.slot_on
+        if dur <= 0:
+            continue
+        root, fifth, octave, tenth = _build_broken_arp_pitches(sl.chord, broken_lim)
+
+        if sec == "chorus":
+            lh_pair = (root, octave) if (level == "concert" and octave - root <= 12) else (root, fifth if fifth - root <= 12 else root)
+            lh_pair = tuple(dict.fromkeys(lh_pair))
+            bar_peaks = sorted(s for s in groove.peak_slots if sl.slot_on <= s < sl.slot_off)
+            if bar_peaks:
+                pts = sorted({sl.slot_on, *bar_peaks})
+                for i, p_on in enumerate(pts):
+                    p_off = pts[i + 1] if i + 1 < len(pts) else sl.slot_off
+                    if p_off > p_on:
+                        for lp in lh_pair:
+                            out.append(ScoreNote(p_on, p_off, lp, "LH", 82 if i == 0 else 76, "inferred", "solo_lh_chorus", voice=1))
+            elif dur >= 12:
+                for p_on, p_off, vel in ((sl.slot_on, sl.slot_on + 6, 84), (sl.slot_on + 6, sl.slot_on + 8, 74), (sl.slot_on + 8, sl.slot_off, 80)):
+                    for lp in lh_pair:
+                        out.append(ScoreNote(p_on, p_off, lp, "LH", vel, "inferred", "solo_lh_chorus", voice=1))
+            else:
+                for lp in lh_pair:
+                    out.append(ScoreNote(sl.slot_on, sl.slot_off, lp, "LH", 80, "inferred", "solo_lh_chorus", voice=1))
+        elif sec in {"pre-chorus", "prechorus", "bridge"}:
+            pat = [root, fifth, octave, fifth]
+            cur, idx = sl.slot_on, 0
+            while cur < sl.slot_off:
+                nxt = min(sl.slot_off, cur + step)
+                out.append(ScoreNote(cur, nxt, pat[idx % len(pat)], "LH", 76 if idx % 2 == 0 else 70, "inferred", "solo_lh_arp", voice=1))
+                cur, idx = nxt, idx + 1
+        else:
+            if is_compound:
+                pat = [root, fifth, tenth]
+            elif dur >= 8:
+                pat = [root, fifth, tenth if tenth != octave else octave, fifth]
+            else:
+                pat = [root, fifth]
+            cur, idx = sl.slot_on, 0
+            while cur < sl.slot_off:
+                nxt = min(sl.slot_off, cur + step)
+                out.append(ScoreNote(cur, nxt, pat[idx % len(pat)], "LH", 72 if idx % 2 == 0 else 66, "inferred", "solo_lh_arp", voice=1))
+                cur, idx = nxt, idx + 1
+
+    bar_mel = [n for n in mel_notes if m.slot_start <= n.slot_on < m.slot_end]
+    for mn in bar_mel:
+        ch = _active_chord_at(mn.slot_on, slices)
+        top = mn.midi
+        rel = mn.slot_on - m.active_slot_start
+        is_strong = (rel % 4 == 0)
+        if sec == "chorus":
+            if level == "concert" and top - 12 >= 48 and max_rh_span >= 12:
+                out.append(ScoreNote(mn.slot_on, mn.slot_off, top - 12, "RH", max(60, mn.velocity - 8), "inferred", "solo_rh_oct", voice=1))
+            if max_rh_notes >= 3:
+                inner = _pick_chord_tone_below(top, ch, 52, min(max_rh_span, 9), (4, 3, 7, 8, 9))
+                if inner is not None and inner != top - 12:
+                    out.append(ScoreNote(mn.slot_on, mn.slot_off, inner, "RH", max(56, mn.velocity - 14), "inferred", "solo_rh_harm", voice=1))
+        elif sec in {"pre-chorus", "prechorus", "bridge"} and (is_strong or mn.dur_slots >= 4):
+            inner = _pick_chord_tone_below(top, ch, 52, max_rh_span, (8, 9, 4, 3, 7))
+            if inner is not None:
+                out.append(ScoreNote(mn.slot_on, min(mn.slot_off, m.slot_end), inner, "RH", max(55, mn.velocity - 16), "inferred", "solo_rh_v2", voice=2))
+        elif sec in {"verse", "intro", "outro"} and is_strong and mn.dur_slots >= 4:
+            inner = _pick_chord_tone_below(top, ch, 52, max_rh_span, (9, 8, 4, 3))
+            if inner is not None:
+                out.append(ScoreNote(mn.slot_on, min(mn.slot_off, m.slot_end), inner, "RH", max(54, mn.velocity - 18), "inferred", "solo_rh_dyad", voice=(2 if level == "concert" else 1)))
+    return out
+
+
+def sanitize_solo_notes(
+    notes: list[ScoreNote],
     measures: list[MeasureInfo],
-) -> tuple[list[ScoreNote], int, dict[int, int]]:
-    """Conservatively coalesce weak-subdivision repeated same-pitch short melody hits."""
-    if not melody_notes:
-        return [], 0, {}
+    active_melody_onsets: set[int],
+    target_topline: dict[int, int],
+    key_tonic: str,
+    key_mode: str,
+    max_rh_notes: int,
+    max_rh_span: int,
+    max_lh_notes: int,
+    max_lh_span: int,
+) -> list[ScoreNote]:
+    """Enforce sounding-interval Topline, playability limits, non-crossing & music21 2-voice tie safety."""
+    work = [copy.copy(n) for n in notes if n.slot_off > n.slot_on and 21 <= n.midi <= 108]
+    for n in work:
+        n.pedal_slot_off = None
 
-    ordered = [copy.copy(n) for n in sorted(melody_notes, key=lambda n: (n.slot_on, -n.midi))]
-    out: list[ScoreNote] = [ordered[0]]
-    coalesced_count = 0
-    coalesce_map: dict[int, int] = {}
-    same_pitch_beat_hits = 1
+    cleaned: list[ScoreNote] = []
+    for n in work:
+        if n.staff == "RH":
+            if n.slot_on in target_topline and n.midi > target_topline[n.slot_on]:
+                continue
+            cross_ts = [t for t in active_melody_onsets if n.slot_on < t < n.slot_off and n.midi > target_topline[t]]
+            if cross_ts:
+                n.slot_off = min(cross_ts)
+            if n.slot_off <= n.slot_on:
+                continue
+        cleaned.append(n)
 
-    for cur in ordered[1:]:
-        prev = out[-1]
-        m_prev = _find_measure(prev.slot_on, measures)
-        m_cur = _find_measure(cur.slot_on, measures)
+    def _is_target(n: ScoreNote) -> bool:
+        return n.staff == "RH" and n.voice == 1 and n.slot_on in target_topline and n.midi == target_topline[n.slot_on]
 
-        same_bar = m_prev is not None and m_cur is not None and m_prev.index == m_cur.index
-        gap = cur.slot_on - prev.slot_off
-        merged_dur = cur.slot_off - prev.slot_on
+    def _prune_staff(items: list[ScoreNote], max_n: int, max_s: int, staff: str) -> list[ScoreNote]:
+        def _prio(x: ScoreNote) -> tuple:
+            if staff == "RH":
+                return (3 if _is_target(x) else (1 if x.voice == 1 else 0), x.velocity, x.midi)
+            return (1 if x.voice == 1 else 0, -x.midi, x.velocity)
 
-        if same_bar and prev.midi == cur.midi and (0 <= gap <= 1) and cur.slot_on // 4 == prev.slot_on // 4:
-            same_pitch_beat_hits += 1
+        onsets = sorted({x.slot_on for x in items})
+        alive = set(range(len(items)))
+        for s in onsets:
+            idxs = [i for i in alive if items[i].slot_on <= s < items[i].slot_off]
+            while len(idxs) > max_n:
+                dc = min((i for i in idxs if not _is_target(items[i])), key=lambda i: _prio(items[i]), default=None)
+                if dc is None:
+                    break
+                alive.remove(dc)
+                idxs.remove(dc)
+            while idxs and (max(items[i].midi for i in idxs) - min(items[i].midi for i in idxs)) > max_s:
+                dc = min((i for i in idxs if not _is_target(items[i])), key=lambda i: _prio(items[i]), default=None)
+                if dc is None:
+                    break
+                alive.remove(dc)
+                idxs.remove(dc)
+        return [items[i] for i in sorted(alive)]
+
+    rh = _prune_staff([n for n in cleaned if n.staff == "RH"], max_rh_notes, max_rh_span, "RH")
+    lh = _prune_staff([n for n in cleaned if n.staff == "LH"], max_lh_notes, max_lh_span, "LH")
+
+    safe_lh: list[ScoreNote] = []
+    for ln in lh:
+        while any(rn.slot_on < ln.slot_off and ln.slot_on < rn.slot_off and ln.midi >= rn.midi for rn in rh) and ln.midi - 12 >= 21:
+            ln.midi -= 12
+        if not any(rn.slot_on < ln.slot_off and ln.slot_on < rn.slot_off and ln.midi >= rn.midi for rn in rh):
+            safe_lh.append(ln)
+
+    merged: list[ScoreNote] = []
+    for src in (rh, safe_lh):
+        for vid in (1, 2):
+            v_notes = [n for n in src if n.voice == vid]
+            if not v_notes:
+                continue
+            by_on: dict[int, list[ScoreNote]] = {}
+            for n in v_notes:
+                by_on.setdefault(n.slot_on, []).append(n)
+            ons = sorted(by_on)
+            for idx, s_on in enumerate(ons):
+                nxt_on = ons[idx + 1] if idx + 1 < len(ons) else None
+                dedup: dict[int, ScoreNote] = {}
+                for n in by_on[s_on]:
+                    prev = dedup.get(n.midi)
+                    if prev is None or n.slot_off > prev.slot_off:
+                        dedup[n.midi] = n
+                for n in dedup.values():
+                    if nxt_on is not None and n.slot_off > nxt_on:
+                        n.slot_off = nxt_on
+                    if n.slot_off > n.slot_on:
+                        merged.append(n)
+
+    # music21 10.5.2 cross-barline 2-voice tie safety
+    bar_ends = sorted(m.slot_end for m in measures)
+    for n in merged:
+        if n.voice == 2:
+            for m in measures:
+                if m.slot_start <= n.slot_on < m.slot_end and n.slot_off > m.slot_end:
+                    n.slot_off = m.slot_end
+                    break
+    merged = [n for n in merged if n.slot_off > n.slot_on]
+
+    for staff in ("RH", "LH"):
+        st_notes = [n for n in merged if n.staff == staff]
+        if not st_notes:
+            continue
+        for b_end in bar_ends:
+            v1_cross = [n for n in st_notes if n.voice == 1 and n.slot_on < b_end < n.slot_off]
+            if not v1_cross:
+                continue
+            min_v1_on = min(n.slot_on for n in v1_cross)
+            v2_blockers = [n for n in st_notes if n.voice == 2 and min_v1_on < n.slot_on < b_end]
+            for b in v2_blockers:
+                if b in merged:
+                    merged.remove(b)
+                st_notes.remove(b)
+            for n in v1_cross:
+                if any(o.voice == 1 and n.slot_on < o.slot_on < b_end for o in st_notes):
+                    n.slot_off = max(n.slot_on + 1, b_end)
+
+    for n in merged:
+        n.spelling = spell_midi_in_key(n.midi, key_tonic, key_mode)
+        n.pedal_slot_off = None
+    merged.sort(key=lambda n: (n.slot_on, n.staff, n.voice, n.midi))
+    return merged
+
+
+def build_safe_solo_fallback(
+    bp: SongBlueprint,
+    melody: MelodyBuildResult,
+    max_lh_span: int = 12,
+) -> list[ScoreNote]:
+    """Deterministic safe fallback: monophonic RH Voice 1 melody + single-note LH chord roots."""
+    out = [copy.copy(n) for n in melody.notes]
+    for sl in _build_chord_slices(bp):
+        if sl.slot_off <= sl.slot_on:
+            continue
+        r_midi = _place_bass_root(sl.chord.bass_pc if sl.chord.bass_pc >= 0 else sl.chord.root_pc, 36, 48)
+        out.append(ScoreNote(sl.slot_on, sl.slot_off, r_midi, "LH", 68, "inferred", "safe_fallback_lh", voice=1))
+    return sanitize_solo_notes(
+        out, bp.measures, melody.active_melody_onsets, melody.target_topline,
+        bp.key_tonic, bp.key_mode,
+        max_rh_notes=1, max_rh_span=0, max_lh_notes=1, max_lh_span=min(12, max_lh_span),
+    )
+
+
+def arrange_solo_piano(
+    bp: SongBlueprint,
+    track_a_notes: list[ScoreNote] | None,
+    level: str,
+    piano_wav_path: Path | None = None,
+    band_mp3_path: Path | None = None,
+    ta_rms_ratio: float | None = None,
+    ta_sep_mode: str | None = None,
+) -> SoloArrangeResult:
+    """Run full Route A Stage 0-5 solo piano arrangement pipeline."""
+    if level not in _LEVEL_LIMITS:
+        raise PianoSheetError(f"Unsupported solo_arrange level: {level!r}")
+    max_rh_n, max_rh_s, max_lh_n, max_lh_s = _LEVEL_LIMITS[level]
+
+    ta_list = list(track_a_notes or [])
+    p_conf, global_disabled = compute_measure_piano_confidence(
+        bp.measures, ta_list, piano_wav_path, bp.audio_path, ta_rms_ratio, ta_sep_mode=ta_sep_mode
+    )
+    groove = extract_low_end_groove(bp.measures, band_mp3_path, bp.audio_path)
+
+    mel_res = build_continuous_melody(
+        bp, ta_list, level=level, piano_conf=p_conf, global_disabled=global_disabled, ta_sep_mode=ta_sep_mode
+    )
+    raw_vocal_onsets = {n.slot_on for n in bp.vocal_notes}
+
+    mel_notes, coalesced_count, coalesce_map = coalesce_repeated_melody_notes(mel_res.notes, bp.measures)
+    active_onsets = {n.slot_on for n in mel_notes}
+    target_topline = {n.slot_on: n.midi for n in mel_notes}
+    vocal_bars = sorted(m_idx for m_idx, src in mel_res.bar_sources.items() if src == "vocal")
+    vocal_bar_set = set(vocal_bars)
+    eff_vocal_onsets = {
+        n.slot_on for n in mel_notes
+        if any(m.index in vocal_bar_set and m.slot_start <= n.slot_on < m.slot_end for m in bp.measures)
+    }
+
+    slices = _build_chord_slices(bp)
+    arranged: list[ScoreNote] = [copy.copy(n) for n in mel_notes]
+    hybrid_fused_bars = 0
+
+    for m in bp.measures:
+        use_fusion = (
+            bool(ta_list)
+            and not global_disabled
+            and (ta_sep_mode == "none" or (m.index in p_conf and p_conf[m.index].confident))
+        )
+        if use_fusion:
+            arranged.extend(
+                _fuse_measure_beta(
+                    m, ta_list, mel_notes, active_onsets, target_topline, slices,
+                    level, max_rh_n, max_rh_s, max_lh_n,
+                )
+            )
+            hybrid_fused_bars += 1
         else:
-            same_pitch_beat_hits = 1
+            arranged.extend(
+                _generate_measure_texture(m, mel_notes, slices, level, groove, max_rh_n, max_rh_s)
+            )
 
-        can_merge = False
-        if same_bar and m_cur is not None and prev.midi == cur.midi and 0 <= gap <= 1:
-            rel = cur.slot_on - m_cur.active_slot_start
-            half_bar = max(2, m_cur.total_slots // 2)
-            is_strong = (rel == 0) or (rel == half_bar)
-            weak_sub = (rel % 2 == 1) or (same_pitch_beat_hits >= 3 and rel % 4 == 2)
-            if not is_strong and weak_sub and cur.dur_slots <= 2 and merged_dur <= 4:
-                can_merge = True
+    final_notes = sanitize_solo_notes(
+        arranged, bp.measures, active_onsets, target_topline,
+        bp.key_tonic, bp.key_mode,
+        max_rh_notes=max_rh_n, max_rh_span=max_rh_s, max_lh_notes=max_lh_n, max_lh_span=max_lh_s,
+    )
 
-        if can_merge:
-            prev.slot_off = max(prev.slot_off, cur.slot_off)
-            prev.velocity = max(prev.velocity, cur.velocity)
-            coalesced_count += 1
-            coalesce_map[cur.slot_on] = prev.slot_on
-        else:
-            out.append(cur)
+    if bp.vocal_notes and hybrid_fused_bars > 0:
+        solo_source = "hybrid_fusion"
+    elif bp.vocal_notes:
+        solo_source = "track_b_vocal"
+    else:
+        solo_source = "track_a_topline"
 
-    return out, coalesced_count, coalesce_map
+    return SoloArrangeResult(
+        notes=final_notes,
+        solo_source=solo_source,
+        bar_sources=mel_res.bar_sources,
+        vocal_bars=vocal_bars,
+        active_melody_onsets=active_onsets,
+        effective_vocal_onsets=eff_vocal_onsets,
+        target_topline=target_topline,
+        lyric_coalesce_map=coalesce_map,
+        coalesced_count=coalesced_count,
+        hybrid_fused_bars=hybrid_fused_bars,
+        low_end_signal_source=groove.signal_source,
+        low_end_peak_slots=groove.peak_slots,
+        raw_vocal_onsets=raw_vocal_onsets,
+    )

@@ -226,6 +226,114 @@ def _test_6_coalesce_repeated_melody_notes() -> str:
     return "coalesce_repeated_melody_notes weak-subdivision & map PASS"
 
 
+def _test_7_scheme_beta_fusion_and_b9_clash() -> str:
+    from pianosheet.solo_arrange import arrange_solo_piano
+
+    ms = _mk_measures(2, structures={0: "verse", 1: "verse"})
+    chords = [_mk_chord(0, 0, "C:maj"), _mk_chord(16, 1, "C:maj")]
+    # Melody holds 72 (C5) [0, 8), rests/sustains, then next onset 72 (C5) at slot 12
+    vocal = [ScoreNote(0, 8, 72, "Vocal", 80), ScoreNote(12, 20, 72, "Vocal", 80)]
+    # Track A has:
+    # - at slot 0: M7 (61, 11 st below 72 -> ALLOWED!) and b9 (59 -> 13 st below 72 -> REJECTED/REPLACED!)
+    # - at slot 0: high note 76 (E5 > 72 -> folded down octave to 64!)
+    # - at slot 5 (breathing dialogue window): high fill-in 79 [5, 16) that lingers past slot 12 -> MUST truncate to <= 12
+    ta = [
+        ScoreNote(0, 4, 48, "LH", 70),
+        ScoreNote(0, 4, 61, "RH", 70),  # 11 st below 72 -> major 7th, allowed
+        ScoreNote(0, 4, 59, "RH", 70),  # 13 st below 72 -> compound b9 clash!
+        ScoreNote(0, 4, 76, "RH", 70),  # > 72 -> octave shift down to 64
+        ScoreNote(5, 16, 79, "RH", 75), # high fill-in lingering across slot 12
+        ScoreNote(12, 16, 48, "LH", 70),
+        ScoreNote(16, 20, 48, "LH", 70),
+        ScoreNote(16, 20, 64, "RH", 70),
+    ]
+    bp = _mk_bp("beta_test", ms, vocal_notes=vocal, chords=chords)
+    res = arrange_solo_piano(bp, ta, level="concert", ta_sep_mode="piano")
+    assert res.solo_source == "hybrid_fusion", res.solo_source
+    assert res.hybrid_fused_bars >= 1, res.hybrid_fused_bars
+    # At slot 0: top must be 72, b9 (59) must NOT be present alongside 72
+    rh_0 = [n.midi for n in res.notes if n.staff == "RH" and n.slot_on == 0]
+    assert max(rh_0) == 72, rh_0
+    assert 59 not in rh_0, f"compound b9 (59) must be rejected below 72: {rh_0}"
+    # High fill-in starting at slot 5 must NOT sound at slot 12
+    rh_at_12 = [n for n in res.notes if n.staff == "RH" and n.slot_on <= 12 < n.slot_off]
+    assert max(n.midi for n in rh_at_12) == 72, rh_at_12
+    assert all(n.pedal_slot_off is None for n in res.notes)
+    return "Scheme B fusion, b9 vs M7 clash & fill-in truncation PASS"
+
+
+def _test_8_stage4_textures_meters_and_chorus_octave() -> str:
+    from pianosheet.arrange import check_playability
+    from pianosheet.solo_arrange import PROFILE_BROKEN_LH_SPAN, arrange_solo_piano
+
+    # 4/4 Verse + Chorus for concert: LH broken arp non-overlapping, Chorus RH octave down
+    ms = _mk_measures(2, structures={0: "verse", 1: "chorus"})
+    chords = [_mk_chord(0, 0, "C:maj"), _mk_chord(16, 1, "F:maj")]
+    vocal = [
+        ScoreNote(0, 8, 64, "Vocal", 80), ScoreNote(8, 16, 67, "Vocal", 80),
+        ScoreNote(16, 24, 72, "Vocal", 85), ScoreNote(24, 32, 74, "Vocal", 85),
+    ]
+    bp = _mk_bp("tex44", ms, vocal_notes=vocal, chords=chords)
+    res_std = arrange_solo_piano(bp, None, level="standard")
+    res_con = arrange_solo_piano(bp, None, level="concert")
+    assert check_playability(res_std.notes, max_rh_notes=3, max_rh_span=10, max_lh_notes=2, max_lh_span=12) == []
+    assert check_playability(res_con.notes, max_rh_notes=4, max_rh_span=12, max_lh_notes=3, max_lh_span=12) == []
+    # Broken LH arp notes must be strictly non-overlapping and <= 16 semitones span in bar 0
+    arp_0 = sorted([n for n in res_std.notes if n.staff == "LH" and n.reason == "solo_lh_arp" and n.slot_on < 16], key=lambda n: n.slot_on)
+    assert arp_0, "expected solo_lh_arp notes in verse"
+    for i in range(len(arp_0) - 1):
+        assert arp_0[i].slot_off <= arp_0[i + 1].slot_on, "arp must be strictly non-overlapping"
+    assert max(n.midi for n in arp_0) - min(n.midi for n in arp_0) <= PROFILE_BROKEN_LH_SPAN["solo_standard"]
+    # Chorus concert RH at slot 16 has downward octave thickening [60, 72]
+    rh_ch = sorted(n.midi for n in res_con.notes if n.staff == "RH" and n.slot_on == 16)
+    assert rh_ch[-1] == 72 and 60 in rh_ch, rh_ch
+
+    # Multi-meter sanity: 3/4, 6/8, 12/8, 2/4
+    for m_num, m_den, b_slots in ((3, 4, 12), (6, 8, 12), (12, 8, 24), (2, 4, 8)):
+        mms = _mk_measures(2, bar_slots=b_slots, m_num=m_num, m_den=m_den, structures={0: "verse", 1: "chorus"})
+        mbp = _mk_bp(f"m{m_num}_{m_den}", mms, vocal_notes=[ScoreNote(0, 4, 67, "Vocal", 80), ScoreNote(b_slots, b_slots + 4, 69, "Vocal", 80)], chords=[_mk_chord(0, 0, "G:maj"), _mk_chord(b_slots, 1, "C:maj")])
+        r = arrange_solo_piano(mbp, None, level="concert")
+        assert check_playability(r.notes, max_rh_notes=4, max_rh_span=12, max_lh_notes=3, max_lh_span=12) == [], f"{m_num}/{m_den}"
+    return "Stage 4 non-overlapping 1-5-10, Chorus downward octave & 5 meters PASS"
+
+
+def _test_9_sanitizer_and_music21_two_voice_roundtrip() -> str:
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi, verify_roundtrip
+    from pianosheet.solo_arrange import sanitize_solo_notes
+
+    ms = _mk_measures(2)
+    # Cross-barline RH Voice 1 melody [12, 20) + Voice 2 trying to cross barline [8, 20) + lingering high fill [4, 20)
+    raw = [
+        ScoreNote(12, 20, 67, "RH", 80, voice=1),
+        ScoreNote(8, 20, 60, "RH", 65, voice=2),
+        ScoreNote(4, 20, 79, "RH", 70, voice=2, pedal_slot_off=24),
+        ScoreNote(0, 16, 48, "LH", 70, voice=1),
+        ScoreNote(16, 32, 48, "LH", 70, voice=1),
+    ]
+    clean = sanitize_solo_notes(
+        raw, ms, active_melody_onsets={12}, target_topline={12: 67},
+        key_tonic="C", key_mode="major",
+        max_rh_notes=3, max_rh_span=10, max_lh_notes=2, max_lh_span=12,
+    )
+    assert all(n.pedal_slot_off is None for n in clean)
+    # High lingering fill 79 must NOT sound at slot 12
+    assert not any(n.midi == 79 and n.slot_on <= 12 < n.slot_off for n in clean), clean
+    # Voice 2 must NOT cross barline (slot 16)
+    assert all(n.slot_off <= 16 for n in clean if n.voice == 2 and n.slot_on < 16), clean
+    bp = _mk_bp("rt2v", ms)
+    score, logical = build_piano_solo_score(bp, clean)
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "rt.musicxml"
+        mp = Path(td) / "rt.mid"
+        export_musicxml_and_midi(score, xp, mp)
+        rt = verify_roundtrip(xp, mp, logical, bpm=120.0)
+        assert rt["ok"] is True, rt
+    # Verify solo_arrange.py stays < 800 lines
+    n_lines = len((Path(__file__).parent / "solo_arrange.py").read_text(encoding="utf-8").splitlines())
+    assert n_lines < 800, f"solo_arrange.py has {n_lines} lines (>= 800)"
+    return f"sanitizer, 2-voice cross-barline round-trip & <800 lines ({n_lines}) PASS"
+
+
 TESTS = [
     ("1 nearest_active_melody_onset", _test_1_nearest_active_melody_onset),
     ("2 cross-barline vocal & intro clip", _test_2_cross_barline_vocal_and_intro_clip),
@@ -233,6 +341,9 @@ TESTS = [
     ("4 piano confidence & bleed guard", _test_4_piano_confidence_and_bleed_guard),
     ("5 low-end groove rfft <180Hz", _test_5_low_end_groove_rfft),
     ("6 coalesce repeated melody notes", _test_6_coalesce_repeated_melody_notes),
+    ("7 Scheme B fusion & b9 clash", _test_7_scheme_beta_fusion_and_b9_clash),
+    ("8 Stage 4 textures, meters & octave", _test_8_stage4_textures_meters_and_chorus_octave),
+    ("9 sanitizer & 2-voice round-trip", _test_9_sanitizer_and_music21_two_voice_roundtrip),
 ]
 
 

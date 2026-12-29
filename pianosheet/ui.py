@@ -606,20 +606,24 @@ def scan_songs(results_root: Path) -> list[dict]:
                 }
                 entry["has_track_b"] = True
 
-    # Attach cached beginner/transposed/fingered variants
+    # Attach cached beginner/transposed/fingered variants (skip stale/invalid solo_* & dotdirs)
+    from pianosheet.simplify import is_variant_cache_valid
+
     v_root = results_root / "v2-variants"
     if v_root.is_dir():
-        for song_dir in sorted(p for p in v_root.iterdir() if p.is_dir()):
+        for song_dir in sorted(p for p in v_root.iterdir() if p.is_dir() and not p.name.startswith(".")):
             sid = song_dir.name
             if sid not in merged:
                 continue
-            for vdir in sorted(p for p in song_dir.iterdir() if p.is_dir()):
+            for vdir in sorted(p for p in song_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
                 rep_p = vdir / "report.json"
                 if not rep_p.is_file():
                     continue
                 try:
                     rep = json.loads(rep_p.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
+                    continue
+                if not is_variant_cache_valid(str(rep.get("profile") or ""), rep):
                     continue
                 vkey = vdir.name
                 merged[sid]["variants"][vkey] = _build_variant_entry(sid, vkey, rep, vdir)
@@ -855,7 +859,7 @@ def render_cached_lyrics_pdf(
                 tmp_pdf.unlink()
             except OSError:
                 pass
-    _prune_old_lyrics_pdfs(pdf_cache_dir, cache_prefix, rev)
+    _prune_old_lyrics_pdfs(pdf_cache_dir, cache_prefix, rev, keep_filename=fname)
     return final_pdf
 
 
@@ -2099,7 +2103,16 @@ def create_app(
                 return _json_response({"error": "找不到對應的 MusicXML 樂譜檔案"}, status=404)
             xml_path, view_kind, smap, solo_source, cache_prefix = resolved
             rev = int(lyrics_data.get("revision") or 1)
-            cache_filename = _lyrics_pdf_cache_filename(cache_prefix, rev, Path(xml_path), smap)
+            from pianosheet.score_assets import _read_variant_lyrics_meta
+
+            solo_meta_req: dict | None = None
+            if view_kind == "variant_solo" and variant_key:
+                solo_meta_req = _read_variant_lyrics_meta(song_id, variant_key, r_root)
+                if solo_source and "solo_source" not in solo_meta_req:
+                    solo_meta_req["solo_source"] = solo_source
+            elif solo_source:
+                solo_meta_req = {"solo_source": solo_source}
+            cache_filename = _lyrics_pdf_cache_filename(cache_prefix, rev, Path(xml_path), smap, solo_meta=solo_meta_req or None)
             cached_path = _safe_lyrics_pdf_path(song_id, cache_filename, r_root)
             if cached_path is not None and cached_path.stat().st_size > 0:
                 return _json_response(

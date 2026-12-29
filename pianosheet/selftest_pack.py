@@ -782,13 +782,15 @@ class SongPackTests(unittest.TestCase):
             )
             self.assertIn(("solo_novice", True), forced_calls, f"stale solo_novice MUST be called with force=True: {forced_calls}")
 
-            # Fingerprinted PDF lookup
+            # Fingerprinted PDF lookup WITH sync_map and solo_meta
             ta_xml = root / "v2-track-a" / "sw_song" / "sw_song.piano.musicxml"
-            fp_name = lyrics_pdf_cache_filename("a_piano", 1, ta_xml, None, None)
+            smap = {"bpm": 120, "measures": [{"index": 0, "score_start_wn": 0.0, "score_end_wn": 1.0}]}
+            smeta = {"solo_source": "hybrid_fusion", "vocal_bars": [0], "lyric_anchor_slots": [0]}
+            fp_name = lyrics_pdf_cache_filename("a_piano", 1, ta_xml, smap, smeta)
             fp_pdf = root / "v2-lyrics" / "sw_song" / "pdf_cache" / fp_name
             fp_pdf.parent.mkdir(parents=True, exist_ok=True)
             fp_pdf.write_bytes(b"%PDF-1.4 fp")
-            found = _lyrics_pdf_cache_path("sw_song", "a_piano", 1, root, xml_path=ta_xml)
+            found = _lyrics_pdf_cache_path("sw_song", "a_piano", 1, root, xml_path=ta_xml, sync_map=smap, solo_meta=smeta)
             self.assertEqual(found, fp_pdf)
 
     def test_build_song_bundle_zip_stored_32bit(self) -> None:

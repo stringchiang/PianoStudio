@@ -524,6 +524,54 @@ def _test_11_simplify_versioning_and_dual_track_pipeline() -> str:
     return "simplify versioning, cache invalidation, lyric metadata & Fail-Closed PASS"
 
 
+def _test_12_review_fixes_cluster_off_and_lh_span() -> str:
+    from pianosheet.arrange import check_playability
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi, verify_roundtrip
+    from pianosheet.solo_arrange import sanitize_solo_notes
+
+    ms = _mk_measures(2)
+    # 1. Unequal slot_off in same (staff, voice, slot_on) MUST be unified so music21 roundtrip passes with 0 unclosed ties
+    raw = [
+        ScoreNote(0, 4, 48, "LH", 70, voice=1),
+        ScoreNote(0, 1, 55, "LH", 70, voice=1),  # unequal slot_off!
+        ScoreNote(12, 20, 67, "RH", 80, voice=1),
+        ScoreNote(12, 16, 60, "RH", 65, voice=1),  # unequal slot_off crossing barline!
+    ]
+    clean = sanitize_solo_notes(
+        raw, ms, active_melody_onsets={12}, target_topline={12: 67},
+        key_tonic="C", key_mode="major",
+        max_rh_notes=3, max_rh_span=10, max_lh_notes=2, max_lh_span=12,
+    )
+    by_k: dict[tuple[str, int, int], set[int]] = {}
+    for n in clean:
+        by_k.setdefault((n.staff, n.voice, n.slot_on), set()).add(n.slot_off)
+    assert all(len(v) == 1 for v in by_k.values()), f"unequal slot_off remained: {by_k}"
+    assert check_playability(clean, max_rh_notes=3, max_rh_span=10, max_lh_notes=2, max_lh_span=12) == []
+
+    bp = _mk_bp("unify_rt", ms)
+    sc, lg = build_piano_solo_score(bp, clean)
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "u.musicxml"
+        mp = Path(td) / "u.mid"
+        export_musicxml_and_midi(sc, xp, mp)
+        rt = verify_roundtrip(xp, mp, lg, 120.0)
+        assert rt["ok"] is True, rt
+
+    # 2. Cross-hand octave drop MUST NOT leave simultaneous LH span > 12
+    raw_xh = [
+        ScoreNote(0, 2, 54, "LH", 70, voice=1),
+        ScoreNote(0, 4, 52, "LH", 70, voice=1),
+        ScoreNote(2, 4, 51, "RH", 80, voice=1),
+    ]
+    clean_xh = sanitize_solo_notes(
+        raw_xh, ms, active_melody_onsets={2}, target_topline={2: 51},
+        key_tonic="C", key_mode="major",
+        max_rh_notes=3, max_rh_span=10, max_lh_notes=2, max_lh_span=12,
+    )
+    assert check_playability(clean_xh, max_rh_notes=3, max_rh_span=10, max_lh_notes=2, max_lh_span=12) == [], clean_xh
+    return "cluster slot_off unification & post-cross-hand LH span re-prune PASS"
+
+
 TESTS = [
     ("1 nearest_active_melody_onset", _test_1_nearest_active_melody_onset),
     ("2 cross-barline vocal & intro clip", _test_2_cross_barline_vocal_and_intro_clip),
@@ -536,6 +584,7 @@ TESTS = [
     ("9 sanitizer & 2-voice round-trip", _test_9_sanitizer_and_music21_two_voice_roundtrip),
     ("10 solo_metrics Hard Gates & formulas", _test_10_solo_metrics_hard_gates_and_formulas),
     ("11 simplify versioning & Fail-Closed", _test_11_simplify_versioning_and_dual_track_pipeline),
+    ("12 cluster slot_off & LH span fix", _test_12_review_fixes_cluster_off_and_lh_span),
 ]
 
 

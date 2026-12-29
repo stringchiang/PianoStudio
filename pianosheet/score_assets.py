@@ -104,6 +104,46 @@ def lyrics_pdf_cache_filename(
     return f"{cache_prefix}_r{int(revision)}_s{score_fp}_l1.pdf"
 
 
+def resolve_lyrics_pdf_cache_filename(
+    song_id: str,
+    target: str,
+    variant_key: str | None,
+    revision: int,
+    results_root: Path,
+    *,
+    xml_path: Path | None = None,
+    sync_map: dict | None = None,
+    solo_meta: dict | None = None,
+) -> str | None:
+    """Single canonical fingerprinted PDF cache filename resolver shared by ui.py & song_pack.py."""
+    if target == "a_piano":
+        xp = xml_path or _safe_result_path("track-a", song_id, f"{song_id}.piano.musicxml", results_root)
+        smap = sync_map if sync_map is not None else load_or_synthesize_sync_map("track-a", song_id, results_root)
+        prefix = "a_piano"
+        smeta = solo_meta
+    elif target == "b_piano":
+        xp = xml_path or _safe_result_path("track-b", song_id, f"{song_id}.piano.musicxml", results_root)
+        smap = sync_map if sync_map is not None else load_or_synthesize_sync_map("track-b", song_id, results_root)
+        prefix = "b_piano"
+        smeta = solo_meta
+    elif target == "b_leadsheet":
+        xp = xml_path or _safe_result_path("track-b", song_id, f"{song_id}.leadsheet.musicxml", results_root)
+        smap = sync_map if sync_map is not None else load_or_synthesize_sync_map("track-b", song_id, results_root)
+        prefix = "b_leadsheet"
+        smeta = solo_meta
+    elif target in {"variant", "variant_piano", "variant_solo", "accomp"} and variant_key:
+        xp = xml_path or _safe_variant_path(song_id, variant_key, f"{song_id}.piano.musicxml", results_root)
+        smap = sync_map if sync_map is not None else _read_variant_sync_map(song_id, variant_key, results_root)
+        smeta = solo_meta if solo_meta is not None else _read_variant_lyrics_meta(song_id, variant_key, results_root)
+        safe_vkey = re.sub(r"[^A-Za-z0-9_-]+", "_", variant_key)
+        prefix = f"variant_{safe_vkey}"
+    else:
+        return None
+    if xp is None:
+        return None
+    return lyrics_pdf_cache_filename(prefix, revision, Path(xp), sync_map=smap, solo_meta=smeta or None)
+
+
 def _read_variant_solo_source(song_id: str, variant_key: str, results_root: Path) -> str | None:
     return _read_variant_lyrics_meta(song_id, variant_key, results_root).get("solo_source")
 

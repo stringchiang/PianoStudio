@@ -69,6 +69,7 @@ class SoloArrangeResult:
     low_end_signal_source: str
     low_end_peak_slots: frozenset[int]
     raw_vocal_onsets: set[int]
+    coalesced_mel_notes: list[ScoreNote] = None  # type: ignore[assignment]
 
 
 def _is_compound_b9_clash(top: int, p: int) -> bool:
@@ -376,7 +377,10 @@ def _generate_measure_texture(
         elif sec in {"verse", "intro", "outro"} and is_strong and mn.dur_slots >= 4:
             inner = _pick_chord_tone_below(top, ch, 52, max_rh_span, (9, 8, 4, 3))
             if inner is not None:
-                out.append(ScoreNote(mn.slot_on, min(mn.slot_off, m.slot_end), inner, "RH", max(54, mn.velocity - 18), "inferred", "solo_rh_dyad", voice=(2 if level == "concert" else 1)))
+                # Keep shorter dyads in voice=2 so voice=1 cross-barline melody ties stay intact
+                dyad_off = min(mn.slot_off, m.slot_end)
+                v_id = 2 if (level == "concert" or dyad_off != mn.slot_off) else 1
+                out.append(ScoreNote(mn.slot_on, dyad_off, inner, "RH", max(54, mn.velocity - 18), "inferred", "solo_rh_dyad", voice=v_id))
     return out
 
 
@@ -440,11 +444,15 @@ def sanitize_solo_notes(
     lh = _prune_staff([n for n in cleaned if n.staff == "LH"], max_lh_notes, max_lh_span, "LH")
 
     safe_lh: list[ScoreNote] = []
+    shifted_lh = False
     for ln in lh:
         while any(rn.slot_on < ln.slot_off and ln.slot_on < rn.slot_off and ln.midi >= rn.midi for rn in rh) and ln.midi - 12 >= 21:
             ln.midi -= 12
+            shifted_lh = True
         if not any(rn.slot_on < ln.slot_off and ln.slot_on < rn.slot_off and ln.midi >= rn.midi for rn in rh):
             safe_lh.append(ln)
+    if shifted_lh:
+        safe_lh = _prune_staff(safe_lh, max_lh_notes, max_lh_span, "LH")
 
     merged: list[ScoreNote] = []
     for src in (rh, safe_lh):
@@ -463,9 +471,16 @@ def sanitize_solo_notes(
                     prev = dedup.get(n.midi)
                     if prev is None or n.slot_off > prev.slot_off:
                         dedup[n.midi] = n
-                for n in dedup.values():
-                    if nxt_on is not None and n.slot_off > nxt_on:
-                        n.slot_off = nxt_on
+                cluster = list(dedup.values())
+                if not cluster:
+                    continue
+                # Unify slot_off within every (staff, voice, slot_on) chord cluster
+                # so music21 _emit_single_voice never drops notes or creates unclosed ties.
+                unified_off = min(n.slot_off for n in cluster)
+                if nxt_on is not None:
+                    unified_off = min(unified_off, nxt_on)
+                for n in cluster:
+                    n.slot_off = unified_off
                     if n.slot_off > n.slot_on:
                         merged.append(n)
 
@@ -608,4 +623,5 @@ def arrange_solo_piano(
         low_end_signal_source=groove.signal_source,
         low_end_peak_slots=groove.peak_slots,
         raw_vocal_onsets=raw_vocal_onsets,
+        coalesced_mel_notes=[copy.copy(n) for n in mel_notes],
     )

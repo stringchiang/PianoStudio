@@ -337,6 +337,8 @@ def _simplify_melody_monophonic(
     level: str,
     tonic: str,
     mode: str,
+    *,
+    clamp_octave: bool = True,
 ) -> list[ScoreNote]:
     """Produce strictly monophonic RH melody on 8th-note grid (2 slots)."""
     if not raw_melody:
@@ -377,7 +379,8 @@ def _simplify_melody_monophonic(
                 voice=1,
             )
         )
-    _clamp_melody_octave_phrase(out, _SOLO_RH_MIN, _SOLO_RH_MAX)
+    if clamp_octave:
+        _clamp_melody_octave_phrase(out, _SOLO_RH_MIN, _SOLO_RH_MAX)
     for n in out:
         n.spelling = spell_midi_in_key(n.midi, tonic, mode)
     return out
@@ -476,7 +479,10 @@ def _simplify_solo_with_meta(
     )
     solo_source = mel_res.solo_source
     max_slot = bp.measures[-1].slot_end
-    rh_notes = _simplify_melody_monophonic(mel_res.notes, max_slot, level, target_tonic, target_mode)
+    # build_continuous_melody already clamped vocal and non-vocal segments independently
+    rh_notes = _simplify_melody_monophonic(
+        mel_res.notes, max_slot, level, target_tonic, target_mode, clamp_octave=False
+    )
 
     # Preserve vocal-bar register anchor for bass_ceiling so vocal bars stay pitch-identical to v1
     vocal_bars = sorted(m_idx for m_idx, src in mel_res.bar_sources.items() if src == "vocal")
@@ -883,6 +889,20 @@ def generate_variant(
         base_title = base_title[: -len(" — Piano")]
     disp_title = f"{base_title} — {PROFILE_LABELS[profile]}"
 
+    def _purge_stale_var_dir_early() -> None:
+        import shutil as _shutil
+
+        if var_dir.is_dir():
+            old_rep = None
+            rp = var_dir / "report.json"
+            if rp.is_file():
+                try:
+                    old_rep = json.loads(rp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    old_rep = None
+            if not is_variant_cache_valid(profile, old_rep):
+                _shutil.rmtree(var_dir, ignore_errors=True)
+
     solo_source: str | None = None
     transpose_shift = 0
     original_key_str = ""
@@ -1034,20 +1054,25 @@ def generate_variant(
                 work_bp.key_tonic = out_tonic
                 work_bp.key_mode = out_mode
 
-            s_res = arrange_solo_piano(
-                work_bp,
-                t_ta if t_ta else None,
-                level=lvl,
-                piano_wav_path=srcs.get("piano_wav"),
-                band_mp3_path=srcs.get("band_mp3"),
-                ta_rms_ratio=srcs.get("ta_rms_ratio"),
-                ta_sep_mode=srcs.get("ta_sep_mode"),
-            )
+            try:
+                s_res = arrange_solo_piano(
+                    work_bp,
+                    t_ta if t_ta else None,
+                    level=lvl,
+                    piano_wav_path=srcs.get("piano_wav"),
+                    band_mp3_path=srcs.get("band_mp3"),
+                    ta_rms_ratio=srcs.get("ta_rms_ratio"),
+                    ta_sep_mode=srcs.get("ta_sep_mode"),
+                )
+            except Exception:
+                _purge_stale_var_dir_early()
+                raise
             work_notes = s_res.notes
             work_chords = work_bp.chords
             solo_source = s_res.solo_source
             solo_meta = {
                 "work_bp": work_bp,
+                "coalesced_mel_notes": s_res.coalesced_mel_notes,
                 "bar_sources": s_res.bar_sources,
                 "vocal_bars": s_res.vocal_bars,
                 "active_melody_onsets": s_res.active_melody_onsets,
@@ -1139,8 +1164,11 @@ def generate_variant(
                 fallback_reason = "; ".join(fail_reasons)
                 from pianosheet.solo_arrange import MelodyBuildResult, build_safe_solo_fallback
 
+                fb_mel_src = solo_meta.get("coalesced_mel_notes") or [
+                    n for n in final_notes if n.staff == "RH" and n.voice == 1 and n.slot_on in solo_meta["active_melody_onsets"]
+                ]
                 mel_for_fb = MelodyBuildResult(
-                    notes=[n for n in final_notes if n.staff == "RH" and n.voice == 1 and n.slot_on in solo_meta["active_melody_onsets"]],
+                    notes=fb_mel_src,
                     active_melody_onsets=solo_meta["active_melody_onsets"],
                     target_topline=solo_meta["target_topline"],
                     bar_sources=solo_meta["bar_sources"],

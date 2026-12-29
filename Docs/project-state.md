@@ -1,16 +1,23 @@
 # PianoSheet 專案狀態(Session 交接記錄)
 
-> 最後更新:2026-12-25(**v2 雙軌架構＋本機 Web UI 全數完成:Git 初始化(`877ccd9`)＋共用雕刻層/雙 WAV 審計＋Track B(`6d8aa79`,5/5 首、self-test 6/6)＋Track A(`a199529`,隔離 `.venv-track-a`,4/4 首、self-test 5/5)＋PianoSheet Studio 本機 UI(`start_ui.bat` / `python -m pianosheet.ui`,零新增套件,self-test 4/4＋live HTTP smoke PASS)**)
+> 最後更新:2026-12-29(**Route A 獨奏編曲引擎(`2cfc1eb`)＋Route B Track A 轉錄/雕刻升級(`2e8c7a1`)＋Route B 接入 `simplify.py`(`8f460af`)全數完成並合併至 `main`:`SOLO_ALGO_VERSION = 3`、`ACCOMP_ALGO_VERSION = 2`、`TRACK_A_ALGO_VERSION = 2`、8/8 套自測全過、實曲驗證零違規零 fallback**)
 > 專案目標、驗收記錄、路線图見 [README](../README.md)(權威文件);本檔只記「接手一個新 session 需要知道的事」。
 
 ## 現位置
 
+- **Git 狀態(2026-12-29)**:已初始化並推至 `origin/main`。`main` 已合併 Route A(`2cfc1eb`)、Route B(`2e8c7a1`)與 Route B → `simplify.py` 整合(`8f460af`)。
+- **Route A + Route B 最新狀態(2026-12-29)**:
+  - **Route A 獨奏鋼琴編曲引擎(`2cfc1eb`)**:零新模型雙軌融合(Track A + Track B)+ 多層規則式獨奏編曲(`solo_standard`、`solo_concert`),修復所有 `solo_*` 前奏/間奏空白小節、快取版本控制、Fail-Closed staging 原子發布、錨點鎖定歌詞注入、`score_assets.py` 統一歌詞 PDF 快取指紋、`song_pack.py` 預熱驗證與雙軌 `variant_solo` Web UI 路由。新增 `pianosheet/solo_features.py`、`solo_arrange.py`、`solo_metrics.py`、`selftest_solo.py`(13/13 PASS)。5 首實曲 11 個 variant 零 fallback、4 項 Hard Gates 全過。
+  - **Route B Track A 轉錄與雕刻升級(`2e8c7a1`)**:新增 `pianosheet/piano_denoise.py`(諧波+節拍感知 Ghost-Note Denoiser、主旋律/經過音豁免;合成 GT `P=1.00 / R=1.00 / FDR=0.000`)、`pianosheet/engrave_markup.py`(踏板正規化、力度推導、單一 `<part>` `<staff>2</staff>` `<pedal>` XML 游標注入、CC64 MIDI 注入、`verify_route_b_xml_integrity`),升級 `common.py`(`ScoreNote` 精確 `Fraction` 屬性與滾奏/三連音欄位)、`arrange.py`(`check_playability` 精確 `Fraction` 區間)、`piano_quantize.py`(多線索 `6/8`、速度正規化滾奏折疊、拍內局部三連音與跨拍保護)、`hand_split.py`(exact-`Fraction` Bounded-Beam Search 持續音記憶、滾奏同聲部與單音清除、三連音凍結)、`engrave.py`(全程 `Fraction` 雕刻、`<arpeggiate>`、`<dynamics>`、staff-aware 多速度 `verify_roundtrip`)、`track_a.py`(`TRACK_A_ALGO_VERSION = 2`、`--min-velocity` 預設 `None`)、`selftest_route_b.py`。5/5 首實曲 Track A 基準全部 `viol=0, rt=True, xml_ok=True, warns=0`(`trimmed_cross`: Adele 26→0、G-Dragon 8→0、Good_Without 2→0、Taeyang 12→0)。
+  - **Route B 接入 `simplify.py`(`8f460af`)**:於 `engrave_markup.py` 新增 `derive_chord_pedal_events`;升級 `SOLO_ALGO_VERSION = 3`、`ACCOMP_ALGO_VERSION = 2`(舊快取自動失效重算)。`original`/`accomp_*` 接入 denoiser、多線索 `6/8` 與 Bounded-Beam 分手(`original` 另含滾奏/三連音/CC64 `<pedal>`/力度記號);`solo_*` 的 `track_a_hand` 接入 denoiser 與 Bounded-Beam 分手(維持純 16 分網格確保 `solo_arrange.py`/`lyrics_xml.py` 相容),`solo_standard`/`solo_concert` 自動注入和弦換踏板 `<pedal>`(`staff=2`)+ CC64 MIDI 與段落/力度 `<dynamics>`(`solo_novice`/`solo_beginner` 維持零踏板)。
+  - **目前驗證基線**:8/8 套自測全過(`selftest_route_b` 21/21、`selftest_a`、`selftest`、`selftest_simplify` 8/8、`selftest_solo` 13/13、`selftest_lyrics` 11/11、`selftest_pack` 16/16、`selftest_ui`);`adele-someone-like-you` 與 `rihanna-stay` 的 `solo_standard`/`solo_concert` 實曲驗證全數零 fallback、零 `MusicXMLWarning`、Hard Gates 全過;PDF 視覺抽檢確認 `Ped.` 踏板線、`<mp>` 力度與 `<arpeggiate>` 記號清晰無重疊。
+  - **已知非阻斷項目**:①`hand_split.py`(912L)與 `engrave.py`(1031L)超過 800L 軟上限(展開格式化所致),待後續有需要再拆分;②`music21 10.5.2` 讀取含 `<pedal type="change"/>` 的 MusicXML 時會發出已知警告 `'Could not import pedal: Error in getting PedalMark'`,已單獨歸類於 `known_pedal_warnings`(其餘未知警告仍嚴格判 fail)。
 - **階段 0 完成**:`stage0_analyze.py`(BTC 和弦 + Beat This 節拍 → JSON)+ `stage0_render.py`(JSON → MIDI/WAV 聽驗;stabs/半速/持續三种織度),7 首真实歌曲交叉驗證過。
 - 正式驗收記錄(三層交叉驗證方法、7 首符合率表、Adele m3 案例研究、階段 1 設計輸入)在 README「階段 0 驗收記錄」章节,已經獨立 subagent read-back 驗證(5/5 PASS)。
 - **階段 1 完成(2026-12-24)**——評估回路建成＋和弦平滑落地(RWC majmin 82.78%、獨立驗收 7/7 PASS)＋**B2012 里程碑收口**:89 首四批＋聚合＋audit＋**獨立驗收 10/10 PASS**(WCSR 獨立重算 max|Δ|=0.0000pp、corpus 全量重跑 byte-identical、89 列 master table 對帳 0 mismatch)。**主口徑(去重 84 曲):逐曲均值 78.11 / corpus WCSR 78.15——分數級達標;逐曲 ≥75 比例 73.81% 未達(−1.19pp)、排除 8 例外後兩套比例口徑皆達標(80.25/81.58%)**。Power chord audit:不成立(89 首 GT 零裸五度;2,906 個 `:5` 為全 890 曲口徑、源 `research\stage1-billboard-eval.md` L345,純口徑差異非矛盾)。下一站:**階段 2 伴奏實現 v1**(規則式 voicing → MIDI → music21 → 譜 PDF;前端用 A2 平滑路徑)。細節見「已完成 15」、README「階段 1 驗收記錄」與 `results\b2012-full\aggregation-report.md`。使用者三項決定見下方「階段 1 決定」。
 - **階段 2 v1 完成(2026-12-25)**:伴奏實現 v1——`stage2_arrange.py` + 8 個 domain 模組(9 檔 1534 行、每檔 <800;拆分重構見「已完成 16」):A2 JSON → 小節 → voicing(可彈性約束+DP)→ pattern(stab/arp)→ music21 大譜表 → MIDI/MusicXML/PDF(MuseScore 4.7.8,winget 裝)+ proofread.md + arrangement.json。10 首里程碑(熟悉 7 首 A2 平滑補跑 recon 7/7 + RWC P041/P062/P079)產物 `results\stage2-v1\`(+ `results\stage2-v1-arp\`)。**獨立驗收 12/12 PASS**(fresh context 一切實測:self-test 9/9、violations=0、round-trip、确定性 3-run、凍結 522 檔零差異+mtime 补查、突變 teeth 复验、rihanna 全量 128 slices 音樂抽验)。設計規格 `Docs\design-stage2-accompaniment.md`(music21 10 API 陷阱 5 條 + 非确定性範圍 1 條,§8.1)。細節見「已完成 16」、README「階段 2 驗收記錄」。
 - **階段 3 進行中(2026-12-25 收工時點)**:旋律抽取 + lead sheet——設計定稿(獨立 read-back 驗收 7/7 PASS)＋spike 4/4 PASS＋選參 P1 定案＋核心管線實作完成(**5/5 首** `results\stage3-v1\`、self-test 9/9、violations=0、确定性重跑 byte-identical)＋**A/B 實跑完成(5/5、`results\stage3-v1-ab\ab-report.md`)**。**未完成**:Adele 流傳谱對照、獨立驗收、收口——交接細節見「進行中」。
-- **不是 git repo**——一切只有 working tree,没有 commit 可回溯。
+- (歷史註記)階段 3 收工時點原非 git repo;現已初始化 Git 並完成 v2 雙軌 + UI + Route A + Route B 整合,以本檔上方「現位置」為準。
 
 ## 環境陷阱(已解决,别再踩)
 

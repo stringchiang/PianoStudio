@@ -334,6 +334,90 @@ def _test_9_sanitizer_and_music21_two_voice_roundtrip() -> str:
     return f"sanitizer, 2-voice cross-barline round-trip & <800 lines ({n_lines}) PASS"
 
 
+def _test_10_solo_metrics_hard_gates_and_formulas() -> str:
+    from pianosheet.solo_metrics import compute_solo_metrics, format_solo_metrics_markdown, solo_hard_gates_ok
+
+    ms = _mk_measures(1, structures={0: "verse"})
+    chords = [_mk_chord(0, 0, "C:maj")]
+    bp = _mk_bp("met1", ms, chords=chords)
+    limits = {"max_rh_notes": 3, "max_rh_span": 10, "max_lh_notes": 2, "max_lh_span": 12}
+
+    # 1. Empty sounding guard: must count 1 violation and NOT raise ValueError
+    m_empty = compute_solo_metrics(
+        bp, [], "solo_standard", limits, roundtrip_ok=True,
+        active_melody_onsets={0}, effective_vocal_onsets={0}, raw_vocal_onsets={0},
+        target_topline={0: 67}, bar_sources={0: "vocal"},
+    )
+    assert m_empty["topline_invariant_violations"] == 1, m_empty
+    ok, reasons = solo_hard_gates_ok(m_empty)
+    assert not ok and "topline_invariant_violations" in reasons[0]
+
+    # 2. roundtrip_ok=False triggers failure
+    m_rt = compute_solo_metrics(
+        bp, [ScoreNote(0, 4, 67, "RH", 80, voice=1)], "solo_standard", limits, roundtrip_ok=False,
+        active_melody_onsets={0}, effective_vocal_onsets={0}, raw_vocal_onsets={0},
+        target_topline={0: 67}, bar_sources={0: "vocal"},
+    )
+    ok_rt, reasons_rt = solo_hard_gates_ok(m_rt)
+    assert not ok_rt and "roundtrip_failed" in reasons_rt
+
+    # 3. broken_lh_span_violations scoped ONLY to reason=="solo_lh_arp"
+    notes_arp_bad = [
+        ScoreNote(0, 2, 36, "LH", 70, reason="solo_lh_arp", voice=1),
+        ScoreNote(2, 4, 53, "LH", 70, reason="solo_lh_arp", voice=1), # span 17 > 16!
+    ]
+    m_arp = compute_solo_metrics(
+        bp, notes_arp_bad, "solo_standard", limits, roundtrip_ok=True,
+        active_melody_onsets=set(), effective_vocal_onsets=set(), raw_vocal_onsets=set(),
+        target_topline={}, bar_sources={0: "empty"},
+    )
+    assert m_arp["broken_lh_span_violations"] == 1, m_arp
+
+    notes_fused_wide = [
+        ScoreNote(0, 2, 36, "LH", 70, reason="fused_lh", voice=1),
+        ScoreNote(2, 4, 55, "LH", 70, reason="fused_lh", voice=1), # span 19, NOT solo_lh_arp
+    ]
+    m_fw = compute_solo_metrics(
+        bp, notes_fused_wide, "solo_standard", limits, roundtrip_ok=True,
+        active_melody_onsets=set(), effective_vocal_onsets=set(), raw_vocal_onsets=set(),
+        target_topline={}, bar_sources={0: "empty"},
+    )
+    assert m_fw["broken_lh_span_violations"] == 0, m_fw
+
+    # 4. True Recall denominator: 8/10 matched even with 10 extra notes -> 0.8
+    eff_v = {i * 2 for i in range(10)}
+    tl = {s: 60 for s in eff_v}
+    rh_notes = [ScoreNote(s, s + 2, 60, "RH", 80, voice=1) for s in sorted(eff_v)[:8]]
+    # Add extra notes far from the missing 2 onsets
+    ms2 = _mk_measures(4)
+    bp2 = _mk_bp("rec", ms2, chords=[_mk_chord(0, 0, "C:maj")])
+    for k in range(10):
+        s_extra = 30 + k * 2
+        rh_notes.append(ScoreNote(s_extra, s_extra + 2, 72, "RH", 70, voice=1))
+    m_rec = compute_solo_metrics(
+        bp2, rh_notes, "solo_standard", limits, roundtrip_ok=True,
+        active_melody_onsets=eff_v, effective_vocal_onsets=eff_v, raw_vocal_onsets=eff_v,
+        target_topline=tl, bar_sources={0: "vocal", 1: "vocal"},
+    )
+    assert abs(m_rec["vocal_onset_recall"] - 0.8) < 1e-6, m_rec["vocal_onset_recall"]
+
+    # 5. Exact isolated_16th_rest_ratio: [0,4), [5,8), [10,16) in bar [0,16) -> 1 isolated / (3+2) = 0.2
+    rest_notes = [
+        ScoreNote(0, 4, 60, "RH", 80, voice=1),
+        ScoreNote(5, 8, 62, "RH", 80, voice=1),
+        ScoreNote(10, 16, 64, "RH", 80, voice=1),
+    ]
+    m_rest = compute_solo_metrics(
+        bp, rest_notes, "solo_standard", limits, roundtrip_ok=True,
+        active_melody_onsets={0, 5, 10}, effective_vocal_onsets={0, 5, 10}, raw_vocal_onsets={0, 5, 10},
+        target_topline={0: 60, 5: 62, 10: 64}, bar_sources={0: "vocal"},
+    )
+    assert abs(m_rest["isolated_16th_rest_ratio"] - 0.2) < 1e-6, m_rest["isolated_16th_rest_ratio"]
+    md = format_solo_metrics_markdown(m_rest)
+    assert md and any("isolated_16th_rest_ratio" in line for line in md)
+    return "solo_metrics Hard Gates, empty guard, arp scope, recall & rest ratio PASS"
+
+
 TESTS = [
     ("1 nearest_active_melody_onset", _test_1_nearest_active_melody_onset),
     ("2 cross-barline vocal & intro clip", _test_2_cross_barline_vocal_and_intro_clip),
@@ -344,6 +428,7 @@ TESTS = [
     ("7 Scheme B fusion & b9 clash", _test_7_scheme_beta_fusion_and_b9_clash),
     ("8 Stage 4 textures, meters & octave", _test_8_stage4_textures_meters_and_chorus_octave),
     ("9 sanitizer & 2-voice round-trip", _test_9_sanitizer_and_music21_two_voice_roundtrip),
+    ("10 solo_metrics Hard Gates & formulas", _test_10_solo_metrics_hard_gates_and_formulas),
 ]
 
 

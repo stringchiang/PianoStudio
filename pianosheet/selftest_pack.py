@@ -768,10 +768,12 @@ class SongPackTests(unittest.TestCase):
             forced_calls: list[tuple[str, bool]] = []
 
             def fake_run(song_id, profile, key_mode, fingering, force=False):
+                from pianosheet.simplify import SOLO_ALGO_VERSION
+
                 forced_calls.append((profile, bool(force)))
                 vd = root / "v2-variants" / song_id / f"{profile}__{key_mode}__{'f1' if fingering else 'f0'}"
                 vd.mkdir(parents=True, exist_ok=True)
-                (vd / "report.json").write_text(json.dumps({"song_id": song_id, "profile": profile, "algo_version": 2}), encoding="utf-8")
+                (vd / "report.json").write_text(json.dumps({"song_id": song_id, "profile": profile, "algo_version": SOLO_ALGO_VERSION}), encoding="utf-8")
                 (vd / f"{song_id}.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
                 (vd / f"{song_id}.piano.pdf").write_bytes(b"%PDF-1.4 new")
 

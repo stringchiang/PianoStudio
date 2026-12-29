@@ -466,16 +466,20 @@ def _test_11_simplify_versioning_and_dual_track_pipeline() -> str:
     from unittest import mock
 
     from pianosheet.simplify import (
+        ACCOMP_ALGO_VERSION,
         SOLO_ALGO_VERSION,
         generate_variant,
         is_variant_cache_valid,
     )
 
-    assert SOLO_ALGO_VERSION == 2
+    assert SOLO_ALGO_VERSION == 3
+    assert ACCOMP_ALGO_VERSION == 2
     assert is_variant_cache_valid("solo_novice", None) is False
     assert is_variant_cache_valid("solo_novice", {"profile": "solo_novice"}) is False
-    assert is_variant_cache_valid("solo_novice", {"algo_version": 2}) is True
-    assert is_variant_cache_valid("accomp_novice", {"profile": "accomp_novice"}) is True
+    assert is_variant_cache_valid("solo_novice", {"algo_version": 2}) is False
+    assert is_variant_cache_valid("solo_novice", {"algo_version": SOLO_ALGO_VERSION}) is True
+    assert is_variant_cache_valid("accomp_novice", {"profile": "accomp_novice"}) is False
+    assert is_variant_cache_valid("accomp_novice", {"algo_version": ACCOMP_ALGO_VERSION}) is True
 
     with tempfile.TemporaryDirectory() as td:
         r_root = Path(td) / "results"
@@ -491,15 +495,15 @@ def _test_11_simplify_versioning_and_dual_track_pipeline() -> str:
         (vdir / f"{sid}.piano.musicxml").write_text("<score-partwise/>", encoding="utf-8")
         (vdir / f"{sid}.piano.mid").write_bytes(b"MThd")
 
-        # force=False MUST invalidate legacy cache and regenerate with algo_version==2
+        # force=False MUST invalidate legacy cache and regenerate with current SOLO_ALGO_VERSION
         rep_n = generate_variant(sid, "solo_novice", "original", True, results_root=r_root, no_pdf=True, no_wav=True, force=False)
         assert rep_n.get("cached") is False, rep_n
-        assert rep_n.get("algo_version") == 2, rep_n
+        assert rep_n.get("algo_version") == SOLO_ALGO_VERSION, rep_n
         assert rep_n["solo_metrics"]["intro_interlude_coverage"] == 1.0, rep_n["solo_metrics"]
 
         # solo_standard generation + persisted lyric metadata
         rep_s = generate_variant(sid, "solo_standard", "original", True, results_root=r_root, no_pdf=True, no_wav=True, force=True)
-        assert rep_s.get("algo_version") == 2
+        assert rep_s.get("algo_version") == SOLO_ALGO_VERSION
         assert rep_s.get("vocal_bars") == [1, 2], rep_s
         assert isinstance(rep_s.get("lyric_anchor_slots"), list) and len(rep_s["lyric_anchor_slots"]) >= 2
         assert isinstance(rep_s.get("lyric_coalesce_map"), dict)

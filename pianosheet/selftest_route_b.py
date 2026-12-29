@@ -744,6 +744,100 @@ def test_final_review_fixes() -> str:
     return "QL-to-slot trim OK; dense 2-bar split suppressed; change/stop sign!='yes'"
 
 
+def test_derive_chord_pedal_events() -> str:
+    from pianosheet.engrave_markup import derive_chord_pedal_events
+
+    def _c(sym: str, root: str, rpc: int, iv: tuple[int, ...], kind: str, is_rest: bool = False) -> ParsedChord:
+        return ParsedChord(sym, root, rpc, "maj" if kind == "major" else "min", iv, None, rpc, kind, is_rest=is_rest)
+
+    measures = [MeasureInfo(i, i * 2.0, (i + 1) * 2.0, i * 16, (i + 1) * 16, 0, 0, 4, 4, "") for i in range(4)]
+    chords = [
+        ChordEvent(0, 0, _c("C", "C", 0, (0, 4, 7), "major"), "C", None),
+        ChordEvent(16, 1, _c("A:min", "A", 9, (0, 3, 7), "minor"), "A", None),
+        ChordEvent(32, 2, _c("N", "C", 0, (), "none", is_rest=True), "C", None),
+        ChordEvent(48, 3, _c("G", "G", 7, (0, 4, 7), "major"), "G", None),
+    ]
+    # LH active in bars 0, 1, 3 (bar 2 has NO LH notes)
+    notes = [
+        ScoreNote(0, 16, 48, "LH", 78),
+        ScoreNote(16, 32, 45, "LH", 78),
+        ScoreNote(48, 64, 43, "LH", 78),
+    ]
+    ev = derive_chord_pedal_events(chords, measures, notes)
+    assert len(ev) >= 4, ev
+    assert ev[0]["pedal_type"] == "start" and ev[0]["measure_index"] == 0, ev
+    assert any(e["pedal_type"] == "change" and e["measure_index"] == 1 for e in ev), ev
+    assert any(e["pedal_type"] == "stop" and e["measure_index"] in (1, 2) for e in ev), ev
+    assert any(e["pedal_type"] == "start" and e["measure_index"] == 3 for e in ev), ev
+    assert ev[-1]["pedal_type"] == "stop", ev
+    # Must be strictly balanced (no duplicate consecutive start/stop)
+    active = False
+    for e in ev:
+        t = e["pedal_type"]
+        if t == "start":
+            assert not active, ev
+            active = True
+        elif t == "change":
+            assert active, ev
+        elif t == "stop":
+            assert active, ev
+            active = False
+    assert not active, ev
+    return f"chord pedal events={[(e['measure_index'], e['offset_ql'], e['pedal_type']) for e in ev]}"
+
+
+def test_simplify_route_b_integration() -> str:
+    import json
+    from pianosheet.engrave_markup import verify_route_b_xml_integrity
+    from pianosheet.selftest_solo import _write_fake_ss2
+    from pianosheet.simplify import (
+        ACCOMP_ALGO_VERSION,
+        SOLO_ALGO_VERSION,
+        generate_variant,
+        is_variant_cache_valid,
+    )
+
+    assert SOLO_ALGO_VERSION == 3, SOLO_ALGO_VERSION
+    assert ACCOMP_ALGO_VERSION == 2, ACCOMP_ALGO_VERSION
+    assert is_variant_cache_valid("solo_standard", {"algo_version": 2}) is False
+    assert is_variant_cache_valid("solo_standard", {"algo_version": 3}) is True
+    assert is_variant_cache_valid("original", {"algo_version": 1}) is False
+    assert is_variant_cache_valid("original", {"algo_version": 2}) is True
+
+    # Reuse existing fake SS2 fixture helper for generate_variant
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        ss2 = root / "ss2"
+        _write_fake_ss2(ss2, vocal_on_bar1=True)
+        (ss2 / "chord.lab").write_text(
+            "0.0\t2.0\tC:maj\n2.0\t4.0\tA:min\n4.0\t6.0\tG:maj\n",
+            encoding="utf-8",
+        )
+
+        out_dir = root / "variants"
+        rep_std = generate_variant(
+            song_id="sim-rb", profile="solo_standard", key_mode="original",
+            ss2_dir=ss2, out_dir=out_dir, no_pdf=True, no_wav=True, force=True,
+        )
+        assert rep_std["algo_version"] == 3, rep_std
+        assert rep_std["pedal_events_count"] >= 2, rep_std
+        assert rep_std["roundtrip"]["piano"]["ok"] is True, rep_std["roundtrip"]["piano"]
+        std_xml = Path(rep_std["out_dir"]) / "sim-rb.piano.musicxml"
+        xi_std = verify_route_b_xml_integrity(std_xml, expect_pedal=True, expect_dynamics=True)
+        assert xi_std["ok"] is True, xi_std
+
+        rep_nov = generate_variant(
+            song_id="sim-rb", profile="solo_novice", key_mode="original",
+            ss2_dir=ss2, out_dir=out_dir, no_pdf=True, no_wav=True, force=True,
+        )
+        assert rep_nov["algo_version"] == 3, rep_nov
+        assert rep_nov["pedal_events_count"] == 0, rep_nov
+        nov_xml = Path(rep_nov["out_dir"]) / "sim-rb.piano.musicxml"
+        xi_nov = verify_route_b_xml_integrity(nov_xml)
+        assert xi_nov["n_pedal"] == 0 and xi_nov["ok"] is True, xi_nov
+    return f"simplify v3 OK (std pedal={rep_std['pedal_events_count']}, nov pedal=0)"
+
+
 def _all_tests() -> list[tuple[str, Callable[[], str]]]:
     return [
         ("score_note_exact_fraction_fields", test_score_note_exact_fraction_fields),
@@ -765,6 +859,8 @@ def _all_tests() -> list[tuple[str, Callable[[], str]]]:
         ("track_a_end_to_end_route_b", test_track_a_end_to_end_route_b),
         ("track_a_micro_pedal_fallback_to_bridge", test_track_a_micro_pedal_fallback_to_bridge),
         ("final_review_fixes", test_final_review_fixes),
+        ("derive_chord_pedal_events", test_derive_chord_pedal_events),
+        ("simplify_route_b_integration", test_simplify_route_b_integration),
     ]
 
 

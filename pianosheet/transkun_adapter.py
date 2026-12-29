@@ -176,5 +176,6 @@ def load_transkun_notes(
         "n_pedal_events": len(cc64),
         "pedal_down_ratio": round(down_time / total_dur, 3) if total_dur > 0 else 0.0,
         "pedal_extended_raw": pedal_extended_raw,
+        "pedal_intervals": [[round(s, 4), round(e, 4)] for s, e in pedal_intervals],
     }
     return kept, stats

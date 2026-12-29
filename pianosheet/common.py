@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -322,14 +323,44 @@ class ScoreNote:
     voice: int = 1  # 1 (upper/primary) or 2 (lower/secondary) within staff
     pedal_slot_off: int | None = None  # CC64 pedal-extended slot_off (Track A)
     fingering: int | None = None  # 1..5 when fingering annotations are enabled
+    arpeggiate: bool = False
+    arpeggiate_dir: str | None = None  # "normal" (up) | "down" | None
+    rolled_group_id: int | None = None  # Shared ID for notes folded into a rolled chord
+    tuplet_beat_slot: int | None = None  # Beat-start global slot (multiple of SLOTS_PER_BEAT)
+    tuplet_sub_on: int | None = None  # 0, 1, 2
+    tuplet_sub_dur: int | None = None  # 1, 2, 3
+    tuplet_ratio: tuple[int, int] | None = None  # (3, 2)
 
     @property
     def dur_slots(self) -> int:
         return self.slot_off - self.slot_on
 
     @property
+    def exact_start_ql(self) -> Fraction:
+        if (
+            self.tuplet_ratio == (3, 2)
+            and self.tuplet_beat_slot is not None
+            and self.tuplet_sub_on is not None
+        ):
+            return Fraction(self.tuplet_beat_slot, SLOTS_PER_BEAT) + Fraction(self.tuplet_sub_on, 3)
+        return Fraction(self.slot_on, SLOTS_PER_BEAT)
+
+    @property
+    def exact_end_ql(self) -> Fraction:
+        if (
+            self.tuplet_ratio == (3, 2)
+            and self.tuplet_beat_slot is not None
+            and self.tuplet_sub_on is not None
+            and self.tuplet_sub_dur is not None
+        ):
+            return Fraction(self.tuplet_beat_slot, SLOTS_PER_BEAT) + Fraction(
+                self.tuplet_sub_on + self.tuplet_sub_dur, 3
+            )
+        return Fraction(self.slot_off, SLOTS_PER_BEAT)
+
+    @property
     def quarter_length(self) -> float:
-        return self.dur_slots / SLOTS_PER_BEAT
+        return float(self.exact_end_ql - self.exact_start_ql)
 
 
 @dataclass(frozen=True)

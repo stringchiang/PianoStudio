@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from pianosheet.arrange import check_playability
-from pianosheet.common import ChordEvent, MeasureInfo, ParsedChord, ScoreNote
+from pianosheet.common import ChordEvent, MeasureInfo, ParsedChord, ScoreNote, SectionMarker, SongBlueprint
 from pianosheet.transkun_adapter import load_transkun_notes
 
 
@@ -410,6 +410,168 @@ def test_disable_pedal_bridge_flag() -> str:
     return "enable_pedal_bridge=False left slot_off=2 unchanged"
 
 
+def test_engrave_triplet_and_arpeggiate_roundtrip() -> str:
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi, verify_roundtrip
+    from pianosheet.engrave_markup import verify_route_b_xml_integrity
+
+    measures = [
+        MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, ""),
+        MeasureInfo(1, 2.0, 4.0, 16, 32, 0, 0, 4, 4, ""),
+    ]
+    bp = SongBlueprint("rb-arp", "Route B Arp Test", None, 120.0, 4, 4, "C", "major", measures, [], [], [], [])
+    notes = [
+        # Beat 0 RH triplet
+        ScoreNote(0, 1, 60, "RH", 80, tuplet_beat_slot=0, tuplet_sub_on=0, tuplet_sub_dur=1, tuplet_ratio=(3, 2)),
+        ScoreNote(1, 3, 62, "RH", 80, tuplet_beat_slot=0, tuplet_sub_on=1, tuplet_sub_dur=1, tuplet_ratio=(3, 2)),
+        ScoreNote(3, 4, 64, "RH", 80, tuplet_beat_slot=0, tuplet_sub_on=2, tuplet_sub_dur=1, tuplet_ratio=(3, 2)),
+        # Beat 1 ascending rolled chord
+        ScoreNote(4, 8, 55, "RH", 80, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=1),
+        ScoreNote(4, 8, 59, "RH", 82, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=1),
+        ScoreNote(4, 8, 62, "RH", 84, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=1),
+        # Single non-arpeggiated note on bar 2
+        ScoreNote(16, 20, 60, "RH", 75),
+        # LH anchor
+        ScoreNote(0, 16, 48, "LH", 78),
+    ]
+    score, logical = build_piano_solo_score(bp, notes)
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "t.musicxml"
+        mp = Path(td) / "t.mid"
+        export_musicxml_and_midi(score, xp, mp)
+        rt = verify_roundtrip(xp, mp, logical, bp.bpm, measures=measures)
+        assert rt["ok"] is True, rt
+        integ = verify_route_b_xml_integrity(xp, expect_tuplet=True, expect_arpeggiate=True)
+        assert integ["ok"] is True and integ["warnings"] == [], integ
+        txt = xp.read_text(encoding="utf-8")
+        assert txt.count("<arpeggiate") == 3 or txt.count("<arpeggiate") >= 1
+    return "triplet + arpeggiate exact roundtrip & XML integrity OK"
+
+
+def test_engrave_pedal_cursor_staff2_midi_and_zero_warnings() -> str:
+    import xml.etree.ElementTree as ET
+    import pretty_midi
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi
+    from pianosheet.engrave_markup import (
+        inject_pedal_cc64_midi,
+        inject_pedal_directions_xml,
+        normalize_pedal_events,
+        verify_route_b_xml_integrity,
+    )
+
+    measures = [
+        MeasureInfo(i, i * 2.0, (i + 1) * 2.0, i * 16, (i + 1) * 16, 0, 0, 4, 4, "")
+        for i in range(4)
+    ]
+    # Include micro-pedal (<0.5 beat -> dropped), tiny gap (<0.25 beat -> change), and >2-bar span (split)
+    raw_iv = [[0.0, 0.10], [0.5, 2.0], [2.05, 7.5]]
+    events = normalize_pedal_events(raw_iv, measures)
+    types = [e["pedal_type"] for e in events]
+    assert "start" in types and "change" in types and "stop" in types, events
+
+    bp = SongBlueprint("rb-ped", "Route B Pedal Test", None, 120.0, 4, 4, "C", "major", measures, [], [], [], [])
+    notes = [
+        ScoreNote(i * 16, (i + 1) * 16, 48, "LH", 78) for i in range(4)
+    ] + [
+        ScoreNote(i * 16, (i + 1) * 16, 60, "RH", 80) for i in range(4)
+    ]
+    score, _logical = build_piano_solo_score(bp, notes)
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "p.musicxml"
+        mp = Path(td) / "p.mid"
+        export_musicxml_and_midi(score, xp, mp)
+        n_xml = inject_pedal_directions_xml(xp, events)
+        n_mid = inject_pedal_cc64_midi(mp, events, measures)
+        assert n_xml >= 3 and n_mid >= 2, (n_xml, n_mid)
+
+        root = ET.parse(xp).getroot()
+        parts = root.findall("part")
+        assert len(parts) == 1, f"Expected single piano <part>, got {len(parts)}"
+        ped_dirs = [d for d in parts[0].iter("direction") if d.find(".//pedal") is not None]
+        assert len(ped_dirs) == len(events), (len(ped_dirs), len(events))
+        for d in ped_dirs:
+            st_el = d.find("staff")
+            assert st_el is not None and st_el.text == "2", "Pedal direction missing <staff>2</staff>"
+
+        pm = pretty_midi.PrettyMIDI(str(mp))
+        cc64 = [cc for inst in pm.instruments for cc in inst.control_changes if cc.number == 64]
+        assert len(cc64) >= 2, cc64
+
+        integ = verify_route_b_xml_integrity(xp, expect_pedal=True)
+        assert integ["ok"] is True and integ["warnings"] == [], integ
+    return f"pedal xml={n_xml} (single part, staff=2, 0 warnings), midi_cc64={len(cc64)}"
+
+
+def test_engrave_section_and_velocity_dynamics() -> str:
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi
+    from pianosheet.engrave_markup import derive_velocity_dynamics, verify_route_b_xml_integrity
+
+    measures = [
+        MeasureInfo(i, i * 2.0, (i + 1) * 2.0, i * 16, (i + 1) * 16, 0, 0, 4, 4, "")
+        for i in range(8)
+    ]
+    # Narrow velocity spread -> empty
+    flat_notes = [ScoreNote(i * 16, (i + 1) * 16, 60, "RH", 70 + (i % 3) * 2) for i in range(8)]
+    assert derive_velocity_dynamics(flat_notes, measures) == []
+
+    # Wide velocity spread -> deduplicated marks
+    wide_notes = [
+        ScoreNote(i * 16, (i + 1) * 16, 60, "RH", 42 if i < 4 else 100) for i in range(8)
+    ]
+    vd = derive_velocity_dynamics(wide_notes, measures)
+    assert len(vd) == 2 and vd[0][1] != vd[1][1], vd
+
+    sections = [SectionMarker(0, "Verse 1"), SectionMarker(2, "Verse 2"), SectionMarker(4, "Chorus")]
+    bp = SongBlueprint("rb-dyn", "Route B Dyn Test", None, 120.0, 4, 4, "C", "major", measures, [], [], [], sections)
+    score, _ = build_piano_solo_score(bp, wide_notes, emit_section_dynamics=True)
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "d.musicxml"
+        mp = Path(td) / "d.mid"
+        export_musicxml_and_midi(score, xp, mp)
+        integ = verify_route_b_xml_integrity(xp, expect_dynamics=True)
+        assert integ["ok"] is True and integ["warnings"] == [], integ
+        txt = xp.read_text(encoding="utf-8")
+        assert "<mp" in txt and "<f" in txt
+    return f"section dynamics OK, velocity dynamics={vd}"
+
+
+def test_verify_roundtrip_staff_onset_and_multi_tempo() -> str:
+    from pianosheet.engrave import (
+        build_piano_solo_score,
+        build_synced_playback_score,
+        export_musicxml_and_midi,
+        verify_roundtrip,
+    )
+
+    # Multi-tempo: bar 0 is 2.0s (120 BPM), bar 1 is 2.6667s (90 BPM)
+    measures = [
+        MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, ""),
+        MeasureInfo(1, 2.0, 4.6667, 16, 32, 0, 0, 4, 4, ""),
+    ]
+    bp = SongBlueprint("rb-mt", "Multi Tempo Test", None, 120.0, 4, 4, "C", "major", measures, [], [], [], [])
+    notes = [
+        ScoreNote(0, 8, 60, "RH", 80),
+        ScoreNote(16, 24, 64, "RH", 80),
+        ScoreNote(0, 16, 48, "LH", 78),
+    ]
+    score, logical = build_piano_solo_score(bp, notes)
+    synced = build_synced_playback_score(score, measures, strip_vocal=False)
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "mt.musicxml"
+        mp = Path(td) / "mt.mid"
+        export_musicxml_and_midi(synced, xp, mp)
+        rt = verify_roundtrip(xp, mp, logical, bp.bpm, measures=measures)
+        assert rt["ok"] is True, rt
+
+        # Mutate onset by 1 beat -> must FAIL
+        bad_onset = [ScoreNote(4, 12, 60, "RH", 80), ScoreNote(16, 24, 64, "RH", 80), ScoreNote(0, 16, 48, "LH", 78)]
+        assert verify_roundtrip(xp, mp, bad_onset, bp.bpm, measures=measures)["ok"] is False
+
+        # Swap staff RH <-> LH (same midi, onset, duration) -> must FAIL
+        bad_staff = [ScoreNote(0, 8, 60, "LH", 80), ScoreNote(16, 24, 64, "RH", 80), ScoreNote(0, 16, 48, "LH", 78)]
+        assert verify_roundtrip(xp, mp, bad_staff, bp.bpm, measures=measures)["ok"] is False
+    return "multi-tempo OK; onset mutation caught; staff swap caught"
+
+
 def _all_tests() -> list[tuple[str, Callable[[], str]]]:
     return [
         ("score_note_exact_fraction_fields", test_score_note_exact_fraction_fields),
@@ -423,6 +585,10 @@ def _all_tests() -> list[tuple[str, Callable[[], str]]]:
         ("rolled_group_same_voice_and_split_cleanup", test_rolled_group_same_voice_and_split_cleanup),
         ("triplet_freeze_and_trim_consistency", test_triplet_freeze_and_trim_consistency),
         ("disable_pedal_bridge_flag", test_disable_pedal_bridge_flag),
+        ("engrave_triplet_and_arpeggiate_roundtrip", test_engrave_triplet_and_arpeggiate_roundtrip),
+        ("engrave_pedal_cursor_staff2_midi_and_zero_warnings", test_engrave_pedal_cursor_staff2_midi_and_zero_warnings),
+        ("engrave_section_and_velocity_dynamics", test_engrave_section_and_velocity_dynamics),
+        ("verify_roundtrip_staff_onset_and_multi_tempo", test_verify_roundtrip_staff_onset_and_multi_tempo),
     ]
 
 

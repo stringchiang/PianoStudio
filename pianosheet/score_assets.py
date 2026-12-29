@@ -1,6 +1,7 @@
 """Shared zero-werkzeug score asset path resolution, sync-map synthesis, and lyrics injection."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -9,11 +10,12 @@ import xml.sax.saxutils
 from datetime import datetime, timezone
 from pathlib import Path
 
+LYRICS_INJECT_VERSION: int = 2
 TRACK_DIR_MAP = {"track-a": "v2-track-a", "track-b": "v2-track-b"}
 
 
 def _is_valid_segment(seg: str) -> bool:
-    return bool(seg) and "\x00" not in seg and "/" not in seg and "\\" not in seg and ".." not in seg
+    return bool(seg) and not seg.startswith(".") and "\x00" not in seg and "/" not in seg and "\\" not in seg and ".." not in seg
 
 
 def _safe_result_path(track_key: str, song_id: str, filename: str, results_root: Path) -> Path | None:
@@ -57,16 +59,93 @@ def _safe_variant_path(
     return target if target.is_file() else None
 
 
-def _read_variant_solo_source(song_id: str, variant_key: str, results_root: Path) -> str | None:
+def _read_variant_lyrics_meta(song_id: str, variant_key: str, results_root: Path) -> dict:
     rep_path = _safe_variant_path(song_id, variant_key, "report.json", results_root)
     if rep_path is None:
-        return None
+        return {}
     try:
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
-        val = rep.get("solo_source")
-        return str(val) if val else None
     except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict = {}
+    if rep.get("solo_source"):
+        out["solo_source"] = str(rep["solo_source"])
+    if isinstance(rep.get("vocal_bars"), list):
+        out["vocal_bars"] = sorted(int(x) for x in rep["vocal_bars"])
+    if isinstance(rep.get("lyric_anchor_slots"), list):
+        out["lyric_anchor_slots"] = sorted(int(x) for x in rep["lyric_anchor_slots"])
+    if isinstance(rep.get("lyric_coalesce_map"), dict):
+        out["lyric_coalesce_map"] = {int(k): int(v) for k, v in rep["lyric_coalesce_map"].items()}
+    return out
+
+
+def lyrics_pdf_cache_filename(
+    cache_prefix: str,
+    revision: int,
+    xml_path: Path,
+    sync_map: dict | None = None,
+    solo_meta: dict | None = None,
+) -> str:
+    """Shared fingerprinted cache filename incorporating injection version, XML, sync_map & solo meta."""
+    h = hashlib.sha256()
+    h.update(f"v{LYRICS_INJECT_VERSION}".encode("ascii"))
+    h.update(b"\0")
+    try:
+        h.update(Path(xml_path).read_bytes())
+    except OSError:
+        h.update(str(xml_path).encode("utf-8"))
+    h.update(b"\0")
+    if sync_map is not None:
+        h.update(json.dumps(sync_map, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    h.update(b"\0")
+    if solo_meta:
+        h.update(json.dumps(solo_meta, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    score_fp = h.hexdigest()[:8]
+    return f"{cache_prefix}_r{int(revision)}_s{score_fp}_l1.pdf"
+
+
+def resolve_lyrics_pdf_cache_filename(
+    song_id: str,
+    target: str,
+    variant_key: str | None,
+    revision: int,
+    results_root: Path,
+    *,
+    xml_path: Path | None = None,
+    sync_map: dict | None = None,
+    solo_meta: dict | None = None,
+) -> str | None:
+    """Single canonical fingerprinted PDF cache filename resolver shared by ui.py & song_pack.py."""
+    if target == "a_piano":
+        xp = xml_path or _safe_result_path("track-a", song_id, f"{song_id}.piano.musicxml", results_root)
+        smap = sync_map if sync_map is not None else load_or_synthesize_sync_map("track-a", song_id, results_root)
+        prefix = "a_piano"
+        smeta = solo_meta
+    elif target == "b_piano":
+        xp = xml_path or _safe_result_path("track-b", song_id, f"{song_id}.piano.musicxml", results_root)
+        smap = sync_map if sync_map is not None else load_or_synthesize_sync_map("track-b", song_id, results_root)
+        prefix = "b_piano"
+        smeta = solo_meta
+    elif target == "b_leadsheet":
+        xp = xml_path or _safe_result_path("track-b", song_id, f"{song_id}.leadsheet.musicxml", results_root)
+        smap = sync_map if sync_map is not None else load_or_synthesize_sync_map("track-b", song_id, results_root)
+        prefix = "b_leadsheet"
+        smeta = solo_meta
+    elif target in {"variant", "variant_piano", "variant_solo", "accomp"} and variant_key:
+        xp = xml_path or _safe_variant_path(song_id, variant_key, f"{song_id}.piano.musicxml", results_root)
+        smap = sync_map if sync_map is not None else _read_variant_sync_map(song_id, variant_key, results_root)
+        smeta = solo_meta if solo_meta is not None else _read_variant_lyrics_meta(song_id, variant_key, results_root)
+        safe_vkey = re.sub(r"[^A-Za-z0-9_-]+", "_", variant_key)
+        prefix = f"variant_{safe_vkey}"
+    else:
         return None
+    if xp is None:
+        return None
+    return lyrics_pdf_cache_filename(prefix, revision, Path(xp), sync_map=smap, solo_meta=smeta or None)
+
+
+def _read_variant_solo_source(song_id: str, variant_key: str, results_root: Path) -> str | None:
+    return _read_variant_lyrics_meta(song_id, variant_key, results_root).get("solo_source")
 
 
 def _read_variant_sync_map(song_id: str, variant_key: str, results_root: Path) -> dict | None:
@@ -95,7 +174,7 @@ def _resolve_xml_view_kind(
         if low.endswith(".piano.musicxml"):
             return "a_piano", None
     elif track_key == "variants" and variant_key:
-        if variant_key.startswith(("solo_novice__", "solo_beginner__")):
+        if variant_key.startswith(("solo_novice__", "solo_beginner__", "solo_standard__", "solo_concert__")):
             return "variant_solo", solo_source
         if variant_key.startswith(("accomp_", "original__")):
             return "accomp", None
@@ -221,11 +300,12 @@ def inject_lyrics_for_score(
     if not lyrics_data:
         return None
 
-    solo_source = (
-        _read_variant_solo_source(song_id, variant_key, results_root)
+    solo_meta = (
+        _read_variant_lyrics_meta(song_id, variant_key, results_root)
         if (track_key == "variants" and variant_key)
-        else None
+        else {}
     )
+    solo_source = solo_meta.get("solo_source")
     view_kind, eff_solo = _resolve_xml_view_kind(
         track_key,
         filename,
@@ -240,12 +320,18 @@ def inject_lyrics_for_score(
         if (track_key == "variants" and variant_key)
         else load_or_synthesize_sync_map(track_key, song_id, results_root)
     )
+    v_bars = set(solo_meta["vocal_bars"]) if "vocal_bars" in solo_meta else None
+    a_slots = set(solo_meta["lyric_anchor_slots"]) if "lyric_anchor_slots" in solo_meta else None
+    c_map = solo_meta.get("lyric_coalesce_map") if "lyric_coalesce_map" in solo_meta else None
     return inject_lyrics_into_musicxml(
         xml_bytes,
         lyrics_data,
         view_kind,
         sync_map=smap,
         solo_source=eff_solo,
+        vocal_bars=v_bars,
+        lyric_anchor_slots=a_slots,
+        lyric_coalesce_map=c_map,
     )
 
 

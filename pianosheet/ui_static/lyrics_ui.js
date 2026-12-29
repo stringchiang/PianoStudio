@@ -134,7 +134,7 @@
     if (vk === "b_leadsheet" || vk === "b_piano") return true;
     if (vk === "variant_solo") {
       const vInfo = viewMeta?.variantInfo || ctx?.getVariantInfo?.();
-      return vInfo?.solo_source === "track_b_vocal";
+      return vInfo?.solo_source === "track_b_vocal" || vInfo?.solo_source === "hybrid_fusion";
     }
     return false;
   }

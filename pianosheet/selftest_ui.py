@@ -2005,6 +2005,37 @@ def _test_24_midi_practice_wiring() -> str:
     return "Project 4 MIDI practice asset, script order, DOM markers & /static/ cleanliness PASS"
 
 
+def _test_25_solo_standard_concert_ui_wiring() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = tdp / "uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        try:
+            c = Client(app, Response)
+            html = c.get("/").data.decode("utf-8")
+            assert 'data-profile="solo_standard"' in html, "missing solo_standard pill"
+            assert 'data-profile="solo_concert"' in html, "missing solo_concert pill"
+            assert 'id="lan-opt-solo-standard"' in html, "missing LAN solo_standard checkbox"
+            assert 'id="lan-opt-solo-concert"' in html, "missing LAN solo_concert checkbox"
+
+            app_js = c.get("/static/app.js").data.decode("utf-8")
+            assert "function isSoloProfile(" in app_js, "missing isSoloProfile helper"
+            assert '"solo_standard"' in app_js and '"solo_concert"' in app_js
+            assert "鋼琴獨奏譜" in app_js, "missing dual-track variant_solo tab label"
+
+            lyr_js = c.get("/static/lyrics_ui.js").data.decode("utf-8")
+            assert "hybrid_fusion" in lyr_js, "lyrics_ui.js must recognize hybrid_fusion"
+
+            r_bad = c.post("/api/variants/generate", json={"song_id": "demo-song", "profile": "solo_invalid"})
+            assert r_bad.status_code == 400, r_bad.status_code
+        finally:
+            if hasattr(app, "close_lan_share"):
+                app.close_lan_share()
+    return "solo_standard/concert UI pills, dual-track variant_solo routing & hybrid_fusion lyrics PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Static assets", _test_1_static_assets),
@@ -2031,6 +2062,7 @@ def run_self_test() -> int:
         ("22 Shifted stems API & static sample bank", _test_22_shifted_stems_api_and_static_bank),
         ("23 Project 3 UI wiring", _test_23_project3_ui_wiring),
         ("24 MIDI practice wiring", _test_24_midi_practice_wiring),
+        ("25 Solo standard/concert UI wiring", _test_25_solo_standard_concert_ui_wiring),
     ]
     passed = 0
     for name, fn in tests:

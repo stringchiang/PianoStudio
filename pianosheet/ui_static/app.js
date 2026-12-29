@@ -57,6 +57,8 @@
   const lanOptAccompNovice = document.getElementById("lan-opt-accomp-novice");
   const lanOptAccompBeginner = document.getElementById("lan-opt-accomp-beginner");
   const lanOptSolo = document.getElementById("lan-opt-solo");
+  const lanOptSoloStandard = document.getElementById("lan-opt-solo-standard");
+  const lanOptSoloConcert = document.getElementById("lan-opt-solo-concert");
   const lanOptWhiteKey = document.getElementById("lan-opt-white-key");
   const lanOptLyricsPdf = document.getElementById("lan-opt-lyrics-pdf");
   const lanRepackBtn = document.getElementById("lan-repack-btn");
@@ -550,6 +552,10 @@
       /* ignore */
     }
   }
+  function isSoloProfile(p) {
+    return typeof p === "string" && p.startsWith("solo_");
+  }
+
   function hydrateSongPrefs(song) {
     practiceCtrl?.onScoreReset?.();
     hydratedSongId = song ? song.song_id : null;
@@ -559,7 +565,7 @@
     activeViewKey = null;
     if (!song) return;
 
-    const validProfiles = new Set(["original", "accomp_novice", "accomp_beginner", "solo_novice", "solo_beginner"]);
+    const validProfiles = new Set(["original", "accomp_novice", "accomp_beginner", "solo_novice", "solo_beginner", "solo_standard", "solo_concert"]);
     const validViewKeys = new Set(["a_piano", "variant_solo", "b_piano", "b_leadsheet"]);
     const saved = songPrefsMap[song.song_id];
     let restoredExistingVariant = false;
@@ -575,9 +581,15 @@
       }
     }
     const candidateView = saved?.viewKey || preferredViewKey;
-    if (validViewKeys.has(candidateView)) {
-      if (candidateView === "variant_solo" && !song.track_a && song.track_b && !restoredExistingVariant) {
-        activeViewKey = "b_piano";
+    if (
+      restoredExistingVariant &&
+      isSoloProfile(activeProfile) &&
+      (!saved?.viewKey || saved.viewKey === "a_piano" || saved.viewKey === "variant_solo")
+    ) {
+      activeViewKey = "variant_solo";
+    } else if (validViewKeys.has(candidateView)) {
+      if (candidateView === "variant_solo" && !restoredExistingVariant) {
+        activeViewKey = song.track_a ? "a_piano" : "b_piano";
       } else {
         activeViewKey = candidateView;
       }
@@ -3559,7 +3571,11 @@
       } else {
         activeFingering = activeProfile !== "original";
       }
-      activeViewKey = song.has_track_a ? "a_piano" : "variant_solo";
+      activeViewKey = isSoloProfile(activeProfile)
+        ? "variant_solo"
+        : song.has_track_a
+        ? "a_piano"
+        : "variant_solo";
       persistSongPrefs(song.song_id);
       renderVariantToolbar(song);
       ensureAndRenderVariant(song);
@@ -3570,7 +3586,9 @@
       const song = getActiveSong();
       if (!song || btn.disabled || btn.classList.contains("is-unbundled")) return;
       activeKeyMode = btn.dataset.key;
-      if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
+      if (isSoloProfile(activeProfile) || (!song.has_track_a && song.has_track_b)) {
+        activeViewKey = "variant_solo";
+      }
       persistSongPrefs(song.song_id);
       renderVariantToolbar(song);
       ensureAndRenderVariant(song);
@@ -3580,7 +3598,9 @@
     const song = getActiveSong();
     if (!song) return;
     activeFingering = fingeringCheck.checked;
-    if (!song.has_track_a && song.has_track_b) activeViewKey = "variant_solo";
+    if (isSoloProfile(activeProfile) || (!song.has_track_a && song.has_track_b)) {
+      activeViewKey = "variant_solo";
+    }
     persistSongPrefs(song.song_id);
     ensureAndRenderVariant(song);
   });
@@ -3991,7 +4011,7 @@
 
     const views = [];
     if (song.track_a) views.push({ key: "a_piano", label: "鋼琴譜" });
-    if (!song.track_a && song.track_b) views.push({ key: "variant_solo", label: "獨奏簡化譜" });
+    if (song.track_b || song.track_a) views.push({ key: "variant_solo", label: "鋼琴獨奏譜" });
     if (song.track_b) views.push({ key: "b_piano", label: "彈唱總譜 (3行)" });
     if (song.track_b?.urls?.leadsheet_pdf) views.push({ key: "b_leadsheet", label: "主旋律簡譜" });
     if (!views.some((v) => v.key === activeViewKey)) {
@@ -4004,6 +4024,19 @@
     viewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeViewKey = btn.dataset.view;
+        if (activeViewKey === "variant_solo" && !isSoloProfile(activeProfile)) {
+          if (OFFLINE_PWA) {
+            const soloOrder = ["solo_standard", "solo_concert", "solo_beginner", "solo_novice"];
+            const picked = soloOrder.find((p) => hasBundledVariant(song.variants, p, activeKeyMode));
+            activeProfile = picked || "solo_standard";
+          } else {
+            activeProfile = "solo_standard";
+          }
+          activeFingering = true;
+        } else if (activeViewKey === "a_piano" && isSoloProfile(activeProfile)) {
+          activeProfile = "original";
+          activeFingering = false;
+        }
         persistSongPrefs(song.song_id);
         if (activeViewKey === "variant_solo") {
           renderVariantToolbar(song);
@@ -4022,6 +4055,10 @@
       vkey !== "original__original__f0" &&
       song.variants?.[vkey];
     const isA = activeViewKey === "a_piano";
+    if (activeViewKey === "variant_solo" && !useVariant) {
+      songMetaBrief.textContent = "鋼琴獨奏譜產生中...";
+      return;
+    }
     const info = useVariant ? song.variants[vkey] : isA ? song.track_a : song.track_b;
     const urls = info?.urls || {};
     const prevTranspose = activeTransposeSemitones;
@@ -4342,6 +4379,8 @@
       accomp_novice: true,
       accomp_beginner: true,
       solo_simplified: false,
+      solo_standard: false,
+      solo_concert: false,
       white_key: false,
       lyrics_pdf: true,
     };
@@ -4353,6 +4392,8 @@
         accomp_novice: parsed.accomp_novice !== undefined ? Boolean(parsed.accomp_novice) : defaults.accomp_novice,
         accomp_beginner: parsed.accomp_beginner !== undefined ? Boolean(parsed.accomp_beginner) : defaults.accomp_beginner,
         solo_simplified: parsed.solo_simplified !== undefined ? Boolean(parsed.solo_simplified) : defaults.solo_simplified,
+        solo_standard: parsed.solo_standard !== undefined ? Boolean(parsed.solo_standard) : defaults.solo_standard,
+        solo_concert: parsed.solo_concert !== undefined ? Boolean(parsed.solo_concert) : defaults.solo_concert,
         white_key: parsed.white_key !== undefined ? Boolean(parsed.white_key) : defaults.white_key,
         lyrics_pdf: parsed.lyrics_pdf !== undefined ? Boolean(parsed.lyrics_pdf) : defaults.lyrics_pdf,
       };
@@ -4365,6 +4406,8 @@
     if (lanOptAccompNovice) lanOptAccompNovice.checked = Boolean(prefs.accomp_novice);
     if (lanOptAccompBeginner) lanOptAccompBeginner.checked = Boolean(prefs.accomp_beginner);
     if (lanOptSolo) lanOptSolo.checked = Boolean(prefs.solo_simplified);
+    if (lanOptSoloStandard) lanOptSoloStandard.checked = Boolean(prefs.solo_standard);
+    if (lanOptSoloConcert) lanOptSoloConcert.checked = Boolean(prefs.solo_concert);
     if (lanOptWhiteKey) lanOptWhiteKey.checked = Boolean(prefs.white_key);
     if (lanOptLyricsPdf) lanOptLyricsPdf.checked = Boolean(prefs.lyrics_pdf);
   }
@@ -4374,6 +4417,8 @@
       accomp_novice: Boolean(lanOptAccompNovice?.checked),
       accomp_beginner: Boolean(lanOptAccompBeginner?.checked),
       solo_simplified: Boolean(lanOptSolo?.checked),
+      solo_standard: Boolean(lanOptSoloStandard?.checked),
+      solo_concert: Boolean(lanOptSoloConcert?.checked),
       white_key: Boolean(lanOptWhiteKey?.checked),
       lyrics_pdf: Boolean(lanOptLyricsPdf?.checked),
     };
@@ -4579,7 +4624,7 @@
     syncLanSharePill(lanShareLastStatus);
   });
 
-  [lanOptAccompNovice, lanOptAccompBeginner, lanOptSolo, lanOptWhiteKey, lanOptLyricsPdf].forEach(
+  [lanOptAccompNovice, lanOptAccompBeginner, lanOptSolo, lanOptSoloStandard, lanOptSoloConcert, lanOptWhiteKey, lanOptLyricsPdf].forEach(
     (chk) => {
       chk?.addEventListener("change", () => {
         readLanPackPrefsFromUi();

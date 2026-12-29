@@ -1263,6 +1263,68 @@ def _test_10_bilingual_interleaved_lyrics() -> str:
     return "KO+ZH / trans_first / JA+ZH / EN+ZH detect, regroup, clean XML, KTV translation PASS"
 
 
+def _test_11_hybrid_chord_melody_anchors_and_coalesce() -> str:
+    import xml.etree.ElementTree as ET
+    from pianosheet.lyrics_xml import extract_xml_note_slots, inject_lyrics_into_musicxml
+
+    # Single measure:
+    # - slot 0: RH Voice 1 chord [C4, C5] (target anchor 0, top=72)
+    # - slot 2: RH Voice 1 non-vocal fill-in G4 (MUST NOT receive lyric!)
+    # - slot 4: RH Voice 1 vocal E5 (target anchor 4)
+    # - slot 5: merged away via coalesce_map {5: 4}
+    # - RH Voice 2 inner tone E4 at slot 0 (MUST NOT receive lyric!)
+    xml = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<score-partwise version="4.0"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>'
+        b'<part id="P1"><measure number="1"><attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>'
+        b'<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>'
+        b'<note><chord/><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>'
+        b'<note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>'
+        b'<note><pitch><step>E</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>'
+        b'<note><rest/><duration>8</duration><voice>1</voice><staff>1</staff></note>'
+        b'<backup><duration>16</duration></backup>'
+        b'<note><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>2</voice><staff>1</staff></note>'
+        b'<note><rest/><duration>8</duration><voice>2</voice><staff>1</staff></note>'
+        b'</measure></part></score-partwise>'
+    )
+    root = ET.fromstring(xml)
+    slots = extract_xml_note_slots(root, target_part_idx=0, staff_filter="1")
+    v1_slot0 = next(s for s in slots if s["voice"] == "1" and s["slot_on"] == 0)
+    assert v1_slot0.get("top_pitch_midi") == 72, v1_slot0
+
+    lyrics_data = {
+        "grid_source": "track_b",
+        "mode": "track_b",
+        "syllables": [
+            {"text": "你", "syllabic": "single", "slot_on": 0, "measure_index": 0, "lang": "zh"},
+            {"text": "好", "syllabic": "single", "slot_on": 4, "measure_index": 0, "lang": "zh"},
+            {"text": "啊", "syllabic": "single", "slot_on": 5, "measure_index": 0, "lang": "zh"},
+        ],
+    }
+    inj = inject_lyrics_into_musicxml(
+        xml,
+        lyrics_data,
+        view_kind="variant_solo",
+        solo_source="hybrid_fusion",
+        vocal_bars={0},
+        lyric_anchor_slots={0, 4},
+        lyric_coalesce_map={5: 4},
+    )
+    inj_root = ET.fromstring(inj)
+    texts = [el.text for el in inj_root.findall(".//lyric/text")]
+    assert texts == ["你", "好啊"], f"Expected merged CJK anchor lyrics ['你', '好啊'], got {texts}"
+    # Verify NO lyric landed on fill-in G4 (slot 2) or Voice 2 E4
+    for note_el in inj_root.findall(".//note"):
+        lyr = note_el.find("lyric")
+        if lyr is None:
+            continue
+        v_el = note_el.find("voice")
+        assert v_el is not None and v_el.text == "1"
+        p_el = note_el.find("pitch/step")
+        assert p_el is not None and p_el.text in {"C", "E"}, f"lyric leaked onto {p_el.text}"
+    return "hybrid_fusion chord-melody top_pitch_midi, lyric_anchor_slots & coalesce merge PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Parser LRC & explicit repeats", _test_1_parser_lrc_and_repeats),
@@ -1275,6 +1337,7 @@ def run_self_test() -> int:
         ("8 CJK PDF render (if MuseScore)", _test_8_cjk_pdf_render_if_musescore),
         ("9 Per-measure cue layout & worker helpers", _test_9_per_measure_cue_layout_and_worker_helpers),
         ("10 Bilingual interleaved lyrics", _test_10_bilingual_interleaved_lyrics),
+        ("11 Hybrid chord-melody anchors & coalesce", _test_11_hybrid_chord_melody_anchors_and_coalesce),
     ]
     passed = 0
     for name, fn in tests:

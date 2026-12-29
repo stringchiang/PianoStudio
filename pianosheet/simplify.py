@@ -19,12 +19,16 @@ from pianosheet.common import (
     SongBlueprint,
 )
 
+SOLO_ALGO_VERSION: int = 2
+
 PROFILES: tuple[str, ...] = (
     "original",
     "accomp_novice",
     "accomp_beginner",
     "solo_novice",
     "solo_beginner",
+    "solo_standard",
+    "solo_concert",
 )
 
 PROFILE_LIMITS: dict[str, dict[str, int]] = {
@@ -33,7 +37,25 @@ PROFILE_LIMITS: dict[str, dict[str, int]] = {
     "accomp_beginner": {"max_rh_notes": 3, "max_rh_span": 12, "max_lh_notes": 2, "max_lh_span": 7},
     "solo_novice": {"max_rh_notes": 1, "max_rh_span": 0, "max_lh_notes": 1, "max_lh_span": 0},
     "solo_beginner": {"max_rh_notes": 1, "max_rh_span": 0, "max_lh_notes": 2, "max_lh_span": 7},
+    "solo_standard": {"max_rh_notes": 3, "max_rh_span": 10, "max_lh_notes": 2, "max_lh_span": 12},
+    "solo_concert": {"max_rh_notes": 4, "max_rh_span": 12, "max_lh_notes": 3, "max_lh_span": 12},
 }
+
+PROFILE_BROKEN_LH_SPAN: dict[str, int] = {
+    "solo_novice": 0,
+    "solo_beginner": 7,
+    "solo_standard": 16,
+    "solo_concert": 16,
+}
+
+
+def is_variant_cache_valid(profile: str, rep_doc: dict | None) -> bool:
+    """Return True iff a cached variant report matches the current algorithm version."""
+    if not isinstance(rep_doc, dict):
+        return False
+    if profile.startswith("solo_"):
+        return rep_doc.get("algo_version") == SOLO_ALGO_VERSION
+    return True
 
 _SOLO_RH_MIN = 60  # C4
 _SOLO_RH_MAX = 79  # G5
@@ -375,52 +397,96 @@ def simplify_solo(
     track_a_notes: list[ScoreNote] | None,
     level: str,
     key_mode: str = "original",
+    *,
+    piano_wav_path: Path | None = None,
+    ta_rms_ratio: float | None = None,
+    ta_sep_mode: str | None = None,
 ) -> tuple[list[ScoreNote], list[ChordEvent], str, str, int, str]:
     """Build beginner solo score (RH monophonic melody + LH simple bass).
 
     Returns (notes, chords, key_tonic, key_mode, transpose_semitones, solo_source).
     Transposition runs BEFORE register guards so transposed scores stay comfortable.
     """
+    notes, chords, out_tonic, out_mode, shift, solo_source, _meta = _simplify_solo_with_meta(
+        bp,
+        track_a_notes,
+        level=level,
+        key_mode=key_mode,
+        piano_wav_path=piano_wav_path,
+        ta_rms_ratio=ta_rms_ratio,
+        ta_sep_mode=ta_sep_mode,
+    )
+    return notes, chords, out_tonic, out_mode, shift, solo_source
+
+
+def _simplify_solo_with_meta(
+    bp: SongBlueprint,
+    track_a_notes: list[ScoreNote] | None,
+    level: str,
+    key_mode: str = "original",
+    *,
+    piano_wav_path: Path | None = None,
+    ta_rms_ratio: float | None = None,
+    ta_sep_mode: str | None = None,
+) -> tuple[list[ScoreNote], list[ChordEvent], str, str, int, str, dict]:
+    from pianosheet.solo_arrange import (
+        build_continuous_melody,
+        compute_measure_piano_confidence,
+    )
+
     if level not in {"novice", "beginner"}:
         raise ValueError(f"Unsupported solo level: {level!r}")
     if not bp.measures:
-        return [], list(bp.chords), bp.key_tonic, bp.key_mode, 0, "track_b_vocal"
+        return [], list(bp.chords), bp.key_tonic, bp.key_mode, 0, "track_b_vocal", {}
 
-    # Choose melody source
-    if bp.vocal_notes:
-        raw_melody = [copy.copy(n) for n in bp.vocal_notes]
-        solo_source = "track_b_vocal"
-    elif track_a_notes:
-        # Topline extraction: highest RH note per onset
-        by_on: dict[int, ScoreNote] = {}
-        for nt in track_a_notes:
-            if nt.staff == "RH":
-                prev = by_on.get(nt.slot_on)
-                if prev is None or nt.midi > prev.midi:
-                    by_on[nt.slot_on] = copy.copy(nt)
-        raw_melody = [by_on[k] for k in sorted(by_on)]
-        solo_source = "track_a_topline"
-    else:
-        raw_melody = []
-        solo_source = "track_b_vocal"
-
-    # Transpose BEFORE register clamping
     if key_mode == "c_am":
         target_tonic, target_mode, shift = compute_white_key_shift(bp.key_tonic, bp.key_mode)
     else:
         target_tonic, target_mode, shift = bp.key_tonic, normalize_mode(bp.key_mode), 0
 
     if shift != 0:
-        t_mel, t_chords = transpose_notes_and_chords(
-            raw_melody, bp.chords, bp.key_tonic, bp.key_mode, target_tonic, target_mode, shift
+        t_voc, t_chords = transpose_notes_and_chords(
+            bp.vocal_notes, bp.chords, bp.key_tonic, bp.key_mode, target_tonic, target_mode, shift
+        )
+        t_ins, _ = transpose_notes_and_chords(
+            bp.ins_notes, [], bp.key_tonic, bp.key_mode, target_tonic, target_mode, shift
+        )
+        t_ta, _ = transpose_notes_and_chords(
+            list(track_a_notes or []), [], bp.key_tonic, bp.key_mode, target_tonic, target_mode, shift
         )
     else:
-        t_mel = raw_melody
+        t_voc = [copy.copy(n) for n in bp.vocal_notes]
+        t_ins = [copy.copy(n) for n in bp.ins_notes]
+        t_ta = [copy.copy(n) for n in (track_a_notes or [])]
         t_chords = list(bp.chords)
 
+    work_bp = copy.copy(bp)
+    work_bp.vocal_notes = t_voc
+    work_bp.ins_notes = t_ins
+    work_bp.chords = t_chords
+    work_bp.key_tonic = target_tonic
+    work_bp.key_mode = target_mode
+
+    p_conf, g_dis = compute_measure_piano_confidence(
+        work_bp.measures, t_ta, piano_wav_path, work_bp.audio_path, ta_rms_ratio, ta_sep_mode=ta_sep_mode
+    )
+    mel_res = build_continuous_melody(
+        work_bp, t_ta if t_ta else None, level=level,
+        piano_conf=p_conf if t_ta else None, global_disabled=g_dis, ta_sep_mode=ta_sep_mode,
+    )
+    solo_source = mel_res.solo_source
     max_slot = bp.measures[-1].slot_end
-    rh_notes = _simplify_melody_monophonic(t_mel, max_slot, level, target_tonic, target_mode)
-    min_rh = min((n.midi for n in rh_notes), default=_SOLO_RH_MIN)
+    rh_notes = _simplify_melody_monophonic(mel_res.notes, max_slot, level, target_tonic, target_mode)
+
+    # Preserve vocal-bar register anchor for bass_ceiling so vocal bars stay pitch-identical to v1
+    vocal_bars = sorted(m_idx for m_idx, src in mel_res.bar_sources.items() if src == "vocal")
+    vocal_bar_set = set(vocal_bars)
+    vocal_rh = [
+        n for n in rh_notes
+        if any(m.index in vocal_bar_set and m.slot_start <= n.slot_on < m.slot_end for m in bp.measures)
+    ]
+    min_rh_vocal = min((n.midi for n in vocal_rh), default=min((n.midi for n in rh_notes), default=_SOLO_RH_MIN))
+    min_rh = min_rh_vocal
     bass_ceiling = min(_SOLO_LH_MAX, min_rh - 3)
 
     # Build LH accompaniment from chords (preferred) or Track A bass fallback
@@ -529,8 +595,32 @@ def simplify_solo(
     for n in out:
         n.spelling = spell_midi_in_key(n.midi, target_tonic, target_mode)
         n.voice = 1
+        n.pedal_slot_off = None
     out.sort(key=lambda n: (n.slot_on, n.staff, n.midi))
-    return out, t_chords, target_tonic, target_mode, shift, solo_source
+
+    final_rh = [n for n in out if n.staff == "RH"]
+    active_onsets = {n.slot_on for n in final_rh}
+    target_topline = {n.slot_on: n.midi for n in final_rh}
+    eff_vocal_onsets = {
+        n.slot_on for n in final_rh
+        if any(m.index in vocal_bar_set and m.slot_start <= n.slot_on < m.slot_end for m in bp.measures)
+    }
+    meta = {
+        "work_bp": work_bp,
+        "melody_res": mel_res,
+        "bar_sources": mel_res.bar_sources,
+        "vocal_bars": vocal_bars,
+        "active_melody_onsets": active_onsets,
+        "effective_vocal_onsets": eff_vocal_onsets,
+        "raw_vocal_onsets": {n.slot_on for n in t_voc},
+        "target_topline": target_topline,
+        "lyric_coalesce_map": {},
+        "coalesced_count": 0,
+        "hybrid_fused_bars": 0,
+        "low_end_signal_source": "unavailable",
+        "low_end_peak_slots": frozenset(),
+    }
+    return out, t_chords, target_tonic, target_mode, shift, solo_source, meta
 
 
 _AUDIO_EXTS = (".mp3", ".wav", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma")
@@ -541,6 +631,8 @@ PROFILE_LABELS: dict[str, str] = {
     "accomp_beginner": "Easy Accomp (Beginner)",
     "solo_novice": "Easy Solo (Novice)",
     "solo_beginner": "Easy Solo (Beginner)",
+    "solo_standard": "Standard Solo",
+    "solo_concert": "Concert Solo",
 }
 
 
@@ -621,6 +713,19 @@ def resolve_song_sources(
         if cand.is_file():
             resolved_stage0 = cand
 
+    ta_rms_ratio: float | None = None
+    ta_sep_mode: str | None = None
+    if isinstance(ta_data, dict):
+        sep_doc = ta_data.get("separation")
+        if isinstance(sep_doc, dict):
+            raw_r = sep_doc.get("rms_ratio")
+            if isinstance(raw_r, (int, float)):
+                ta_rms_ratio = float(raw_r)
+            if isinstance(sep_doc.get("mode"), str):
+                ta_sep_mode = sep_doc.get("mode")
+    piano_wav = ta_dir / "piano.wav"
+    band_mp3 = ta_dir / "stems" / "band.mp3"
+
     return {
         "song_id": song_id,
         "title": title,
@@ -629,6 +734,10 @@ def resolve_song_sources(
         "ta_report": ta_report if ta_report.is_file() else None,
         "tb_report": tb_report if tb_report.is_file() else None,
         "raw_transkun_mid": raw_mid if raw_mid.is_file() else None,
+        "piano_wav": piano_wav if piano_wav.is_file() else None,
+        "band_mp3": band_mp3 if band_mp3.is_file() else None,
+        "ta_rms_ratio": ta_rms_ratio,
+        "ta_sep_mode": ta_sep_mode,
         "ss2_dir": resolved_ss2,
         "stage0_json": resolved_stage0,
         "audio_path": resolved_audio,
@@ -674,6 +783,10 @@ def _render_variant_proofread(report: dict) -> str:
         else:
             lines.append(f"- {k}: `{info.get('skipped') or info.get('error') or 'FAIL'}`")
     lines.append("")
+    if isinstance(report.get("solo_metrics"), dict):
+        from pianosheet.solo_metrics import format_solo_metrics_markdown
+
+        lines.extend(format_solo_metrics_markdown(report["solo_metrics"]))
     return "\n".join(lines)
 
 
@@ -750,10 +863,14 @@ def generate_variant(
         and (no_wav or wav_file.is_file())
     )
     if cache_ok and not force:
-        cached_rep = json.loads(rep_file.read_text(encoding="utf-8"))
-        cached_rep["cached"] = True
-        cached_rep["out_dir"] = str(var_dir)
-        return cached_rep
+        try:
+            cached_rep = json.loads(rep_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cached_rep = None
+        if is_variant_cache_valid(profile, cached_rep):
+            cached_rep["cached"] = True  # type: ignore[index]
+            cached_rep["out_dir"] = str(var_dir)  # type: ignore[index]
+            return cached_rep  # type: ignore[return-value]
 
     raw_mid = srcs["raw_transkun_mid"]
     res_ss2 = srcs["ss2_dir"]
@@ -770,6 +887,8 @@ def generate_variant(
     transpose_shift = 0
     original_key_str = ""
     final_notes: list[ScoreNote] = []
+    solo_meta: dict | None = None
+    fallback_reason: str | None = None
 
     if profile in {"original", "accomp_novice", "accomp_beginner"}:
         if raw_mid is None:
@@ -822,7 +941,7 @@ def generate_variant(
             metadata={"profile": profile, "key_mode": key_mode},
         )
     else:
-        # solo_novice / solo_beginner: prefer Track B ss2/, fallback to Track A topline
+        # All 4 solo_* profiles: load Track A whenever raw_mid exists, aligned to src_bp.measures
         track_a_hand: list[ScoreNote] | None = None
         if res_ss2 is not None:
             src_bp = load_blueprint_from_ss2(
@@ -831,7 +950,7 @@ def generate_variant(
                 audio_path=res_audio,
                 title=disp_title,
             )
-            if not src_bp.vocal_notes and raw_mid is not None:
+            if raw_mid is not None:
                 raw_notes, _tk = load_transkun_notes(raw_mid, min_velocity=20)
                 q_notes, _qs = quantize_piano_notes(raw_notes, src_bp.measures)
                 track_a_hand, _ss = split_hands_dp(q_notes, src_bp.key_tonic, src_bp.key_mode, measures=src_bp.measures)
@@ -869,10 +988,79 @@ def generate_variant(
             )
 
         original_key_str = f"{src_bp.key_tonic} {normalize_mode(src_bp.key_mode)}"
-        lvl = "novice" if profile == "solo_novice" else "beginner"
-        work_notes, work_chords, out_tonic, out_mode, transpose_shift, solo_source = simplify_solo(
-            src_bp, track_a_hand, level=lvl, key_mode=key_mode
-        )
+        if profile in {"solo_novice", "solo_beginner"}:
+            lvl = "novice" if profile == "solo_novice" else "beginner"
+            work_notes, work_chords, out_tonic, out_mode, transpose_shift, solo_source, solo_meta = (
+                _simplify_solo_with_meta(
+                    src_bp,
+                    track_a_hand,
+                    level=lvl,
+                    key_mode=key_mode,
+                    piano_wav_path=srcs.get("piano_wav"),
+                    ta_rms_ratio=srcs.get("ta_rms_ratio"),
+                    ta_sep_mode=srcs.get("ta_sep_mode"),
+                )
+            )
+        else:
+            from pianosheet.solo_arrange import arrange_solo_piano
+
+            lvl = "standard" if profile == "solo_standard" else "concert"
+            if key_mode == "c_am":
+                out_tonic, out_mode, transpose_shift = compute_white_key_shift(src_bp.key_tonic, src_bp.key_mode)
+            else:
+                out_tonic, out_mode, transpose_shift = src_bp.key_tonic, normalize_mode(src_bp.key_mode), 0
+
+            work_bp = copy.copy(src_bp)
+            if transpose_shift != 0:
+                t_voc, t_chords = transpose_notes_and_chords(
+                    src_bp.vocal_notes, src_bp.chords, src_bp.key_tonic, src_bp.key_mode,
+                    out_tonic, out_mode, transpose_shift,
+                )
+                t_ins, _ = transpose_notes_and_chords(
+                    src_bp.ins_notes, [], src_bp.key_tonic, src_bp.key_mode,
+                    out_tonic, out_mode, transpose_shift,
+                )
+                t_ta, _ = transpose_notes_and_chords(
+                    list(track_a_hand or []), [], src_bp.key_tonic, src_bp.key_mode,
+                    out_tonic, out_mode, transpose_shift,
+                )
+                work_bp.vocal_notes = t_voc
+                work_bp.ins_notes = t_ins
+                work_bp.chords = t_chords
+                work_bp.key_tonic = out_tonic
+                work_bp.key_mode = out_mode
+            else:
+                t_ta = list(track_a_hand or [])
+                work_bp.key_tonic = out_tonic
+                work_bp.key_mode = out_mode
+
+            s_res = arrange_solo_piano(
+                work_bp,
+                t_ta if t_ta else None,
+                level=lvl,
+                piano_wav_path=srcs.get("piano_wav"),
+                band_mp3_path=srcs.get("band_mp3"),
+                ta_rms_ratio=srcs.get("ta_rms_ratio"),
+                ta_sep_mode=srcs.get("ta_sep_mode"),
+            )
+            work_notes = s_res.notes
+            work_chords = work_bp.chords
+            solo_source = s_res.solo_source
+            solo_meta = {
+                "work_bp": work_bp,
+                "bar_sources": s_res.bar_sources,
+                "vocal_bars": s_res.vocal_bars,
+                "active_melody_onsets": s_res.active_melody_onsets,
+                "effective_vocal_onsets": s_res.effective_vocal_onsets,
+                "raw_vocal_onsets": s_res.raw_vocal_onsets,
+                "target_topline": s_res.target_topline,
+                "lyric_coalesce_map": s_res.lyric_coalesce_map,
+                "coalesced_count": s_res.coalesced_count,
+                "hybrid_fused_bars": s_res.hybrid_fused_bars,
+                "low_end_signal_source": s_res.low_end_signal_source,
+                "low_end_peak_slots": s_res.low_end_peak_slots,
+            }
+
         final_notes = assign_fingerings(work_notes) if use_fingering else work_notes
         bp = SongBlueprint(
             song_id=song_id,
@@ -891,69 +1079,167 @@ def generate_variant(
             metadata={"profile": profile, "key_mode": key_mode, "solo_source": solo_source},
         )
 
-    violations = check_playability(final_notes, **PROFILE_LIMITS[profile])
-    var_dir.mkdir(parents=True, exist_ok=True)
-    score, logical = build_piano_solo_score(bp, final_notes)
-    xml_path = var_dir / f"{song_id}.piano.musicxml"
-    mid_path = var_dir / f"{song_id}.piano.mid"
-    pdf_path = var_dir / f"{song_id}.piano.pdf"
-    export_musicxml_and_midi(score, xml_path, mid_path)
-    rt = verify_roundtrip(xml_path, mid_path, logical, bp.bpm)
+    import os
+    import shutil
+    import uuid
 
-    outputs: dict[str, dict] = {}
-    outputs["piano_pdf"] = {"skipped": "--no-pdf"} if no_pdf else render_pdf(xml_path, pdf_path)
+    staging_dir = v_base / song_id / f".{variant_key}.staging.{uuid.uuid4().hex[:8]}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    solo_metrics_doc: dict | None = None
 
-    if no_wav:
-        outputs["piano_wav"] = {"skipped": "--no-wav"}
-        outputs["compare_wav"] = {"skipped": "--no-wav"}
-    else:
-        piano_wav = var_dir / f"{song_id}.piano.wav"
-        outputs["piano_wav"] = render_wav(xml_path, piano_wav)
-        if transpose_shift != 0:
-            outputs["compare_wav"] = {"skipped": "transposed key (c_am)"}
-        elif bp.audio_path is not None and bp.audio_path.is_file() and bp.measures:
-            synced_score = build_synced_playback_score(score, bp.measures, strip_vocal=False)
-            compare_wav = var_dir / f"{song_id}.compare.wav"
-            with tempfile.TemporaryDirectory() as td:
-                synced_xml = Path(td) / "synced.musicxml"
-                synced_score.write("musicxml", fp=str(synced_xml))
-                outputs["compare_wav"] = render_compare_wav(
-                    synced_xml, bp.audio_path, compare_wav, bp.measures[0]
+    def _engrave_and_check(cand_notes: list[ScoreNote]) -> tuple[object, list[ScoreNote], list[dict], dict, dict | None]:
+        sc, lg = build_piano_solo_score(bp, cand_notes)
+        xp = staging_dir / f"{song_id}.piano.musicxml"
+        mp = staging_dir / f"{song_id}.piano.mid"
+        export_musicxml_and_midi(sc, xp, mp)
+        rt_doc = verify_roundtrip(xp, mp, lg, bp.bpm)
+        viols = check_playability(cand_notes, **PROFILE_LIMITS[profile])
+        sm_doc: dict | None = None
+        if solo_meta is not None:
+            from pianosheet.solo_metrics import compute_solo_metrics
+
+            sm_doc = compute_solo_metrics(
+                solo_meta["work_bp"],
+                cand_notes,
+                profile,
+                PROFILE_LIMITS[profile],
+                roundtrip_ok=bool(rt_doc.get("ok")),
+                active_melody_onsets=solo_meta["active_melody_onsets"],
+                effective_vocal_onsets=solo_meta["effective_vocal_onsets"],
+                raw_vocal_onsets=solo_meta["raw_vocal_onsets"],
+                target_topline=solo_meta["target_topline"],
+                bar_sources=solo_meta["bar_sources"],
+                coalesced_count=solo_meta["coalesced_count"],
+                hybrid_fused_bars=solo_meta["hybrid_fused_bars"],
+                low_end_signal_source=solo_meta["low_end_signal_source"],
+                low_end_peak_slots=solo_meta["low_end_peak_slots"],
+            )
+        return sc, lg, viols, rt_doc, sm_doc
+
+    def _purge_stale_var_dir() -> None:
+        if var_dir.is_dir():
+            old_rep = None
+            rp = var_dir / "report.json"
+            if rp.is_file():
+                try:
+                    old_rep = json.loads(rp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    old_rep = None
+            if not is_variant_cache_valid(profile, old_rep):
+                shutil.rmtree(var_dir, ignore_errors=True)
+
+    try:
+        score, _logical, violations, rt, solo_metrics_doc = _engrave_and_check(final_notes)
+
+        if solo_meta is not None:
+            from pianosheet.solo_metrics import solo_hard_gates_ok
+
+            ok_gates, fail_reasons = solo_hard_gates_ok(solo_metrics_doc)  # type: ignore[arg-type]
+            if not ok_gates and profile in {"solo_standard", "solo_concert"}:
+                fallback_reason = "; ".join(fail_reasons)
+                from pianosheet.solo_arrange import MelodyBuildResult, build_safe_solo_fallback
+
+                mel_for_fb = MelodyBuildResult(
+                    notes=[n for n in final_notes if n.staff == "RH" and n.voice == 1 and n.slot_on in solo_meta["active_melody_onsets"]],
+                    active_melody_onsets=solo_meta["active_melody_onsets"],
+                    target_topline=solo_meta["target_topline"],
+                    bar_sources=solo_meta["bar_sources"],
+                    solo_source=solo_source or "track_b_vocal",
+                    vocal_bar_count=len(solo_meta["vocal_bars"]),
+                    ins_filled_bar_count=0,
+                    vocal_register_anchor=None,
                 )
-        else:
-            outputs["compare_wav"] = {"skipped": "no original audio file"}
+                fb_notes = build_safe_solo_fallback(solo_meta["work_bp"], mel_for_fb)
+                final_notes = assign_fingerings(fb_notes) if use_fingering else fb_notes
+                for fn in staging_dir.iterdir():
+                    if fn.is_file():
+                        fn.unlink(missing_ok=True)
+                score, _logical, violations, rt, solo_metrics_doc = _engrave_and_check(final_notes)
+                ok_gates, fail_reasons = solo_hard_gates_ok(solo_metrics_doc)  # type: ignore[arg-type]
 
-    report = {
-        "song_id": song_id,
-        "variant_key": variant_key,
-        "profile": profile,
-        "key_mode": key_mode,
-        "fingering": use_fingering,
-        "title": bp.title,
-        "audio_path": str(bp.audio_path) if bp.audio_path else None,
-        "original_key": original_key_str,
-        "key": f"{bp.key_tonic} {bp.key_mode}",
-        "transpose_semitones": transpose_shift,
-        "meter": f"{bp.meter_num}/{bp.meter_den}",
-        "bpm": round(bp.bpm),
-        "bpm_raw": bp.bpm,
-        "n_measures": len(bp.measures),
-        "solo_source": solo_source,
-        "notes_lh": sum(1 for n in final_notes if n.staff == "LH"),
-        "notes_rh": sum(1 for n in final_notes if n.staff == "RH"),
-        "violations": violations,
-        "roundtrip": {"piano": rt},
-        "outputs": outputs,
-        "cached": False,
-        "aliased_track_a": False,
-    }
-    _atomic_write_text(rep_file, json.dumps(report, ensure_ascii=False, indent=2))
-    shift_s = float(outputs.get("compare_wav", {}).get("shift_s", 0.0) or 0.0)
-    _atomic_write_text(
-        var_dir / "sync_map.json",
-        json.dumps(build_sync_map(bp.measures, bp.bpm, shift_s), ensure_ascii=False, indent=2),
-    )
-    _atomic_write_text(var_dir / "proofread.md", _render_variant_proofread(report))
+            if not ok_gates:
+                raise PianoSheetError(f"Solo arrangement Hard Gates failed for {song_id}/{variant_key}: {'; '.join(fail_reasons)}")
+
+        xml_path = staging_dir / f"{song_id}.piano.musicxml"
+        pdf_path = staging_dir / f"{song_id}.piano.pdf"
+
+        outputs: dict[str, dict] = {}
+        outputs["piano_pdf"] = {"skipped": "--no-pdf"} if no_pdf else render_pdf(xml_path, pdf_path)
+
+        if no_wav:
+            outputs["piano_wav"] = {"skipped": "--no-wav"}
+            outputs["compare_wav"] = {"skipped": "--no-wav"}
+        else:
+            piano_wav = staging_dir / f"{song_id}.piano.wav"
+            outputs["piano_wav"] = render_wav(xml_path, piano_wav)
+            if transpose_shift != 0:
+                outputs["compare_wav"] = {"skipped": "transposed key (c_am)"}
+            elif bp.audio_path is not None and bp.audio_path.is_file() and bp.measures:
+                synced_score = build_synced_playback_score(score, bp.measures, strip_vocal=False)
+                compare_wav = staging_dir / f"{song_id}.compare.wav"
+                with tempfile.TemporaryDirectory() as td:
+                    synced_xml = Path(td) / "synced.musicxml"
+                    synced_score.write("musicxml", fp=str(synced_xml))
+                    outputs["compare_wav"] = render_compare_wav(
+                        synced_xml, bp.audio_path, compare_wav, bp.measures[0]
+                    )
+            else:
+                outputs["compare_wav"] = {"skipped": "no original audio file"}
+
+        report: dict = {
+            "song_id": song_id,
+            "variant_key": variant_key,
+            "profile": profile,
+            "key_mode": key_mode,
+            "fingering": use_fingering,
+            "title": bp.title,
+            "audio_path": str(bp.audio_path) if bp.audio_path else None,
+            "original_key": original_key_str,
+            "key": f"{bp.key_tonic} {bp.key_mode}",
+            "transpose_semitones": transpose_shift,
+            "meter": f"{bp.meter_num}/{bp.meter_den}",
+            "bpm": round(bp.bpm),
+            "bpm_raw": bp.bpm,
+            "n_measures": len(bp.measures),
+            "solo_source": solo_source,
+            "notes_lh": sum(1 for n in final_notes if n.staff == "LH"),
+            "notes_rh": sum(1 for n in final_notes if n.staff == "RH"),
+            "violations": violations,
+            "roundtrip": {"piano": rt},
+            "outputs": outputs,
+            "cached": False,
+            "aliased_track_a": False,
+        }
+        if solo_meta is not None:
+            report["algo_version"] = SOLO_ALGO_VERSION
+            report["vocal_bars"] = solo_meta["vocal_bars"]
+            report["lyric_anchor_slots"] = sorted(solo_meta["effective_vocal_onsets"])
+            report["lyric_coalesce_map"] = {str(k): int(v) for k, v in sorted(solo_meta["lyric_coalesce_map"].items())}
+            if fallback_reason is not None:
+                report["fallback_reason"] = fallback_reason
+            report["solo_metrics"] = solo_metrics_doc
+
+        _atomic_write_text(staging_dir / "report.json", json.dumps(report, ensure_ascii=False, indent=2))
+        shift_s = float(outputs.get("compare_wav", {}).get("shift_s", 0.0) or 0.0)
+        _atomic_write_text(
+            staging_dir / "sync_map.json",
+            json.dumps(build_sync_map(bp.measures, bp.bpm, shift_s), ensure_ascii=False, indent=2),
+        )
+        _atomic_write_text(staging_dir / "proofread.md", _render_variant_proofread(report))
+
+        # Atomic directory swap publish
+        old_dir: Path | None = None
+        if var_dir.exists():
+            old_dir = v_base / song_id / f".{variant_key}.old.{uuid.uuid4().hex[:8]}"
+            os.replace(str(var_dir), str(old_dir))
+        os.replace(str(staging_dir), str(var_dir))
+        if old_dir is not None and old_dir.exists():
+            shutil.rmtree(old_dir, ignore_errors=True)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        _purge_stale_var_dir()
+        raise
+
     report["out_dir"] = str(var_dir)
     return report
 

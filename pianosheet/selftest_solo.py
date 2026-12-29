@@ -418,6 +418,112 @@ def _test_10_solo_metrics_hard_gates_and_formulas() -> str:
     return "solo_metrics Hard Gates, empty guard, arp scope, recall & rest ratio PASS"
 
 
+def _write_fake_ss2(ss2_dir: Path, vocal_on_bar1: bool = True) -> None:
+    import json
+
+    ss2_dir.mkdir(parents=True, exist_ok=True)
+    measures = [
+        {"index": 0, "start": 0.0, "end": 2.0, "score_start": 0.0, "score_end": 1.0, "leading_rest": 0.0, "trailing_rest": 0.0},
+        {"index": 1, "start": 2.0, "end": 4.0, "score_start": 1.0, "score_end": 2.0, "leading_rest": 0.0, "trailing_rest": 0.0},
+        {"index": 2, "start": 4.0, "end": 6.0, "score_start": 2.0, "score_end": 3.0, "leading_rest": 0.0, "trailing_rest": 0.0},
+    ]
+    events_list = [
+        {"subbeat": 0, "time": 0.0, "values": {"rhythm": {"meter": [4, 4], "eighth_position": 0}, "structure": "intro", "key": "C:major", "chord": "C:maj", "melody": [{"track": 1, "pitch": 64, "end_time": 0.5}]}},
+        {"subbeat": 4, "time": 0.5, "values": {"rhythm": {"eighth_position": 2}, "melody": [{"track": 1, "pitch": 67, "end_time": 1.0}]}},
+        {"subbeat": 0, "time": 2.0, "values": {"rhythm": {"eighth_position": 0}, "structure": "verse", "chord": "F:maj", "melody": ([{"track": 0, "pitch": 69, "end_time": 3.0}] if vocal_on_bar1 else [])}},
+        {"subbeat": 0, "time": 4.0, "values": {"rhythm": {"eighth_position": 0}, "structure": "chorus", "chord": "G:maj", "melody": ([{"track": 0, "pitch": 72, "end_time": 5.0}] if vocal_on_bar1 else [])}},
+    ]
+    tracks = [
+        {
+            "name": "Instrumental",
+            "program": 0,
+            "notes": [
+                {"pitch": 64, "start": 0.0, "end": 0.5, "velocity": 80},
+                {"pitch": 67, "start": 0.5, "end": 1.0, "velocity": 80},
+            ],
+        },
+        {
+            "name": "Vocal",
+            "program": 0,
+            "notes": (
+                [
+                    {"pitch": 69, "start": 2.0, "end": 3.0, "velocity": 85},
+                    {"pitch": 72, "start": 4.0, "end": 5.0, "velocity": 90},
+                ]
+                if vocal_on_bar1
+                else []
+            ),
+        },
+    ]
+    pb = {"version": 1, "duration": 6.0, "measures": measures, "tracks": tracks, "warnings": []}
+    ev = {"schema_version": 1, "events": events_list, "has_eos": True}
+    (ss2_dir / "playback.json").write_text(json.dumps(pb), encoding="utf-8")
+    (ss2_dir / "events.json").write_text(json.dumps(ev), encoding="utf-8")
+
+
+def _test_11_simplify_versioning_and_dual_track_pipeline() -> str:
+    import json
+    from unittest import mock
+
+    from pianosheet.simplify import (
+        SOLO_ALGO_VERSION,
+        generate_variant,
+        is_variant_cache_valid,
+    )
+
+    assert SOLO_ALGO_VERSION == 2
+    assert is_variant_cache_valid("solo_novice", None) is False
+    assert is_variant_cache_valid("solo_novice", {"profile": "solo_novice"}) is False
+    assert is_variant_cache_valid("solo_novice", {"algo_version": 2}) is True
+    assert is_variant_cache_valid("accomp_novice", {"profile": "accomp_novice"}) is True
+
+    with tempfile.TemporaryDirectory() as td:
+        r_root = Path(td) / "results"
+        sid = "cache_repro"
+        ss2_dir = r_root / "v2-track-b" / sid / "ss2"
+        _write_fake_ss2(ss2_dir, vocal_on_bar1=True)
+
+        # Seed legacy v1 cache WITHOUT algo_version
+        vdir = r_root / "v2-variants" / sid / "solo_novice__original__f1"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "report.json").write_text(json.dumps({"song_id": sid, "profile": "solo_novice"}), encoding="utf-8")
+        (vdir / "sync_map.json").write_text("{}", encoding="utf-8")
+        (vdir / f"{sid}.piano.musicxml").write_text("<score-partwise/>", encoding="utf-8")
+        (vdir / f"{sid}.piano.mid").write_bytes(b"MThd")
+
+        # force=False MUST invalidate legacy cache and regenerate with algo_version==2
+        rep_n = generate_variant(sid, "solo_novice", "original", True, results_root=r_root, no_pdf=True, no_wav=True, force=False)
+        assert rep_n.get("cached") is False, rep_n
+        assert rep_n.get("algo_version") == 2, rep_n
+        assert rep_n["solo_metrics"]["intro_interlude_coverage"] == 1.0, rep_n["solo_metrics"]
+
+        # solo_standard generation + persisted lyric metadata
+        rep_s = generate_variant(sid, "solo_standard", "original", True, results_root=r_root, no_pdf=True, no_wav=True, force=True)
+        assert rep_s.get("algo_version") == 2
+        assert rep_s.get("vocal_bars") == [1, 2], rep_s
+        assert isinstance(rep_s.get("lyric_anchor_slots"), list) and len(rep_s["lyric_anchor_slots"]) >= 2
+        assert isinstance(rep_s.get("lyric_coalesce_map"), dict)
+        assert rep_s["solo_metrics"]["playability_violations"] == 0
+        assert rep_s["solo_metrics"]["topline_invariant_violations"] == 0
+        assert rep_s["solo_metrics"]["roundtrip_ok"] is True
+
+        # Fail-Closed: force stale cache + double Hard Gate failure -> staging & stale var_dir purged
+        stale_dir = r_root / "v2-variants" / sid / "solo_concert__original__f1"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "report.json").write_text(json.dumps({"song_id": sid, "profile": "solo_concert"}), encoding="utf-8")
+        with mock.patch("pianosheet.solo_metrics.solo_hard_gates_ok", return_value=(False, ["mock_fail"])):
+            try:
+                generate_variant(sid, "solo_concert", "original", True, results_root=r_root, no_pdf=True, no_wav=True, force=False)
+                raise AssertionError("Expected PianoSheetError on Fail-Closed")
+            except PianoSheetError:
+                pass
+        assert not stale_dir.exists(), "stale invalid var_dir must be purged on Fail-Closed"
+        staging_left = list((r_root / "v2-variants" / sid).glob("*.staging.*"))
+        assert staging_left == [], staging_left
+
+    return "simplify versioning, cache invalidation, lyric metadata & Fail-Closed PASS"
+
+
 TESTS = [
     ("1 nearest_active_melody_onset", _test_1_nearest_active_melody_onset),
     ("2 cross-barline vocal & intro clip", _test_2_cross_barline_vocal_and_intro_clip),
@@ -429,6 +535,7 @@ TESTS = [
     ("8 Stage 4 textures, meters & octave", _test_8_stage4_textures_meters_and_chorus_octave),
     ("9 sanitizer & 2-voice round-trip", _test_9_sanitizer_and_music21_two_voice_roundtrip),
     ("10 solo_metrics Hard Gates & formulas", _test_10_solo_metrics_hard_gates_and_formulas),
+    ("11 simplify versioning & Fail-Closed", _test_11_simplify_versioning_and_dual_track_pipeline),
 ]
 
 

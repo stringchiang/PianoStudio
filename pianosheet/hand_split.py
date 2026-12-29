@@ -821,7 +821,7 @@ def split_hands_dp(
                             if probe.exact_start_ql < new_off:
                                 boundary = max(
                                     boundary,
-                                    min(target.slot_off, int(new_off) + 1),
+                                    min(target.slot_off, int(new_off * 4)),
                                 )
                         target.slot_off = max(target.slot_on + 1, boundary)
                         _clear_triplet_metadata(target)
@@ -830,14 +830,11 @@ def split_hands_dp(
                         if target.slot_off <= target.slot_on:
                             to_remove.add(id(target))
                     else:
-                        # Ordinary notes use the original slot-based trim. This
-                        # also keeps their exact quarter-length endpoints aligned.
+                        # Ordinary notes use the original slot-based trim. Convert
+                        # Fraction QL to integer slots before clamping.
                         new_off_slot = target.slot_on + 1
                         if isinstance(new_off, Fraction):
-                            # Infer the slot grid from an un-tupleted note when
-                            # possible; otherwise a one-slot trim is the safe
-                            # minimum that cannot extend the note.
-                            new_off_slot = max(new_off_slot, min(target.slot_off, int(new_off) + 1))
+                            new_off_slot = max(new_off_slot, min(target.slot_off, int(new_off * 4)))
                         trimmed_cross, did_change = _trim_note_to_slot(
                             target, new_off_slot, trimmed_cross
                         )

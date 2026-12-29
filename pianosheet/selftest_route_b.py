@@ -699,6 +699,51 @@ def test_track_a_micro_pedal_fallback_to_bridge() -> str:
     return "micro-pedal filtered -> clean fallback to note pedal_bridge"
 
 
+def test_final_review_fixes() -> str:
+    import xml.etree.ElementTree as ET
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi
+    from pianosheet.engrave_markup import inject_pedal_directions_xml, normalize_pedal_events
+    from pianosheet.hand_split import split_hands_dp
+
+    # Fix 1: QL-vs-slot trim unit mismatch (LH held 0..16, RH starts at slot 10 = QL 2.5)
+    notes = [
+        ScoreNote(0, 16, 60, "LH", 80),
+        ScoreNote(10, 16, 58, "RH", 85),
+    ]
+    out, _ = split_hands_dp(notes, "C", "major", enable_sustained_memory=True, enable_pedal_bridge=False)
+    # If LH C4 (60) was trimmed against RH Bb3 (58) at slot 10, it must end at slot 10, NOT slot 3!
+    for n in out:
+        if n.midi == 60 and n.slot_on == 0 and n.staff == "LH":
+            assert n.slot_off == 10, f"Expected QL-to-slot trim to 10, got {n.slot_off}"
+
+    # Fix 2: Forced 2-bar change split near existing event suppressed; sign="no" on change/stop
+    measures = [
+        MeasureInfo(i, i * 2.0, (i + 1) * 2.0, i * 16, (i + 1) * 16, 0, 0, 4, 4, "")
+        for i in range(4)
+    ]
+    # Gap at 4.10s (8.2 QL) is 0.2 QL after the 2-bar boundary (8.0 QL) -> forced split at 8.0 must be suppressed
+    events = normalize_pedal_events([[0.0, 4.10], [4.15, 7.5]], measures)
+    m2_changes = [e for e in events if e["measure_index"] == 2 and e["pedal_type"] == "change"]
+    assert len(m2_changes) == 1, f"Expected single merged change near bar 2, got {m2_changes}"
+
+    bp = SongBlueprint("rf-ped", "Ped Sign", None, 120.0, 4, 4, "C", "major", measures, [], [], [], [])
+    sc, _ = build_piano_solo_score(bp, [ScoreNote(i * 16, (i + 1) * 16, 48, "LH", 80) for i in range(4)])
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "p.musicxml"
+        mp = Path(td) / "p.mid"
+        export_musicxml_and_midi(sc, xp, mp)
+        inject_pedal_directions_xml(xp, events)
+        root = ET.parse(xp).getroot()
+        for ped in root.findall(".//pedal"):
+            pt = ped.attrib.get("type")
+            sg = ped.attrib.get("sign")
+            if pt == "start":
+                assert sg == "yes", ped.attrib
+            else:
+                assert sg != "yes", f"Expected sign!='yes' on type={pt}, got {ped.attrib}"
+    return "QL-to-slot trim OK; dense 2-bar split suppressed; change/stop sign!='yes'"
+
+
 def _all_tests() -> list[tuple[str, Callable[[], str]]]:
     return [
         ("score_note_exact_fraction_fields", test_score_note_exact_fraction_fields),
@@ -719,6 +764,7 @@ def _all_tests() -> list[tuple[str, Callable[[], str]]]:
         ("route_a_default_arg_isolation", test_route_a_default_arg_isolation),
         ("track_a_end_to_end_route_b", test_track_a_end_to_end_route_b),
         ("track_a_micro_pedal_fallback_to_bridge", test_track_a_micro_pedal_fallback_to_bridge),
+        ("final_review_fixes", test_final_review_fixes),
     ]
 
 

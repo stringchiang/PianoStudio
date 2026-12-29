@@ -304,6 +304,112 @@ def test_local_beat_triplets_and_cross_beat_guard() -> str:
     return "beat 0 triplet adopted, beat 1 cross-beat guard rejected, default off"
 
 
+def test_beam_sustained_bass_over_12_onsets() -> str:
+    from pianosheet.hand_split import split_hands_dp
+
+    # Long sustained bass C2 (36) from slot 0..32 + 14 short RH onsets + crossing candidate at slot 28
+    notes: list[ScoreNote] = [ScoreNote(0, 32, 36, "RH", 90)]
+    for k in range(14):
+        s_on = (k + 1) * 2
+        notes.append(ScoreNote(s_on, s_on + 1, 64 + (k % 5), "RH", 75))
+    # Near-crossing note at slot 28 (still inside bass 0..32!)
+    notes.append(ScoreNote(28, 30, 36, "RH", 70))
+    notes.append(ScoreNote(28, 30, 38, "RH", 70))
+    # Triplet note held across Fraction(2, 3)
+    notes.append(
+        ScoreNote(
+            1, 3, 60, "RH", 72,
+            tuplet_beat_slot=0, tuplet_sub_on=1, tuplet_sub_dur=1, tuplet_ratio=(3, 2),
+        )
+    )
+    out, _st = split_hands_dp(notes, "C", "major", enable_sustained_memory=True)
+    v = check_playability(out, max_lh_notes=5)
+    assert v == [], f"Expected 0 violations from beam split, got {v}"
+    return f"beam split kept 0 violations across 14+ onsets (out={len(out)} notes)"
+
+
+def test_rolled_group_same_voice_and_split_cleanup() -> str:
+    from pianosheet.hand_split import split_hands_dp
+
+    notes = [
+        # Narrow rolled chord (span 7 <= 12) -> must stay on ONE staff & ONE voice with arpeggiate=True
+        ScoreNote(0, 4, 60, "RH", 80, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=2),
+        ScoreNote(0, 4, 64, "RH", 82, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=2),
+        ScoreNote(0, 4, 67, "RH", 84, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=2),
+        # Wide rolled chord (span 16, split forced between bass 43 and upper 59/64/67)
+        ScoreNote(8, 12, 36, "RH", 85, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=1),
+        ScoreNote(8, 12, 48, "RH", 82, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=1),
+        ScoreNote(8, 12, 60, "RH", 80, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=1),
+        ScoreNote(8, 12, 64, "RH", 82, arpeggiate=True, arpeggiate_dir="normal", rolled_group_id=1),
+    ]
+    out, _st = split_hands_dp(notes, "C", "major", enable_sustained_memory=True)
+    g2 = [n for n in out if n.rolled_group_id == 2]
+    assert len(g2) == 3, g2
+    assert len({(n.staff, n.voice) for n in g2}) == 1, [(n.staff, n.voice) for n in g2]
+    assert all(n.arpeggiate and n.arpeggiate_dir == "normal" for n in g2)
+
+    # For ANY rolled group, any (staff, voice, exact_start_ql, exact_end_ql) cluster with < 2 notes
+    # must have arpeggiate=False and arpeggiate_dir=None
+    clusters: dict[tuple, list[ScoreNote]] = {}
+    for n in out:
+        if n.rolled_group_id is not None:
+            k = (n.staff, n.voice, n.exact_start_ql, n.exact_end_ql, n.rolled_group_id)
+            clusters.setdefault(k, []).append(n)
+    for k, grp in clusters.items():
+        if len(grp) < 2:
+            assert all((not n.arpeggiate) and (n.arpeggiate_dir is None) for n in grp), (k, grp)
+    return "narrow rolled kept together; single-note split arpeggiate cleared"
+
+
+def test_triplet_freeze_and_trim_consistency() -> str:
+    from pianosheet.hand_split import allocate_two_voices_per_hand, split_hands_dp
+
+    t_notes = [
+        ScoreNote(
+            0, 1, 60, "RH", 80, pedal_slot_off=12,
+            tuplet_beat_slot=0, tuplet_sub_on=0, tuplet_sub_dur=1, tuplet_ratio=(3, 2),
+        ),
+        ScoreNote(
+            1, 3, 62, "RH", 80, pedal_slot_off=12,
+            tuplet_beat_slot=0, tuplet_sub_on=1, tuplet_sub_dur=1, tuplet_ratio=(3, 2),
+        ),
+        ScoreNote(
+            3, 4, 64, "RH", 80, pedal_slot_off=12,
+            tuplet_beat_slot=0, tuplet_sub_on=2, tuplet_sub_dur=1, tuplet_ratio=(3, 2),
+        ),
+    ]
+    out, st = allocate_two_voices_per_hand(t_notes, enable_pedal_bridge=True)
+    assert st["pedal_extended"] == 0, st
+    assert len({n.voice for n in out}) == 1, [n.voice for n in out]
+    for orig, got in zip(sorted(t_notes, key=lambda x: x.tuplet_sub_on or 0), sorted(out, key=lambda x: x.tuplet_sub_on or 0)):
+        assert got.slot_on == orig.slot_on and got.slot_off == orig.slot_off
+        assert got.tuplet_sub_on == orig.tuplet_sub_on and got.tuplet_sub_dur == orig.tuplet_sub_dur
+
+    # Verify if a triplet note collides with a higher/lower hand and gets trimmed, metadata stays consistent
+    forced = [
+        ScoreNote(
+            0, 4, 60, "LH", 80,
+            tuplet_beat_slot=0, tuplet_sub_on=0, tuplet_sub_dur=3, tuplet_ratio=(3, 2),
+        ),
+        ScoreNote(2, 4, 58, "RH", 85),
+    ]
+    sp_out, _ = split_hands_dp(forced, "C", "major", enable_sustained_memory=True, enable_pedal_bridge=False)
+    for n in sp_out:
+        if n.tuplet_ratio == (3, 2):
+            assert n.exact_end_ql > n.exact_start_ql
+    return "triplet freeze preserved duration/voice; trim consistency OK"
+
+
+def test_disable_pedal_bridge_flag() -> str:
+    from pianosheet.hand_split import allocate_two_voices_per_hand
+
+    notes = [ScoreNote(0, 2, 60, "LH", 80, pedal_slot_off=8)]
+    out, st = allocate_two_voices_per_hand(notes, enable_pedal_bridge=False)
+    assert out[0].slot_off == 2, out[0].slot_off
+    assert st["pedal_extended"] == 0, st
+    return "enable_pedal_bridge=False left slot_off=2 unchanged"
+
+
 def _all_tests() -> list[tuple[str, Callable[[], str]]]:
     return [
         ("score_note_exact_fraction_fields", test_score_note_exact_fraction_fields),
@@ -313,6 +419,10 @@ def _all_tests() -> list[tuple[str, Callable[[], str]]]:
         ("compound_6_8_vs_fast_6_4", test_compound_6_8_vs_fast_6_4),
         ("rolled_chord_folding_thresholds", test_rolled_chord_folding_thresholds),
         ("local_beat_triplets_and_cross_beat_guard", test_local_beat_triplets_and_cross_beat_guard),
+        ("beam_sustained_bass_over_12_onsets", test_beam_sustained_bass_over_12_onsets),
+        ("rolled_group_same_voice_and_split_cleanup", test_rolled_group_same_voice_and_split_cleanup),
+        ("triplet_freeze_and_trim_consistency", test_triplet_freeze_and_trim_consistency),
+        ("disable_pedal_bridge_flag", test_disable_pedal_bridge_flag),
     ]
 
 

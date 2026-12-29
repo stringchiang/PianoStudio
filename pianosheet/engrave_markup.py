@@ -11,7 +11,7 @@ import numpy as np
 import pretty_midi
 from music21 import converter
 
-from .common import SLOTS_PER_BEAT, MeasureInfo, ScoreNote
+from .common import SLOTS_PER_BEAT, ChordEvent, MeasureInfo, ScoreNote
 
 
 def normalize_pedal_events(
@@ -182,6 +182,95 @@ def normalize_pedal_events(
             },
         )
     return converted
+
+
+def derive_chord_pedal_events(
+    chords: list[ChordEvent],
+    measures: list[MeasureInfo],
+    notes: list[ScoreNote],
+) -> list[dict]:
+    """Derive balanced chord-change sustain-pedal events for arranged solo piano."""
+    if not measures or not notes:
+        return []
+
+    ordered = sorted(measures, key=lambda m: m.slot_start)
+    lh_notes = [n for n in notes if n.staff == "LH" and n.slot_off > n.slot_on]
+    if not lh_notes:
+        return []
+
+    active_bars: set[int] = set()
+    for m in ordered:
+        if any(n.slot_on < m.slot_end and n.slot_off > m.slot_start for n in lh_notes):
+            active_bars.add(m.index)
+    if not active_bars:
+        return []
+
+    chords_by_bar: dict[int, list[ChordEvent]] = {}
+    for ce in sorted(chords, key=lambda c: c.slot):
+        chords_by_bar.setdefault(ce.measure_index, []).append(ce)
+
+    events: list[dict] = []
+    pedal_down = False
+    last_sig: tuple[frozenset[int], int] | None = None
+    last_event_ql = -10.0
+    bars_since_change = 0
+
+    def _emit(m_idx: int, off_ql: float, p_type: str, abs_ql: float) -> None:
+        nonlocal pedal_down, last_event_ql, bars_since_change
+        events.append({
+            "measure_index": m_idx,
+            "offset_ql": round(max(0.0, off_ql), 4),
+            "pedal_type": p_type,
+        })
+        pedal_down = p_type != "stop"
+        last_event_ql = abs_ql
+        bars_since_change = 0
+
+    for pos, m in enumerate(ordered):
+        m_start_ql = m.slot_start / SLOTS_PER_BEAT
+        m_end_ql = m.slot_end / SLOTS_PER_BEAT
+        bar_ql = max(0.25, m_end_ql - m_start_ql)
+        if m.index not in active_bars:
+            if pedal_down:
+                prev_m = ordered[pos - 1]
+                prev_bar_ql = max(0.25, (prev_m.slot_end - prev_m.slot_start) / SLOTS_PER_BEAT)
+                _emit(prev_m.index, max(0.0, prev_bar_ql - 0.0001), "stop", prev_m.slot_end / SLOTS_PER_BEAT - 0.0001)
+                last_sig = None
+            continue
+
+        bar_chords = [c for c in chords_by_bar.get(m.index, []) if not c.chord.is_rest]
+        if bar_chords:
+            for ce in bar_chords:
+                abs_ql = max(m_start_ql, min(m_end_ql - 0.0001, ce.slot / SLOTS_PER_BEAT))
+                off_ql = min(max(0.0, abs_ql - m_start_ql), max(0.0, bar_ql - 0.0001))
+                pcs = frozenset((ce.chord.root_pc + iv) % 12 for iv in ce.chord.intervals)
+                sig = (pcs, ce.chord.bass_pc)
+                if not pedal_down:
+                    _emit(m.index, off_ql, "start", abs_ql)
+                    last_sig = sig
+                elif sig != last_sig and abs_ql - last_event_ql >= 0.5:
+                    _emit(m.index, off_ql, "change", abs_ql)
+                    last_sig = sig
+            bars_since_change += 1
+            if pedal_down and bars_since_change >= 2 and m_end_ql - last_event_ql >= bar_ql:
+                if pos + 1 < len(ordered) and ordered[pos + 1].index in active_bars:
+                    _emit(ordered[pos + 1].index, 0.0, "change", m_end_ql)
+        else:
+            if not pedal_down:
+                _emit(m.index, 0.0, "start", m_start_ql)
+            else:
+                bars_since_change += 1
+                if bars_since_change >= 2 and m_start_ql - last_event_ql >= 0.5:
+                    _emit(m.index, 0.0, "change", m_start_ql)
+
+    if pedal_down:
+        # Close at the end of the last active LH measure
+        last_pos = max(i for i, m in enumerate(ordered) if m.index in active_bars)
+        last_m = ordered[last_pos]
+        last_bar_ql = max(0.25, (last_m.slot_end - last_m.slot_start) / SLOTS_PER_BEAT)
+        _emit(last_m.index, max(0.0, last_bar_ql - 0.0001), "stop", last_m.slot_end / SLOTS_PER_BEAT - 0.0001)
+
+    return events
 
 
 def derive_velocity_dynamics(

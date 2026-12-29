@@ -19,7 +19,8 @@ from pianosheet.common import (
     SongBlueprint,
 )
 
-SOLO_ALGO_VERSION: int = 2
+SOLO_ALGO_VERSION: int = 3
+ACCOMP_ALGO_VERSION: int = 2
 
 PROFILES: tuple[str, ...] = (
     "original",
@@ -55,6 +56,8 @@ def is_variant_cache_valid(profile: str, rep_doc: dict | None) -> bool:
         return False
     if profile.startswith("solo_"):
         return rep_doc.get("algo_version") == SOLO_ALGO_VERSION
+    if profile in {"original", "accomp_novice", "accomp_beginner"}:
+        return rep_doc.get("algo_version") == ACCOMP_ALGO_VERSION
     return True
 
 _SOLO_RH_MIN = 60  # C4
@@ -909,25 +912,58 @@ def generate_variant(
     final_notes: list[ScoreNote] = []
     solo_meta: dict | None = None
     fallback_reason: str | None = None
+    orig_pedal_events: list[dict] = []
+    ta_sep_mode = srcs.get("ta_sep_mode") or "piano"
+
+    from pianosheet.engrave_markup import (
+        derive_chord_pedal_events,
+        derive_velocity_dynamics,
+        inject_pedal_cc64_midi,
+        inject_pedal_directions_xml,
+        normalize_pedal_events,
+    )
+    from pianosheet.piano_denoise import denoise_piano_notes
+    from pianosheet.piano_quantize import estimate_key_from_notes
 
     if profile in {"original", "accomp_novice", "accomp_beginner"}:
         if raw_mid is None:
             raise PianoSheetError(
                 f"Profile {profile!r} requires Track A raw_transkun.mid for song_id={song_id!r}"
             )
-        raw_notes, _tk_stats = load_transkun_notes(raw_mid, min_velocity=20)
-        measures, bpm, m_num, m_den, tonic, mode, _km, sections, chords, _gs = (
+        raw_notes, tk_stats = load_transkun_notes(raw_mid, min_velocity=8, min_dur_s=0.025)
+        measures, bpm, m_num, m_den, tonic, mode, _km, sections, chords, gsrc = (
             build_measures_for_track_a(
                 song_id=song_id,
                 audio_path=res_audio if res_audio is not None else raw_mid,
                 raw_notes=raw_notes,
                 ss2_dir=res_ss2,
                 stage0_json=res_stage0,
+                enable_compound_6_8=True,
             )
         )
+        denoised_notes, d_stats = denoise_piano_notes(
+            raw_notes, measures, tonic, mode, chords=chords, sep_mode=ta_sep_mode
+        )
+        if gsrc != "sheetsage2" and d_stats["dropped_total"] > 0 and denoised_notes:
+            tonic, mode, _km = estimate_key_from_notes(denoised_notes)
         original_key_str = f"{tonic} {normalize_mode(mode)}"
-        q_notes, _q_stats = quantize_piano_notes(raw_notes, measures)
-        hand_notes, _sp_stats = split_hands_dp(q_notes, tonic, mode, measures=measures)
+        is_orig = profile == "original"
+        q_notes, _q_stats = quantize_piano_notes(
+            denoised_notes,
+            measures,
+            enable_rolled_chords=is_orig,
+            enable_local_triplets=is_orig,
+        )
+        if is_orig:
+            orig_pedal_events = normalize_pedal_events(tk_stats.get("pedal_intervals", []), measures)
+        hand_notes, _sp_stats = split_hands_dp(
+            q_notes,
+            tonic,
+            mode,
+            measures=measures,
+            enable_sustained_memory=True,
+            enable_pedal_bridge=(len(orig_pedal_events) == 0),
+        )
 
         if profile == "original":
             work_notes = hand_notes
@@ -971,22 +1007,37 @@ def generate_variant(
                 title=disp_title,
             )
             if raw_mid is not None:
-                raw_notes, _tk = load_transkun_notes(raw_mid, min_velocity=20)
-                q_notes, _qs = quantize_piano_notes(raw_notes, src_bp.measures)
-                track_a_hand, _ss = split_hands_dp(q_notes, src_bp.key_tonic, src_bp.key_mode, measures=src_bp.measures)
+                raw_notes, _tk = load_transkun_notes(raw_mid, min_velocity=8, min_dur_s=0.025)
+                denoised_notes, _ds = denoise_piano_notes(
+                    raw_notes, src_bp.measures, src_bp.key_tonic, src_bp.key_mode,
+                    chords=src_bp.chords, sep_mode=ta_sep_mode,
+                )
+                q_notes, _qs = quantize_piano_notes(denoised_notes, src_bp.measures)
+                track_a_hand, _ss = split_hands_dp(
+                    q_notes, src_bp.key_tonic, src_bp.key_mode,
+                    measures=src_bp.measures, enable_sustained_memory=True,
+                )
         elif raw_mid is not None:
-            raw_notes, _tk = load_transkun_notes(raw_mid, min_velocity=20)
-            measures, bpm, m_num, m_den, tonic, mode, _km, sections, chords, _gs = (
+            raw_notes, _tk = load_transkun_notes(raw_mid, min_velocity=8, min_dur_s=0.025)
+            measures, bpm, m_num, m_den, tonic, mode, _km, sections, chords, gsrc = (
                 build_measures_for_track_a(
                     song_id=song_id,
                     audio_path=res_audio if res_audio is not None else raw_mid,
                     raw_notes=raw_notes,
                     ss2_dir=None,
                     stage0_json=res_stage0,
+                    enable_compound_6_8=True,
                 )
             )
-            q_notes, _qs = quantize_piano_notes(raw_notes, measures)
-            track_a_hand, _ss = split_hands_dp(q_notes, tonic, mode, measures=measures)
+            denoised_notes, d_stats = denoise_piano_notes(
+                raw_notes, measures, tonic, mode, chords=chords, sep_mode=ta_sep_mode
+            )
+            if gsrc != "sheetsage2" and d_stats["dropped_total"] > 0 and denoised_notes:
+                tonic, mode, _km = estimate_key_from_notes(denoised_notes)
+            q_notes, _qs = quantize_piano_notes(denoised_notes, measures)
+            track_a_hand, _ss = split_hands_dp(
+                q_notes, tonic, mode, measures=measures, enable_sustained_memory=True
+            )
             src_bp = SongBlueprint(
                 song_id=song_id,
                 title=disp_title,
@@ -1112,12 +1163,28 @@ def generate_variant(
     staging_dir.mkdir(parents=True, exist_ok=True)
     solo_metrics_doc: dict | None = None
 
-    def _engrave_and_check(cand_notes: list[ScoreNote]) -> tuple[object, list[ScoreNote], list[dict], dict, dict | None]:
-        sc, lg = build_piano_solo_score(bp, cand_notes)
+    def _engrave_and_check(cand_notes: list[ScoreNote]) -> tuple[object, list[ScoreNote], list[dict], dict, dict | None, int]:
+        emit_dyn = profile in {"original", "solo_standard", "solo_concert"}
+        vel_dyns = None if bp.sections else (derive_velocity_dynamics(cand_notes, bp.measures) if emit_dyn else None)
+        sc, lg = build_piano_solo_score(
+            bp,
+            cand_notes,
+            emit_section_dynamics=bool(emit_dyn and bp.sections),
+            velocity_dynamics=vel_dyns,
+        )
         xp = staging_dir / f"{song_id}.piano.musicxml"
         mp = staging_dir / f"{song_id}.piano.mid"
         export_musicxml_and_midi(sc, xp, mp)
-        rt_doc = verify_roundtrip(xp, mp, lg, bp.bpm)
+        if profile == "original":
+            p_events = orig_pedal_events
+        elif profile in {"solo_standard", "solo_concert"}:
+            p_events = derive_chord_pedal_events(bp.chords, bp.measures, cand_notes)
+        else:
+            p_events = []
+        if p_events:
+            inject_pedal_directions_xml(xp, p_events)
+            inject_pedal_cc64_midi(mp, p_events, bp.measures)
+        rt_doc = verify_roundtrip(xp, mp, lg, bp.bpm, measures=bp.measures)
         viols = check_playability(cand_notes, **PROFILE_LIMITS[profile])
         sm_doc: dict | None = None
         if solo_meta is not None:
@@ -1139,7 +1206,7 @@ def generate_variant(
                 low_end_signal_source=solo_meta["low_end_signal_source"],
                 low_end_peak_slots=solo_meta["low_end_peak_slots"],
             )
-        return sc, lg, viols, rt_doc, sm_doc
+        return sc, lg, viols, rt_doc, sm_doc, len(p_events)
 
     def _purge_stale_var_dir() -> None:
         if var_dir.is_dir():
@@ -1154,7 +1221,7 @@ def generate_variant(
                 shutil.rmtree(var_dir, ignore_errors=True)
 
     try:
-        score, _logical, violations, rt, solo_metrics_doc = _engrave_and_check(final_notes)
+        score, _logical, violations, rt, solo_metrics_doc, pedal_ev_count = _engrave_and_check(final_notes)
 
         if solo_meta is not None:
             from pianosheet.solo_metrics import solo_hard_gates_ok
@@ -1182,7 +1249,7 @@ def generate_variant(
                 for fn in staging_dir.iterdir():
                     if fn.is_file():
                         fn.unlink(missing_ok=True)
-                score, _logical, violations, rt, solo_metrics_doc = _engrave_and_check(final_notes)
+                score, _logical, violations, rt, solo_metrics_doc, pedal_ev_count = _engrave_and_check(final_notes)
                 ok_gates, fail_reasons = solo_hard_gates_ok(solo_metrics_doc)  # type: ignore[arg-type]
 
             if not ok_gates:
@@ -1237,9 +1304,10 @@ def generate_variant(
             "outputs": outputs,
             "cached": False,
             "aliased_track_a": False,
+            "algo_version": SOLO_ALGO_VERSION if profile.startswith("solo_") else ACCOMP_ALGO_VERSION,
+            "pedal_events_count": pedal_ev_count,
         }
         if solo_meta is not None:
-            report["algo_version"] = SOLO_ALGO_VERSION
             report["vocal_bars"] = solo_meta["vocal_bars"]
             report["lyric_anchor_slots"] = sorted(solo_meta["effective_vocal_onsets"])
             report["lyric_coalesce_map"] = {str(k): int(v) for k, v in sorted(solo_meta["lyric_coalesce_map"].items())}

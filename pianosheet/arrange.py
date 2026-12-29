@@ -350,50 +350,58 @@ def check_playability(
     violations: list[dict] = []
     by_staff: dict[str, list[ScoreNote]] = {"RH": [], "LH": []}
     for n in notes:
-        if n.slot_off <= n.slot_on:
+        s_ql = n.exact_start_ql
+        e_ql = n.exact_end_ql
+        if e_ql <= s_ql:
             violations.append({"kind": "non_positive_dur", "slot": n.slot_on, "detail": f"{n.staff} midi={n.midi}"})
         if not (21 <= n.midi <= 108):
             violations.append({"kind": "midi_out_of_range", "slot": n.slot_on, "detail": f"{n.staff} midi={n.midi}"})
-        if n.staff in by_staff and n.slot_off > n.slot_on:
+        if n.staff in by_staff and e_ql > s_ql:
             by_staff[n.staff].append(n)
 
-    # Check simultaneous sounding notes (including sustained notes held across onsets)
+    # Check simultaneous sounding notes using exact Fraction QL intervals
     for staff in ("LH", "RH"):
         staff_notes = by_staff[staff]
         if not staff_notes:
             continue
         limit = max_rh_notes if staff == "RH" else max_lh_notes
         span_lim = max_rh_span if staff == "RH" else max_lh_span
-        onsets = sorted({n.slot_on for n in staff_notes})
-        for slot in onsets:
-            midis = [n.midi for n in staff_notes if n.slot_on <= slot < n.slot_off]
+        onsets = sorted({(n.exact_start_ql, n.slot_on) for n in staff_notes})
+        seen_ql: set = set()
+        for t_ql, rep_slot in onsets:
+            if t_ql in seen_ql:
+                continue
+            seen_ql.add(t_ql)
+            midis = [n.midi for n in staff_notes if n.exact_start_ql <= t_ql < n.exact_end_ql]
             if not midis:
                 continue
             if len(midis) > limit:
-                violations.append({"kind": f"{staff.lower()}_count", "slot": slot, "detail": f"{len(midis)} > {limit}"})
+                violations.append({"kind": f"{staff.lower()}_count", "slot": rep_slot, "detail": f"{len(midis)} > {limit}"})
             if max(midis) - min(midis) > span_lim:
-                violations.append({"kind": f"{staff.lower()}_span", "slot": slot, "detail": f"span {max(midis) - min(midis)} > {span_lim}"})
+                violations.append({"kind": f"{staff.lower()}_span", "slot": rep_slot, "detail": f"span {max(midis) - min(midis)} > {span_lim}"})
 
-    # Hand-crossing check on overlapping intervals (grouped per RH voice+onset)
+    # Hand-crossing check on overlapping exact Fraction QL intervals (grouped per RH voice+onset)
     rh_notes = [n for n in notes if n.staff == "RH"]
     lh_notes = [n for n in notes if n.staff == "LH"]
-    rh_by_key: dict[tuple[int, int], tuple[int, int]] = {}
+    rh_by_key: dict[tuple, tuple[int, object, int]] = {}
     for n in rh_notes:
-        k = (n.slot_on, n.voice)
+        k = (n.exact_start_ql, n.voice)
         if k in rh_by_key:
-            lo, end = rh_by_key[k]
-            rh_by_key[k] = (min(lo, n.midi), max(end, n.slot_off))
+            lo, end, rep = rh_by_key[k]
+            rh_by_key[k] = (min(lo, n.midi), max(end, n.exact_end_ql), rep)
         else:
-            rh_by_key[k] = (n.midi, n.slot_off)
-    rh_spans = sorted((r_on, r_min, r_off) for (r_on, _v), (r_min, r_off) in rh_by_key.items())
+            rh_by_key[k] = (n.midi, n.exact_end_ql, n.slot_on)
+    rh_spans = sorted((k[0], v[0], v[1], v[2]) for k, v in rh_by_key.items())
     for ln in lh_notes:
-        for r_on, r_min, r_off in rh_spans:
-            if r_on < ln.slot_off and ln.slot_on < r_off and r_min <= ln.midi:
+        l_on = ln.exact_start_ql
+        l_off = ln.exact_end_ql
+        for r_on, r_min, r_off, r_slot in rh_spans:
+            if r_on < l_off and l_on < r_off and r_min <= ln.midi:
                 violations.append(
                     {
                         "kind": "cross_hands",
                         "slot": ln.slot_on,
-                        "detail": f"LH {ln.midi} >= min(RH) {r_min} (RH slot {r_on})",
+                        "detail": f"LH {ln.midi} >= min(RH) {r_min} (RH slot {r_slot})",
                     }
                 )
                 break

@@ -138,8 +138,23 @@ def extract_xml_note_slots(
                     if cursor_div > max_cursor_div:
                         max_cursor_div = cursor_div
 
-                # Skip rests and secondary chord tones as lyric anchor slots
-                if is_chord or _find_child(child, "rest") is not None:
+                # Skip rests and secondary chord tones as lyric anchor slots,
+                # while updating top_pitch_midi on the primary chord column slot.
+                if is_chord:
+                    ch_midi = _note_pitch_midi(child)
+                    staff_el = _find_child(child, "staff")
+                    staff_val = staff_el.text.strip() if (staff_el is not None and staff_el.text) else "1"
+                    voice_el = _find_child(child, "voice")
+                    voice_val = voice_el.text.strip() if (voice_el is not None and voice_el.text) else "1"
+                    if ch_midi is not None and results:
+                        for prev_s in reversed(results):
+                            if prev_s["measure_index"] == m_idx and prev_s["staff"] == staff_val and prev_s["voice"] == voice_val and prev_s["measure_slot_on"] == int(round((start_div / divisions) * SLOTS_PER_BEAT)):
+                                cur_top = prev_s.get("top_pitch_midi")
+                                if cur_top is None or ch_midi > cur_top:
+                                    prev_s["top_pitch_midi"] = ch_midi
+                                break
+                    continue
+                if _find_child(child, "rest") is not None:
                     continue
 
                 staff_el = _find_child(child, "staff")
@@ -156,6 +171,7 @@ def extract_xml_note_slots(
                 m_slot_off = int(round(((start_div + eff_dur) / divisions) * SLOTS_PER_BEAT))
                 slot_on = abs_measure_slot_base + m_slot_on
                 slot_off = abs_measure_slot_base + max(m_slot_on + 1 if eff_dur > 0 else m_slot_on, m_slot_off)
+                pm = _note_pitch_midi(child)
 
                 results.append(
                     {
@@ -170,7 +186,8 @@ def extract_xml_note_slots(
                         "staff": staff_val,
                         "is_tie_continuation": is_tie_continuation,
                         "is_chord": False,
-                        "pitch_midi": _note_pitch_midi(child),
+                        "pitch_midi": pm,
+                        "top_pitch_midi": pm,
                     }
                 )
 
@@ -222,15 +239,18 @@ def _attach_lyric(note_el: ET.Element, syl: dict, ns: str) -> None:
 
 
 def _dedupe_slots_by_onset(slots: list[dict]) -> list[dict]:
-    """Keep one primary anchor note per distinct `slot_on`, preferring voice `'1'`."""
+    """Keep one primary anchor note per distinct `slot_on`, preferring voice `'1'` and highest top pitch."""
     by_onset: dict[int, dict] = {}
     for s in slots:
         on = int(s["slot_on"])
         prev = by_onset.get(on)
         if prev is None:
             by_onset[on] = s
-        elif prev.get("voice") != "1" and s.get("voice") == "1":
-            by_onset[on] = s
+        else:
+            prev_key = (1 if prev.get("voice") == "1" else 0, prev.get("top_pitch_midi") or -1)
+            cur_key = (1 if s.get("voice") == "1" else 0, s.get("top_pitch_midi") or -1)
+            if cur_key > prev_key:
+                by_onset[on] = s
     return [by_onset[k] for k in sorted(by_onset)]
 
 
@@ -580,12 +600,23 @@ def _derive_cues_from_syllables(lyrics_data: dict) -> list[dict]:
     return out
 
 
+def _merge_syl_text(base: str, extra: str, syl: dict) -> str:
+    lang = str(syl.get("lang") or "").lower()
+    syllabic = str(syl.get("syllabic") or "single").lower()
+    if lang in {"zh", "ja", "ko", "cjk"} or syllabic in {"middle", "end"}:
+        return base + extra
+    return f"{base} {extra}" if base and extra else (base or extra)
+
+
 def inject_lyrics_into_musicxml(
     xml_bytes: bytes,
     lyrics_data: dict,
     view_kind: str,
     sync_map: dict | None = None,
     solo_source: str | None = None,
+    vocal_bars: set[int] | None = None,
+    lyric_anchor_slots: set[int] | None = None,
+    lyric_coalesce_map: dict[int, int] | None = None,
 ) -> bytes:
     """Inject aligned lyrics or above-staff cue phrases into MusicXML bytes.
 
@@ -608,7 +639,7 @@ def inject_lyrics_into_musicxml(
         grid_source == "track_b"
         and (
             view_kind in {"b_leadsheet", "b_piano"}
-            or (view_kind == "variant_solo" and solo_source == "track_b_vocal")
+            or (view_kind == "variant_solo" and solo_source in {"track_b_vocal", "hybrid_fusion"})
         )
     )
 
@@ -618,18 +649,65 @@ def inject_lyrics_into_musicxml(
             target_part = 0
             slots = extract_xml_note_slots(root, target_part_idx=target_part, staff_filter=None)
             pairs = _match_syllables_direct(syllables, slots)
+            for syl, slot in pairs:
+                _attach_lyric(slot["element"], syl, ns)
         elif view_kind == "b_piano":
             target_part = _find_vocal_part_idx(root)
             slots = extract_xml_note_slots(root, target_part_idx=target_part, staff_filter=None)
             pairs = _match_syllables_direct(syllables, slots)
+            for syl, slot in pairs:
+                _attach_lyric(slot["element"], syl, ns)
         else:
-            # variant_solo with solo_source == "track_b_vocal"
+            # variant_solo with solo_source in {"track_b_vocal", "hybrid_fusion"}
             target_part = 0
             slots = extract_xml_note_slots(root, target_part_idx=target_part, staff_filter="1")
-            pairs = _match_syllables_dp(syllables, slots)
+            slots = [s for s in slots if s.get("voice") == "1"]
+            if lyric_anchor_slots is not None:
+                slots = [s for s in slots if int(s["slot_on"]) in lyric_anchor_slots]
+            elif vocal_bars is not None:
+                slots = [s for s in slots if int(s["measure_index"]) in vocal_bars]
 
-        for syl, slot in pairs:
-            _attach_lyric(slot["element"], syl, ns)
+            cmap = {int(k): int(v) for k, v in (lyric_coalesce_map or {}).items()}
+            slot_by_on = {int(s["slot_on"]): s for s in slots if not s["is_tie_continuation"]}
+            remapped_syls: list[dict] = []
+            coalesce_extras: dict[int, list[dict]] = {}
+            for syl in syllables:
+                raw_on = syl.get("slot_on")
+                if raw_on is not None and int(raw_on) in cmap:
+                    target_on = cmap[int(raw_on)]
+                    if target_on in slot_by_on:
+                        coalesce_extras.setdefault(target_on, []).append(syl)
+                        continue
+                remapped_syls.append(syl)
+
+            pairs = _match_syllables_dp(remapped_syls, slots)
+            attached_by_on: dict[int, dict] = {}
+            matched_ids: set[int] = set()
+            for syl, slot in pairs:
+                s_on = int(slot["slot_on"])
+                matched_ids.add(id(syl))
+                merged_syl = dict(syl)
+                txt = str(merged_syl.get("text") or "")
+                for ex in coalesce_extras.get(s_on, []):
+                    txt = _merge_syl_text(txt, str(ex.get("text") or ""), ex)
+                merged_syl["text"] = txt
+                attached_by_on[s_on] = {"slot": slot, "syl": merged_syl}
+
+            # Span-based overflow for unmatched syllables landing strictly inside a matched slot
+            ordered_matched = [attached_by_on[k] for k in sorted(attached_by_on)]
+            for syl in remapped_syls:
+                if id(syl) in matched_ids or syl.get("slot_on") is None:
+                    continue
+                s_val = int(syl["slot_on"])
+                m_idx = syl.get("measure_index")
+                for item in ordered_matched:
+                    sl = item["slot"]
+                    if (m_idx is None or int(sl["measure_index"]) == int(m_idx)) and int(sl["slot_on"]) < s_val < int(sl["slot_off"]):
+                        item["syl"]["text"] = _merge_syl_text(str(item["syl"].get("text") or ""), str(syl.get("text") or ""), syl)
+                        break
+
+            for item in ordered_matched:
+                _attach_lyric(item["slot"]["element"], item["syl"], ns)
     else:
         _inject_cue_directions(root, lyrics_data, sync_map=sync_map, ns=ns)
 

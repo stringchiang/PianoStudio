@@ -732,6 +732,65 @@ class SongPackTests(unittest.TestCase):
             self.assertTrue(len(pdf_calls) >= 3, f"Expected lyrics PDFs generated, got {pdf_calls}")
             self.assertTrue(Path(res["zip_path"]).is_file())
 
+    def test_prewarm_invalidates_stale_solo_and_handles_standard_concert(self) -> None:
+        from pianosheet.score_assets import lyrics_pdf_cache_filename
+        from pianosheet.song_pack import (
+            DEFAULT_PREWARM_OPTIONS,
+            _lyrics_pdf_cache_path,
+            prewarm_and_pack_song,
+            resolve_prewarm_targets,
+        )
+
+        self.assertIn("solo_standard", DEFAULT_PREWARM_OPTIONS)
+        self.assertIn("solo_concert", DEFAULT_PREWARM_OPTIONS)
+        self.assertFalse(DEFAULT_PREWARM_OPTIONS["solo_standard"])
+        self.assertFalse(DEFAULT_PREWARM_OPTIONS["solo_concert"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_full_song_fixture(root, "sw_song", include_variants=False, include_lyrics=True, lyrics_revision=1)
+            (root / "v2-track-a" / "sw_song" / "raw_transkun.mid").write_bytes(b"MThd")
+            # Seed complete legacy solo_novice cache WITHOUT algo_version
+            vdir = root / "v2-variants" / "sw_song" / "solo_novice__original__f1"
+            vdir.mkdir(parents=True, exist_ok=True)
+            (vdir / "report.json").write_text(json.dumps({"song_id": "sw_song", "profile": "solo_novice"}), encoding="utf-8")
+            (vdir / "sw_song.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
+            (vdir / "sw_song.piano.pdf").write_bytes(b"%PDF-1.4 old")
+
+            targets = resolve_prewarm_targets(
+                "sw_song", root,
+                {**DEFAULT_PREWARM_OPTIONS, "accomp_novice": False, "accomp_beginner": False, "solo_simplified": True, "solo_standard": True, "solo_concert": True, "white_key": True},
+            )
+            self.assertIn(("solo_standard", "original", True), targets)
+            self.assertIn(("solo_standard", "c_am", True), targets)
+            self.assertIn(("solo_concert", "original", True), targets)
+
+            forced_calls: list[tuple[str, bool]] = []
+
+            def fake_run(song_id, profile, key_mode, fingering, force=False):
+                forced_calls.append((profile, bool(force)))
+                vd = root / "v2-variants" / song_id / f"{profile}__{key_mode}__{'f1' if fingering else 'f0'}"
+                vd.mkdir(parents=True, exist_ok=True)
+                (vd / "report.json").write_text(json.dumps({"song_id": song_id, "profile": profile, "algo_version": 2}), encoding="utf-8")
+                (vd / f"{song_id}.piano.musicxml").write_bytes(_MINIMAL_MUSICXML)
+                (vd / f"{song_id}.piano.pdf").write_bytes(b"%PDF-1.4 new")
+
+            prewarm_and_pack_song(
+                "sw_song", root,
+                {"accomp_novice": False, "accomp_beginner": False, "solo_simplified": True, "solo_standard": False, "solo_concert": False, "white_key": False, "lyrics_pdf": False},
+                run_variant_fn=fake_run,
+            )
+            self.assertIn(("solo_novice", True), forced_calls, f"stale solo_novice MUST be called with force=True: {forced_calls}")
+
+            # Fingerprinted PDF lookup
+            ta_xml = root / "v2-track-a" / "sw_song" / "sw_song.piano.musicxml"
+            fp_name = lyrics_pdf_cache_filename("a_piano", 1, ta_xml, None, None)
+            fp_pdf = root / "v2-lyrics" / "sw_song" / "pdf_cache" / fp_name
+            fp_pdf.parent.mkdir(parents=True, exist_ok=True)
+            fp_pdf.write_bytes(b"%PDF-1.4 fp")
+            found = _lyrics_pdf_cache_path("sw_song", "a_piano", 1, root, xml_path=ta_xml)
+            self.assertEqual(found, fp_pdf)
+
     def test_build_song_bundle_zip_stored_32bit(self) -> None:
         from pianosheet.song_pack import BUNDLE_SCHEMA_VERSION, build_song_bundle, export_song_pack
 

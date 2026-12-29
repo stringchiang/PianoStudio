@@ -350,15 +350,18 @@ def _safe_lyrics_pdf_path(song_id: str, filename: str, results_root: Path) -> Pa
     return target if target.is_file() else None
 
 
-def _prune_old_lyrics_pdfs(pdf_cache_dir: Path, cache_prefix: str, keep_rev: int) -> None:
+def _prune_old_lyrics_pdfs(pdf_cache_dir: Path, cache_prefix: str, keep_rev: int, keep_filename: str | None = None) -> None:
     if not pdf_cache_dir.is_dir():
         return
-    pattern = re.compile(rf"^{re.escape(cache_prefix)}_r(\d+)_l1\.pdf$")
+    pattern = re.compile(rf"^{re.escape(cache_prefix)}_r(\d+)(?:_s[0-9a-f]+)?_l1\.pdf$")
     for entry in pdf_cache_dir.iterdir():
         if not entry.is_file():
             continue
         m = pattern.match(entry.name)
-        if m and int(m.group(1)) < keep_rev:
+        if not m:
+            continue
+        rev = int(m.group(1))
+        if rev < keep_rev or (keep_filename and rev == keep_rev and entry.name != keep_filename):
             try:
                 entry.unlink()
             except OSError:
@@ -754,20 +757,12 @@ def _lyrics_pdf_cache_filename(
     revision: int,
     xml_path: Path,
     sync_map: dict | None = None,
+    solo_meta: dict | None = None,
 ) -> str:
-    """Compute cache filename incorporating both lyrics revision and MusicXML/sync_map fingerprint."""
-    import hashlib
+    """Delegate to shared fingerprinted cache filename builder in score_assets."""
+    from pianosheet.score_assets import lyrics_pdf_cache_filename
 
-    h = hashlib.sha256()
-    try:
-        h.update(Path(xml_path).read_bytes())
-    except OSError:
-        h.update(str(xml_path).encode("utf-8"))
-    h.update(b"\0")
-    if sync_map is not None:
-        h.update(json.dumps(sync_map, sort_keys=True, ensure_ascii=False).encode("utf-8"))
-    score_fp = h.hexdigest()[:8]
-    return f"{cache_prefix}_r{int(revision)}_s{score_fp}_l1.pdf"
+    return lyrics_pdf_cache_filename(cache_prefix, revision, xml_path, sync_map=sync_map, solo_meta=solo_meta)
 
 
 def render_cached_lyrics_pdf(
@@ -789,6 +784,7 @@ def render_cached_lyrics_pdf(
     """Render and atomically cache a lyrics-injected PDF for a song score view."""
     from pianosheet.lyrics_align import load_lyrics
     from pianosheet.lyrics_xml import inject_lyrics_into_musicxml
+    from pianosheet.score_assets import _read_variant_lyrics_meta
 
     if lyrics_data is None:
         lyrics_data = load_lyrics(song_id, results_root)
@@ -801,8 +797,16 @@ def render_cached_lyrics_pdf(
             raise FileNotFoundError(f"找不到 {song_id} ({target}) 對應的 MusicXML 樂譜檔案")
         xml_path, view_kind, sync_map, solo_source, cache_prefix = resolved
 
+    solo_meta: dict = {}
+    if view_kind == "variant_solo" and variant_key:
+        solo_meta = _read_variant_lyrics_meta(song_id, variant_key, results_root)
+        if solo_source and "solo_source" not in solo_meta:
+            solo_meta["solo_source"] = solo_source
+    elif solo_source:
+        solo_meta = {"solo_source": solo_source}
+
     rev = int(revision if revision is not None else (lyrics_data.get("revision") or 1))
-    fname = cache_filename or _lyrics_pdf_cache_filename(cache_prefix, rev, Path(xml_path), sync_map)
+    fname = cache_filename or _lyrics_pdf_cache_filename(cache_prefix, rev, Path(xml_path), sync_map, solo_meta=solo_meta or None)
     pdf_cache_dir = results_root / "v2-lyrics" / song_id / "pdf_cache"
     pdf_cache_dir.mkdir(parents=True, exist_ok=True)
     final_pdf = pdf_cache_dir / fname
@@ -810,12 +814,18 @@ def render_cached_lyrics_pdf(
         return final_pdf
 
     xml_bytes = Path(xml_path).read_bytes()
+    v_bars = set(solo_meta["vocal_bars"]) if "vocal_bars" in solo_meta else None
+    a_slots = set(solo_meta["lyric_anchor_slots"]) if "lyric_anchor_slots" in solo_meta else None
+    c_map = solo_meta.get("lyric_coalesce_map") if "lyric_coalesce_map" in solo_meta else None
     injected = inject_lyrics_into_musicxml(
         xml_bytes,
         lyrics_data,
         view_kind,
         sync_map=sync_map,
-        solo_source=solo_source,
+        solo_source=solo_meta.get("solo_source", solo_source),
+        vocal_bars=v_bars,
+        lyric_anchor_slots=a_slots,
+        lyric_coalesce_map=c_map,
     )
     tmp_pdf = pdf_cache_dir / f".{fname}.{uuid.uuid4().hex[:8]}.tmp.pdf"
     moved = False

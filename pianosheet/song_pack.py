@@ -72,10 +72,26 @@ def _safe_lyrics_revision(song_id: str, results_root: Path) -> tuple[dict | None
     return data, rev
 
 
-def _lyrics_pdf_cache_path(song_id: str, prefix: str, revision: int | None, results_root: Path) -> Path | None:
+def _lyrics_pdf_cache_path(
+    song_id: str,
+    prefix: str,
+    revision: int | None,
+    results_root: Path,
+    *,
+    xml_path: Path | None = None,
+    sync_map: dict | None = None,
+    solo_meta: dict | None = None,
+) -> Path | None:
     if revision is None:
         return None
-    cand = results_root / "v2-lyrics" / song_id / "pdf_cache" / f"{prefix}_r{revision}_l1.pdf"
+    cache_dir = results_root / "v2-lyrics" / song_id / "pdf_cache"
+    if xml_path is not None and xml_path.is_file():
+        from pianosheet.score_assets import lyrics_pdf_cache_filename
+
+        fp_cand = cache_dir / lyrics_pdf_cache_filename(prefix, revision, xml_path, sync_map=sync_map, solo_meta=solo_meta)
+        if fp_cand.is_file():
+            return fp_cand
+    cand = cache_dir / f"{prefix}_r{revision}_l1.pdf"
     return cand if cand.is_file() else None
 
 
@@ -734,6 +750,8 @@ DEFAULT_PREWARM_OPTIONS: dict[str, bool] = {
     "accomp_novice": True,
     "accomp_beginner": True,
     "solo_simplified": False,
+    "solo_standard": False,
+    "solo_concert": False,
     "white_key": False,
     "lyrics_pdf": True,
 }
@@ -799,6 +817,13 @@ def resolve_prewarm_targets(
             add("solo_beginner", "original", True)
             if opts["white_key"]:
                 add("solo_beginner", "c_am", True)
+
+    if has_raw_mid or has_ss2:
+        for opt_key in ("solo_standard", "solo_concert"):
+            if opts.get(opt_key):
+                add(opt_key, "original", True)
+                if opts["white_key"]:
+                    add(opt_key, "c_am", True)
 
     return targets
 
@@ -906,6 +931,8 @@ def prewarm_and_pack_song(
     with get_song_op_lock(song_id):
         targets = resolve_prewarm_targets(song_id, results_root, opts)
 
+        from pianosheet.simplify import is_variant_cache_valid
+
         for profile, key_mode, fingering in targets:
             vkey = make_variant_key(profile, key_mode, fingering)
             variant_dir = results_root / "v2-variants" / song_id / vkey
@@ -915,15 +942,18 @@ def prewarm_and_pack_song(
 
             has_meta_and_xml = report_path.is_file() and musicxml_path.is_file()
             pdf_skipped = False
+            cache_valid = False
             if has_meta_and_xml:
-                rep_doc = _read_json_safe(report_path) or {}
-                pdf_info = rep_doc.get("pdf") if isinstance(rep_doc.get("pdf"), dict) else {}
-                pdf_skipped = bool(pdf_info.get("skipped"))
+                rep_doc = _read_json_safe(report_path)
+                cache_valid = is_variant_cache_valid(profile, rep_doc)
+                if isinstance(rep_doc, dict):
+                    pdf_info = rep_doc.get("pdf") if isinstance(rep_doc.get("pdf"), dict) else {}
+                    pdf_skipped = bool(pdf_info.get("skipped"))
             has_pdf_or_skip = pdf_path.is_file() or pdf_skipped
 
-            if not (has_meta_and_xml and has_pdf_or_skip):
+            if not (has_meta_and_xml and has_pdf_or_skip and cache_valid):
                 if run_variant_fn is not None:
-                    need_force = has_meta_and_xml and not has_pdf_or_skip
+                    need_force = (has_meta_and_xml and not has_pdf_or_skip) or (has_meta_and_xml and not cache_valid)
                     if log_cb is not None:
                         log_cb(f"正在預熱 {song_id}：{vkey}")
 
@@ -963,8 +993,17 @@ def prewarm_and_pack_song(
                             candidates.append(("variant", vdir.name, f"variant_{vdir.name}"))
 
                 for target, variant_key, prefix in candidates:
-                    expected_pdf = pdf_cache_dir / f"{prefix}_r{lyr_rev}_l1.pdf"
-                    if not (expected_pdf.is_file() and expected_pdf.stat().st_size > 0):
+                    xml_cand: Path | None = None
+                    if target == "a_piano":
+                        xml_cand = results_root / "v2-track-a" / song_id / f"{song_id}.piano.musicxml"
+                    elif target == "b_piano":
+                        xml_cand = results_root / "v2-track-b" / song_id / f"{song_id}.piano.musicxml"
+                    elif target == "b_leadsheet":
+                        xml_cand = results_root / "v2-track-b" / song_id / f"{song_id}.leadsheet.musicxml"
+                    elif target == "variant" and variant_key:
+                        xml_cand = results_root / "v2-variants" / song_id / variant_key / f"{song_id}.piano.musicxml"
+                    expected_pdf = _lyrics_pdf_cache_path(song_id, prefix, lyr_rev, results_root, xml_path=xml_cand)
+                    if expected_pdf is None or expected_pdf.stat().st_size == 0:
                         if log_cb is not None:
                             log_cb(f"正在產生歌詞 PDF：{song_id} / {prefix}")
                         render_lyrics_pdf_fn(song_id, target, variant_key, results_root)

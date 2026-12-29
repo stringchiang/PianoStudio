@@ -15,7 +15,7 @@ TRACK_DIR_MAP = {"track-a": "v2-track-a", "track-b": "v2-track-b"}
 
 
 def _is_valid_segment(seg: str) -> bool:
-    return bool(seg) and "\x00" not in seg and "/" not in seg and "\\" not in seg and ".." not in seg
+    return bool(seg) and not seg.startswith(".") and "\x00" not in seg and "/" not in seg and "\\" not in seg and ".." not in seg
 
 
 def _safe_result_path(track_key: str, song_id: str, filename: str, results_root: Path) -> Path | None:

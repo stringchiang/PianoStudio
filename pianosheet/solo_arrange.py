@@ -484,6 +484,41 @@ def sanitize_solo_notes(
                     if n.slot_off > n.slot_on:
                         merged.append(n)
 
+    # 4b. Cross-voice same-pitch overlap resolution (Voice 1 always wins)
+    # Prevents music21 MIDI exporter from truncating earlier same-pitch notes on the same channel.
+    no_cv_overlap: list[ScoreNote] = []
+    for staff in ("RH", "LH"):
+        v1_notes = [n for n in merged if n.staff == staff and n.voice == 1]
+        v2_notes = [n for n in merged if n.staff == staff and n.voice == 2]
+        v2_kept: list[ScoreNote] = []
+        for n2 in v2_notes:
+            clashes = [
+                n1 for n1 in v1_notes
+                if n1.midi == n2.midi and n1.slot_on < n2.slot_off and n2.slot_on < n1.slot_off
+            ]
+            if not clashes:
+                v2_kept.append(n2)
+                continue
+            if any(n1.slot_on <= n2.slot_on for n1 in clashes):
+                continue
+            n2.slot_off = min(n1.slot_on for n1 in clashes)
+            if n2.slot_off > n2.slot_on:
+                v2_kept.append(n2)
+        # Re-unify slot_off within any remaining (staff, 2, slot_on) chord cluster
+        v2_by_on: dict[int, list[ScoreNote]] = {}
+        for n2 in v2_kept:
+            v2_by_on.setdefault(n2.slot_on, []).append(n2)
+        v2_final: list[ScoreNote] = []
+        for _s_on, cl in v2_by_on.items():
+            u_off = min(x.slot_off for x in cl)
+            for x in cl:
+                x.slot_off = u_off
+                if x.slot_off > x.slot_on:
+                    v2_final.append(x)
+        no_cv_overlap.extend(v1_notes)
+        no_cv_overlap.extend(v2_final)
+    merged = no_cv_overlap
+
     # music21 10.5.2 cross-barline 2-voice tie safety
     bar_ends = sorted(m.slot_end for m in measures)
     for n in merged:

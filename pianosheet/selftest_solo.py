@@ -572,6 +572,51 @@ def _test_12_review_fixes_cluster_off_and_lh_span() -> str:
     return "cluster slot_off unification & post-cross-hand LH span re-prune PASS"
 
 
+def _test_13_cross_voice_same_pitch_midi_roundtrip() -> str:
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi, verify_roundtrip
+    from pianosheet.solo_arrange import sanitize_solo_notes
+
+    ms = _mk_measures(2)
+    raw = [
+        # Case 1: v2 starts before v1 on same pitch (69) and overlaps
+        ScoreNote(11, 13, 69, "RH", 65, voice=2),
+        ScoreNote(12, 13, 69, "RH", 85, voice=1),
+        # Case 2: v1 holds (64) across [16, 30) while v2 starts on same pitch (64) + chordmate (60)
+        ScoreNote(16, 30, 64, "RH", 85, voice=1),
+        ScoreNote(20, 24, 64, "RH", 65, voice=2),
+        ScoreNote(20, 24, 60, "RH", 65, voice=2),
+        ScoreNote(0, 16, 48, "LH", 70, voice=1),
+        ScoreNote(16, 32, 48, "LH", 70, voice=1),
+    ]
+    clean = sanitize_solo_notes(
+        raw, ms, active_melody_onsets={12, 16}, target_topline={12: 69, 16: 64},
+        key_tonic="C", key_mode="major",
+        max_rh_notes=4, max_rh_span=12, max_lh_notes=2, max_lh_span=12,
+    )
+    # Zero same-staff same-pitch overlaps across voices
+    for staff in ("RH", "LH"):
+        st = [n for n in clean if n.staff == staff]
+        for i in range(len(st)):
+            for j in range(i + 1, len(st)):
+                a, b = st[i], st[j]
+                assert not (a.midi == b.midi and a.slot_on < b.slot_off and b.slot_on < a.slot_off), (a, b)
+    # Uniform slot_off per (staff, voice, slot_on)
+    by_k: dict[tuple[str, int, int], set[int]] = {}
+    for n in clean:
+        by_k.setdefault((n.staff, n.voice, n.slot_on), set()).add(n.slot_off)
+    assert all(len(v) == 1 for v in by_k.values()), by_k
+
+    bp = _mk_bp("cv_same_pitch", ms)
+    sc, lg = build_piano_solo_score(bp, clean)
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "cv.musicxml"
+        mp = Path(td) / "cv.mid"
+        export_musicxml_and_midi(sc, xp, mp)
+        rt = verify_roundtrip(xp, mp, lg, 120.0)
+        assert rt["ok"] is True and rt["midi"]["dur_ok"] is True, rt
+    return "cross-voice same-pitch overlap eliminated & MIDI dur_ok=True PASS"
+
+
 TESTS = [
     ("1 nearest_active_melody_onset", _test_1_nearest_active_melody_onset),
     ("2 cross-barline vocal & intro clip", _test_2_cross_barline_vocal_and_intro_clip),
@@ -585,6 +630,7 @@ TESTS = [
     ("10 solo_metrics Hard Gates & formulas", _test_10_solo_metrics_hard_gates_and_formulas),
     ("11 simplify versioning & Fail-Closed", _test_11_simplify_versioning_and_dual_track_pipeline),
     ("12 cluster slot_off & LH span fix", _test_12_review_fixes_cluster_off_and_lh_span),
+    ("13 cross-voice same-pitch MIDI round-trip", _test_13_cross_voice_same_pitch_midi_roundtrip),
 ]
 
 

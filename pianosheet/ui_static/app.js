@@ -581,7 +581,11 @@
       }
     }
     const candidateView = saved?.viewKey || preferredViewKey;
-    if (restoredExistingVariant && isSoloProfile(activeProfile)) {
+    if (
+      restoredExistingVariant &&
+      isSoloProfile(activeProfile) &&
+      (!saved?.viewKey || saved.viewKey === "a_piano" || saved.viewKey === "variant_solo")
+    ) {
       activeViewKey = "variant_solo";
     } else if (validViewKeys.has(candidateView)) {
       if (candidateView === "variant_solo" && !restoredExistingVariant) {

@@ -188,12 +188,131 @@ def test_denoise_synthetic_ground_truth() -> str:
     return f"pop P={prec:.2f} R={rec:.2f} FDR={fdr:.3f} mel=100% pass=100% | pure FDR={fdr_pure:.3f}"
 
 
+def test_compound_6_8_vs_fast_6_4() -> str:
+    import pianosheet.piano_quantize as pq
+
+    beats = [i * 0.30 for i in range(24)]
+    downbeats = [i * 1.80 for i in range(4)]
+
+    # True 6/8: heavy accents on beats 0 and 3 across 4 bars (16+ notes)
+    onsets_68: list[float] = []
+    for bar in range(4):
+        t0 = bar * 1.80
+        onsets_68.extend([t0, t0 + 0.01, t0 + 0.02, t0 + 0.90, t0 + 0.91, t0 + 0.92])
+    m68, bpm68, mn68, md68, _ = pq.build_measures_from_beats(
+        beats, downbeats, end_s=7.2, note_onsets_s=onsets_68, enable_compound_6_8=True
+    )
+    assert (mn68, md68) == (6, 8), (mn68, md68)
+    assert m68[0].total_slots == 12, m68[0].total_slots
+    assert abs(bpm68 - 100.0) <= 0.5, bpm68
+    assert abs(m68[0].local_bpm - 100.0) <= 1.0, m68[0].local_bpm
+
+    # Review Focus #2: fast 6/4 at 200 BPM (med_ibi=0.30s) with 2+2+2 accents AND short 0.30s notes MUST stay 6/4
+    onsets_64: list[float] = []
+    for bar in range(4):
+        t0 = bar * 1.80
+        onsets_64.extend([t0, t0 + 0.60, t0 + 1.20, t0 + 0.01, t0 + 0.61, t0 + 1.21])
+    m64, bpm64, mn64, md64, _ = pq.build_measures_from_beats(
+        beats, downbeats, end_s=7.2, note_onsets_s=onsets_64, enable_compound_6_8=True
+    )
+    assert (mn64, md64) == (6, 4), (mn64, md64)
+    assert m64[0].total_slots == 24, m64[0].total_slots
+    assert abs(bpm64 - 200.0) <= 0.5, bpm64
+
+    # Default flag preserves legacy 6/4 behavior
+    _m_def, _bpm_def, mn_def, md_def, _ = pq.build_measures_from_beats(
+        beats, downbeats, end_s=7.2, note_onsets_s=onsets_68
+    )
+    assert (mn_def, md_def) == (6, 4), (mn_def, md_def)
+    return f"6/8 bpm={bpm68} slots=12 | fast 6/4 bpm={bpm64} slots=24 | default=6/4"
+
+
+def test_rolled_chord_folding_thresholds() -> str:
+    import pianosheet.piano_quantize as pq
+
+    measures = [MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "")]
+    # Valid ascending 4-note rolled chord with UNEQUAL releases
+    rolled = [
+        {"start_s": 0.00, "end_s": 0.90, "pitch_midi": 48, "velocity": 80},
+        {"start_s": 0.03, "end_s": 0.70, "pitch_midi": 55, "velocity": 82},
+        {"start_s": 0.06, "end_s": 0.80, "pitch_midi": 60, "velocity": 84},
+        {"start_s": 0.09, "end_s": 0.60, "pitch_midi": 64, "velocity": 86},
+    ]
+    q_notes, st = pq.quantize_piano_notes(rolled, measures, enable_rolled_chords=True)
+    assert st["rolled_chords"] == 1 and st["rolled_notes"] == 4, st
+    assert len({n.slot_on for n in q_notes}) == 1, [n.slot_on for n in q_notes]
+    assert len({n.slot_off for n in q_notes}) == 1, [n.slot_off for n in q_notes]
+    # 0.60s at 120 BPM = 4.8 slots -> rounded to 5 (earliest release)
+    assert q_notes[0].slot_off == 5, q_notes[0].slot_off
+    assert all(n.arpeggiate and n.arpeggiate_dir == "normal" for n in q_notes)
+    assert len({n.rolled_group_id for n in q_notes}) == 1 and q_notes[0].rolled_group_id is not None
+
+    # Step-gap rejection (0.14s > 0.08s)
+    slow_step = [
+        {"start_s": 0.00, "end_s": 1.00, "pitch_midi": 48, "velocity": 80},
+        {"start_s": 0.14, "end_s": 1.00, "pitch_midi": 55, "velocity": 80},
+        {"start_s": 0.28, "end_s": 1.00, "pitch_midi": 60, "velocity": 80},
+        {"start_s": 0.42, "end_s": 1.00, "pitch_midi": 64, "velocity": 80},
+    ]
+    _q_s, st_s = pq.quantize_piano_notes(slow_step, measures, enable_rolled_chords=True)
+    assert st_s["rolled_chords"] == 0, st_s
+
+    # Span-only rejection (consecutive step 0.06s <= 0.08s, total span 0.24s > 0.225s)
+    wide_span = [
+        {"start_s": 0.00, "end_s": 1.00, "pitch_midi": 48, "velocity": 80},
+        {"start_s": 0.06, "end_s": 1.00, "pitch_midi": 52, "velocity": 80},
+        {"start_s": 0.12, "end_s": 1.00, "pitch_midi": 55, "velocity": 80},
+        {"start_s": 0.18, "end_s": 1.00, "pitch_midi": 60, "velocity": 80},
+        {"start_s": 0.24, "end_s": 1.00, "pitch_midi": 64, "velocity": 80},
+    ]
+    _q_w, st_w = pq.quantize_piano_notes(wide_span, measures, enable_rolled_chords=True)
+    assert st_w["rolled_chords"] == 0, st_w
+
+    # Default flag preserves legacy behavior
+    _q_d, st_d = pq.quantize_piano_notes(rolled, measures)
+    assert st_d["rolled_chords"] == 0, st_d
+    return "rolled OK (unequal off=min, step reject, span reject, default off)"
+
+
+def test_local_beat_triplets_and_cross_beat_guard() -> str:
+    import pianosheet.piano_quantize as pq
+
+    measures = [MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "")]
+    raw = [
+        # Beat 0 (0.0..0.5): clean triplet
+        {"start_s": 0.000, "end_s": 0.150, "pitch_midi": 60, "velocity": 80},
+        {"start_s": 0.167, "end_s": 0.317, "pitch_midi": 62, "velocity": 80},
+        {"start_s": 0.333, "end_s": 0.483, "pitch_midi": 64, "velocity": 80},
+        # Beat 1 (0.5..1.0): triplet-like onsets WITH a sustained note (> 1.25 * 0.5 = 0.625s)
+        {"start_s": 0.500, "end_s": 1.300, "pitch_midi": 48, "velocity": 85},
+        {"start_s": 0.667, "end_s": 0.817, "pitch_midi": 65, "velocity": 80},
+        {"start_s": 0.833, "end_s": 0.983, "pitch_midi": 67, "velocity": 80},
+    ]
+    q_notes, st = pq.quantize_piano_notes(raw, measures, enable_local_triplets=True)
+    assert st["triplet_beats"] == 1 and st["triplet_notes"] == 3, st
+    b0 = sorted([n for n in q_notes if n.tuplet_beat_slot == 0], key=lambda x: x.tuplet_sub_on or 0)
+    assert len(b0) == 3
+    assert [n.tuplet_sub_on for n in b0] == [0, 1, 2]
+    assert all(n.tuplet_ratio == (3, 2) and n.tuplet_sub_dur == 1 for n in b0)
+
+    b1 = [n for n in q_notes if n.midi in (48, 65, 67)]
+    assert all(n.tuplet_ratio is None for n in b1), [(n.midi, n.tuplet_ratio) for n in b1]
+
+    # Default flag preserves legacy behavior
+    _q_d, st_d = pq.quantize_piano_notes(raw, measures)
+    assert st_d["triplet_beats"] == 0, st_d
+    return "beat 0 triplet adopted, beat 1 cross-beat guard rejected, default off"
+
+
 def _all_tests() -> list[tuple[str, Callable[[], str]]]:
     return [
         ("score_note_exact_fraction_fields", test_score_note_exact_fraction_fields),
         ("check_playability_exact_fraction_overlap", test_check_playability_exact_fraction_overlap),
         ("transkun_pedal_intervals_in_stats", test_transkun_pedal_intervals_in_stats),
         ("denoise_synthetic_ground_truth", test_denoise_synthetic_ground_truth),
+        ("compound_6_8_vs_fast_6_4", test_compound_6_8_vs_fast_6_4),
+        ("rolled_chord_folding_thresholds", test_rolled_chord_folding_thresholds),
+        ("local_beat_triplets_and_cross_beat_guard", test_local_beat_triplets_and_cross_beat_guard),
     ]
 
 

@@ -54,6 +54,8 @@ def build_measures_from_beats(
     beats: list[float],
     downbeats: list[float],
     end_s: float,
+    note_onsets_s: list[float] | None = None,
+    enable_compound_6_8: bool = False,
 ) -> tuple[list[MeasureInfo], float, int, int, str]:
     """Build clean non-degenerate MeasureInfo list from beat/downbeat timestamps.
 
@@ -74,6 +76,7 @@ def build_measures_from_beats(
     ibis = [b - a for a, b in zip(clean_beats, clean_beats[1:]) if b - a > 0.08]
     med_ibi = float(statistics.median(ibis)) if ibis else 0.5
     bpm = max(30.0, min(260.0, round(60.0 / med_ibi, 1)))
+    meter_den = 4
 
     # Map downbeats to nearest beat indices and check median beats per bar
     use_downbeats = False
@@ -95,7 +98,47 @@ def build_measures_from_beats(
                     meter_num = cand_ts
                     use_downbeats = True
 
-    bar_slots = meter_num * SLOTS_PER_BEAT
+    # A fast six-beat downbeat cycle can represent either 6/4 or compound 6/8.
+    # Only the onset histogram can authorize the latter; there is deliberately no
+    # duration-based or fallback promotion to 6/8.
+    if (
+        enable_compound_6_8
+        and use_downbeats
+        and meter_num == 6
+        and med_ibi <= 0.38
+        and note_onsets_s is not None
+    ):
+        counts = [0, 0, 0, 0, 0, 0]
+        for k in range(len(db_indices) - 1):
+            first = db_indices[k]
+            second = db_indices[k + 1]
+            if second - first != 6:
+                continue
+            bar_start = clean_beats[first]
+            bar_end = clean_beats[second]
+            bar_beats = clean_beats[first:second]
+            for onset in note_onsets_s:
+                t = float(onset)
+                if not (bar_start <= t < bar_end):
+                    continue
+                offset = min(range(6), key=lambda j: abs(bar_beats[j] - t))
+                counts[offset] += 1
+
+        if sum(counts) >= 6:
+            eighth_weight = (counts[0] + counts[3]) / 2.0
+            quarter_weight = (counts[0] + counts[2] + counts[4]) / 3.0
+            if (
+                eighth_weight > 1.25 * quarter_weight
+                and counts[3] > counts[2]
+                and counts[3] > counts[4]
+            ):
+                meter_den = 8
+                # In compound 6/8 med_ibi is an eighth-note duration, so 30/ibi
+                # is the corresponding quarter-note BPM.
+                bpm = max(30.0, min(260.0, round(30.0 / med_ibi, 1)))
+
+    slots_per_beat_unit = 2 if meter_den == 8 else SLOTS_PER_BEAT
+    bar_slots = meter_num * slots_per_beat_unit
     if use_downbeats:
         boundaries = [db_indices[0]]
         for idx in db_indices[1:]:
@@ -104,7 +147,9 @@ def build_measures_from_beats(
         grid_mode = "beat_this_downbeats"
     else:
         meter_num = 4
-        bar_slots = 16
+        meter_den = 4
+        slots_per_beat_unit = SLOTS_PER_BEAT
+        bar_slots = meter_num * slots_per_beat_unit
         boundaries = list(range(0, len(clean_beats), meter_num))
         grid_mode = "beat_this_uniform_4_4"
 
@@ -120,7 +165,7 @@ def build_measures_from_beats(
     m_idx = 0
     if use_downbeats and db_indices[0] > 0:
         pickup_beats = db_indices[0]
-        pickup_slots = max(1, pickup_beats * SLOTS_PER_BEAT)
+        pickup_slots = max(1, pickup_beats * slots_per_beat_unit)
         measures.append(
             MeasureInfo(
                 index=m_idx,
@@ -131,7 +176,7 @@ def build_measures_from_beats(
                 leading_rest_slots=0,
                 trailing_rest_slots=0,
                 meter_num=meter_num,
-                meter_den=4,
+                meter_den=meter_den,
                 structure="",
             )
         )
@@ -152,13 +197,13 @@ def build_measures_from_beats(
                 leading_rest_slots=0,
                 trailing_rest_slots=0,
                 meter_num=meter_num,
-                meter_den=4,
+                meter_den=meter_den,
                 structure="",
             )
         )
         slot_cursor += bar_slots
         m_idx += 1
-    return measures, bpm, meter_num, 4, grid_mode
+    return measures, bpm, meter_num, meter_den, grid_mode
 
 
 def _run_beat_this_fallback(audio_path: Path) -> tuple[list[float], list[float]]:
@@ -175,6 +220,7 @@ def build_measures_for_track_a(
     raw_notes: list[dict],
     ss2_dir: Path | None = None,
     stage0_json: Path | None = None,
+    enable_compound_6_8: bool = False,
 ) -> tuple[
     list[MeasureInfo],
     float,
@@ -216,9 +262,315 @@ def build_measures_for_track_a(
         beats, downbeats = _run_beat_this_fallback(audio_path)
         src_prefix = "beat_this"
 
-    measures, bpm, m_num, m_den, grid_mode = build_measures_from_beats(beats, downbeats, end_s=last_end)
+    note_onsets_s = [float(n["start_s"]) for n in raw_notes]
+    measures, bpm, m_num, m_den, grid_mode = build_measures_from_beats(
+        beats,
+        downbeats,
+        end_s=last_end,
+        note_onsets_s=note_onsets_s,
+        enable_compound_6_8=enable_compound_6_8,
+    )
     tonic, mode, margin = estimate_key_from_notes(raw_notes)
     return measures, bpm, m_num, m_den, tonic, mode, margin, [], [], f"{src_prefix}:{grid_mode}"
+
+
+def _measure_at_time(measures: list[MeasureInfo], t: float) -> MeasureInfo | None:
+    for measure in measures:
+        if measure.start_s - 1e-6 <= t < measure.end_s - 1e-6:
+            return measure
+    if measures and measures[0].start_s - 1e-6 <= t <= measures[0].end_s + 1e-6:
+        return measures[0]
+    return None
+
+
+def _near_rolled_end(note: dict, max_end: float) -> bool:
+    start = float(note["start_s"])
+    end = float(note["end_s"])
+    # Accept when the note overlaps the active cluster OR ends within 0.10s of max_end.
+    return start < max_end or end >= max_end - 0.10
+
+
+def _fold_rolled_chords(raw_notes: list[dict], measures: list[MeasureInfo]) -> list[dict]:
+    """Mark short, monotonic, sustained note sweeps as rolled chords."""
+    notes = [dict(n) for n in raw_notes]
+    notes.sort(
+        key=lambda n: (
+            float(n["start_s"]),
+            int(n["pitch_midi"]),
+            float(n["end_s"]),
+        )
+    )
+    next_group_id = 1
+    i = 0
+    while i < len(notes):
+        measure = _measure_at_time(measures, float(notes[i]["start_s"]))
+        if measure is None or measure.active_ql <= 0:
+            i += 1
+            continue
+
+        t_beat = max(0.2, (measure.end_s - measure.start_s) / measure.active_ql)
+        step_thresh = min(0.085, 0.16 * t_beat)
+        span_max = min(0.240, 0.45 * t_beat)
+
+        # Find the whole consecutive-onset run before applying the total-span
+        # restriction.  In particular, a five-note sweep that is too wide must
+        # not leave a valid-looking three-note prefix to be folded accidentally.
+        run_end = i + 1
+        max_end = float(notes[i]["end_s"])
+        while run_end < len(notes):
+            nxt = notes[run_end]
+            previous = notes[run_end - 1]
+            if float(nxt["start_s"]) - float(previous["start_s"]) > step_thresh:
+                break
+            if not _near_rolled_end(nxt, max_end):
+                break
+            run_end += 1
+            max_end = max(max_end, float(nxt["end_s"]))
+
+        run = notes[i:run_end]
+        total_span = float(run[-1]["start_s"]) - float(run[0]["start_s"])
+        if len(run) >= 3 and total_span > span_max:
+            i = run_end
+            continue
+
+        grp = run
+        accepted = len(grp) >= 3
+        if accepted:
+            pitches = [int(n["pitch_midi"]) for n in grp]
+            starts = [float(n["start_s"]) for n in grp]
+            accepted = (
+                max(pitches) - min(pitches) <= 16
+                and all(
+                    starts[j + 1] - starts[j] <= step_thresh
+                    for j in range(len(grp) - 1)
+                )
+                and starts[-1] - starts[0] <= span_max
+                and len(set(pitches)) == len(pitches)
+                and all(_near_rolled_end(n, max_end) for n in grp)
+            )
+            ascending = all(pitches[j + 1] > pitches[j] for j in range(len(grp) - 1))
+            descending = all(pitches[j + 1] < pitches[j] for j in range(len(grp) - 1))
+            accepted = accepted and (ascending or descending)
+
+        if not accepted:
+            i += 1
+            continue
+
+        direction = "normal" if ascending else "down"
+        anchor = float(grp[0]["start_s"])
+        grid_anchor = round(anchor * 4.0)
+        grid_time = grid_anchor / 4.0
+        top = max(grp, key=lambda n: int(n["pitch_midi"]))
+        top_start = float(top["start_s"])
+        if abs(top_start - grid_time) < abs(anchor - grid_time):
+            anchor = top_start
+            grid_anchor = round(anchor * 4.0)
+            grid_time = grid_anchor / 4.0
+        # Prefer a nearby 16th grid point when one is available; otherwise retain
+        # the exact earliest onset as the anchor.
+        anchor = grid_time if abs(anchor - grid_time) <= 0.03 else anchor
+
+        for note in grp:
+            note["start_s"] = anchor
+            note["arpeggiate"] = True
+            note["arpeggiate_dir"] = direction
+            note["rolled_group_id"] = next_group_id
+        next_group_id += 1
+        i = run_end
+
+    return notes
+
+
+def _detect_and_quantize_beat_triplets(
+    raw_notes: list[dict],
+    measures: list[MeasureInfo],
+) -> list[dict]:
+    """Annotate notes in locally convincing quarter-note beat triplets."""
+    notes = [dict(n) for n in raw_notes]
+    by_measure: list[tuple[MeasureInfo, list[dict]]] = []
+    for measure in measures:
+        if measure.meter_den != 4 or measure.meter_num not in (2, 3, 4):
+            continue
+        if measure.active_ql <= 0 or measure.total_slots <= 0:
+            continue
+        by_measure.append((measure, [n for n in notes if not n.get("arpeggiate", False)]))
+
+    for measure, candidates in by_measure:
+        beat_slots = SLOTS_PER_BEAT
+        if beat_slots <= 0:
+            continue
+        seconds_per_slot = (measure.end_s - measure.start_s) / max(1, measure.total_slots)
+        for b_start in range(measure.slot_start, measure.slot_end, beat_slots):
+            t0 = measure.start_s + (b_start - measure.slot_start) * seconds_per_slot
+            t1 = t0 + seconds_per_slot * beat_slots
+            if t1 <= t0:
+                continue
+            t_beat = t1 - t0
+            beat_notes = [
+                n
+                for n in candidates
+                if not n.get("arpeggiate", False)
+                and t0 - 1e-6 <= float(n["start_s"]) < t1 - 1e-6
+            ]
+            if not beat_notes:
+                continue
+
+            # Long sustained notes make local triplet onset evidence unreliable.
+            if any(
+                float(n["end_s"]) - float(n["start_s"]) > 1.25 * t_beat
+                for n in beat_notes
+            ):
+                continue
+
+            positioned = [
+                (n, (float(n["start_s"]) - t0) / t_beat)
+                for n in beat_notes
+            ]
+            onsets: list[float] = []
+            for _note, u in sorted(positioned, key=lambda item: item[1]):
+                if not onsets or abs(u - onsets[-1]) > 0.04:
+                    onsets.append(u)
+
+            if len(onsets) < 2:
+                continue
+            if not any(min(abs(u - 1.0 / 3.0), abs(u - 2.0 / 3.0)) <= 0.12 for u in onsets):
+                continue
+
+            def fit(points: tuple[float, ...]) -> tuple[float, float]:
+                squared = []
+                errors = []
+                for u in onsets:
+                    nearest = min(points, key=lambda p: abs(u - p))
+                    error = abs(u - nearest)
+                    errors.append(error)
+                    squared.append(error * error)
+                return statistics.mean(squared), max(errors)
+
+            mse_4, _max_err_4 = fit((0.0, 0.25, 0.5, 0.75, 1.0))
+            mse_3, max_err_3 = fit((0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0))
+            if not (mse_3 < 0.45 * mse_4 and max_err_3 <= 0.10):
+                continue
+
+            triplet_points = (0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0)
+            for note, u in positioned:
+                nearest_idx = min(range(4), key=lambda j: abs(u - triplet_points[j]))
+                if nearest_idx == 3:
+                    continue
+                sub_on = nearest_idx
+                dur_beats = (float(note["end_s"]) - float(note["start_s"])) / t_beat
+                sub_dur = max(1, min(3 - sub_on, int(round(dur_beats * 3))))
+                note["tuplet_beat_slot"] = b_start
+                note["tuplet_sub_on"] = sub_on
+                note["tuplet_sub_dur"] = sub_dur
+                note["tuplet_ratio"] = (3, 2)
+                note["_forced_slot_on"] = b_start + round(sub_on * 4.0 / 3.0)
+                note["_forced_slot_off"] = max(
+                    note["_forced_slot_on"] + 1,
+                    min(
+                        b_start + 4,
+                        b_start + round((sub_on + sub_dur) * 4.0 / 3.0),
+                    ),
+                )
+
+    return notes
+
+
+def _score_note_fields(note: ScoreNote, source: dict) -> dict:
+    """Read optional expression metadata without changing legacy input behavior."""
+    return {
+        "reason": source.get("reason"),
+        "spelling": source.get("spelling"),
+        "voice": int(source.get("voice", 1)),
+        "fingering": (
+            int(source["fingering"]) if source.get("fingering") is not None else None
+        ),
+        "arpeggiate": bool(source.get("arpeggiate", False)),
+        "arpeggiate_dir": source.get("arpeggiate_dir"),
+        "rolled_group_id": (
+            int(source["rolled_group_id"])
+            if source.get("rolled_group_id") is not None
+            else None
+        ),
+        "tuplet_beat_slot": (
+            int(source["tuplet_beat_slot"])
+            if source.get("tuplet_beat_slot") is not None
+            else None
+        ),
+        "tuplet_sub_on": (
+            int(source["tuplet_sub_on"])
+            if source.get("tuplet_sub_on") is not None
+            else None
+        ),
+        "tuplet_sub_dur": (
+            int(source["tuplet_sub_dur"])
+            if source.get("tuplet_sub_dur") is not None
+            else None
+        ),
+        "tuplet_ratio": (
+            tuple(source["tuplet_ratio"])
+            if source.get("tuplet_ratio") is not None
+            else None
+        ),
+    }
+
+
+def _merge_score_note_fields(
+    current: ScoreNote,
+    incoming: ScoreNote,
+    prefer_incoming: bool,
+) -> None:
+    """Keep expression fields when dedup chooses either the old or new note."""
+    if prefer_incoming:
+        for field in (
+            "reason",
+            "spelling",
+            "voice",
+            "fingering",
+            "arpeggiate",
+            "arpeggiate_dir",
+            "rolled_group_id",
+            "tuplet_beat_slot",
+            "tuplet_sub_on",
+            "tuplet_sub_dur",
+            "tuplet_ratio",
+        ):
+            value = getattr(incoming, field)
+            if value is not None and value is not False:
+                setattr(current, field, value)
+    else:
+        for field in (
+            "reason",
+            "spelling",
+            "fingering",
+            "arpeggiate_dir",
+            "rolled_group_id",
+            "tuplet_beat_slot",
+            "tuplet_sub_on",
+            "tuplet_sub_dur",
+            "tuplet_ratio",
+        ):
+            value = getattr(incoming, field)
+            if value is not None:
+                setattr(current, field, value)
+        if incoming.voice != 1:
+            current.voice = incoming.voice
+        if incoming.arpeggiate:
+            current.arpeggiate = True
+
+
+def _unify_rolled_offsets(notes: list[ScoreNote]) -> None:
+    groups: dict[int, list[ScoreNote]] = {}
+    for note in notes:
+        if note.rolled_group_id is not None:
+            groups.setdefault(note.rolled_group_id, []).append(note)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        slot_on = group[0].slot_on
+        unified_off = max(slot_on + 1, min(n.slot_off for n in group))
+        for note in group:
+            note.slot_on = slot_on
+            note.slot_off = unified_off
 
 
 def quantize_piano_notes(
@@ -226,10 +578,28 @@ def quantize_piano_notes(
     measures: list[MeasureInfo],
     max_polyphony_per_onset: int = 8,
     max_dur_bars: int = 2,
+    enable_rolled_chords: bool = False,
+    enable_local_triplets: bool = False,
 ) -> tuple[list[ScoreNote], dict]:
     """Quantize expressive piano note events onto the 16th-note grid cleanly."""
+    empty_stats = {
+        "input_notes": len(raw_notes),
+        "output_notes": 0,
+        "dropped_polyphony": 0,
+        "deduped": 0,
+        "rolled_chords": 0,
+        "rolled_notes": 0,
+        "triplet_beats": 0,
+        "triplet_notes": 0,
+    }
     if not raw_notes or not measures:
-        return [], {"input_notes": len(raw_notes), "output_notes": 0, "dropped_polyphony": 0, "deduped": 0}
+        return [], empty_stats
+
+    notes = raw_notes
+    if enable_rolled_chords:
+        notes = _fold_rolled_chords(notes, measures)
+    if enable_local_triplets:
+        notes = _detect_and_quantize_beat_triplets(notes, measures)
 
     max_slot = measures[-1].slot_end
     bar_slots = max(4, measures[0].total_slots)
@@ -238,9 +608,15 @@ def quantize_piano_notes(
     # Map to slots and deduplicate identical (slot_on, midi)
     dedup: dict[tuple[int, int], ScoreNote] = {}
     deduped_cnt = 0
-    for n in raw_notes:
-        on = time_to_slot(float(n["start_s"]), measures)
-        off = time_to_slot(float(n["end_s"]), measures)
+    for n in notes:
+        forced_on = n.get("_forced_slot_on")
+        forced_off = n.get("_forced_slot_off")
+        if forced_on is not None and forced_off is not None:
+            on = int(forced_on)
+            off = int(forced_off)
+        else:
+            on = time_to_slot(float(n["start_s"]), measures)
+            off = time_to_slot(float(n["end_s"]), measures)
         on = max(0, min(max_slot - 1, on))
         off = max(on + 1, min(max_slot, min(on + dur_cap, off)))
         pedal_slot_off: int | None = None
@@ -251,6 +627,7 @@ def quantize_piano_notes(
                 pedal_slot_off = p_off
         midi = int(n["pitch_midi"])
         vel = max(1, min(127, int(n.get("velocity", 80))))
+        extra = _score_note_fields(ScoreNote(on, off, midi, staff="RH"), n)
         key = (on, midi)
         if key in dedup:
             deduped_cnt += 1
@@ -259,18 +636,44 @@ def quantize_piano_notes(
                 [x for x in (prev.pedal_slot_off, pedal_slot_off) if x is not None],
                 default=None,
             )
-            if vel > prev.velocity or (vel == prev.velocity and off > prev.slot_off):
-                dedup[key] = ScoreNote(
-                    on, off, midi, staff="RH", velocity=vel, source="detected",
-                    pedal_slot_off=(best_p_off if best_p_off is not None and best_p_off > off else None),
-                )
-            elif best_p_off is not None and best_p_off > prev.slot_off:
-                prev.pedal_slot_off = best_p_off
+            incoming = ScoreNote(
+                on,
+                off,
+                midi,
+                staff="RH",
+                velocity=vel,
+                source="detected",
+                pedal_slot_off=(
+                    best_p_off
+                    if best_p_off is not None and best_p_off > off
+                    else None
+                ),
+                **extra,
+            )
+            choose_incoming = vel > prev.velocity or (
+                vel == prev.velocity and off > prev.slot_off
+            )
+            if choose_incoming:
+                _merge_score_note_fields(incoming, prev, prefer_incoming=False)
+                dedup[key] = incoming
+            else:
+                _merge_score_note_fields(prev, incoming, prefer_incoming=False)
+                if best_p_off is not None and best_p_off > prev.slot_off:
+                    prev.pedal_slot_off = best_p_off
         else:
             dedup[key] = ScoreNote(
-                on, off, midi, staff="RH", velocity=vel, source="detected",
+                on,
+                off,
+                midi,
+                staff="RH",
+                velocity=vel,
+                source="detected",
                 pedal_slot_off=pedal_slot_off,
+                **extra,
             )
+
+    # Every member of a folded chord receives the same onset and offset.
+    _unify_rolled_offsets(list(dedup.values()))
 
     # Limit simultaneous polyphony per onset (keep lowest + highest + strongest remaining)
     by_onset: dict[int, list[ScoreNote]] = {}
@@ -311,12 +714,28 @@ def quantize_piano_notes(
             if nt.slot_off > nt.slot_on:
                 cleaned.append(nt)
 
+    # Truncation must not discard the expressive metadata carried by a note.
+    _unify_rolled_offsets(cleaned)
+    cleaned = [nt for nt in cleaned if nt.slot_off > nt.slot_on]
+
     cleaned.sort(key=lambda x: (x.slot_on, x.midi))
+    rolled_ids = {
+        nt.rolled_group_id for nt in cleaned if nt.rolled_group_id is not None
+    }
+    triplet_beats = {
+        nt.tuplet_beat_slot for nt in cleaned if nt.tuplet_beat_slot is not None
+    }
     stats = {
         "input_notes": len(raw_notes),
         "output_notes": len(cleaned),
         "deduped": deduped_cnt,
         "dropped_polyphony": dropped_poly,
         "truncated_same_pitch": truncated_cnt,
+        "rolled_chords": len(rolled_ids),
+        "rolled_notes": sum(1 for nt in cleaned if nt.arpeggiate),
+        "triplet_beats": len(triplet_beats),
+        "triplet_notes": sum(
+            1 for nt in cleaned if nt.tuplet_beat_slot is not None
+        ),
     }
     return cleaned, stats

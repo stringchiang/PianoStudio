@@ -451,11 +451,20 @@ def _detect_and_quantize_beat_triplets(
             if not (mse_3 < 0.45 * mse_4 and max_err_3 <= 0.10):
                 continue
 
+            # Reject if an earlier non-rolled note sustains into this beat (avoids mixed 16th+triplet overlap)
+            if any(
+                not n.get("arpeggiate", False)
+                and float(n["start_s"]) < t0 - 1e-6
+                and float(n["end_s"]) > t0 + 1e-6
+                for n in candidates
+            ):
+                continue
+
             triplet_points = (0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0)
+            if any(min(range(4), key=lambda j: abs(u - triplet_points[j])) == 3 for _n, u in positioned):
+                continue
             for note, u in positioned:
                 nearest_idx = min(range(4), key=lambda j: abs(u - triplet_points[j]))
-                if nearest_idx == 3:
-                    continue
                 sub_on = nearest_idx
                 dur_beats = (float(note["end_s"]) - float(note["start_s"])) / t_beat
                 sub_dur = max(1, min(3 - sub_on, int(round(dur_beats * 3))))

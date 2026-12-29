@@ -310,7 +310,95 @@ def allocate_two_voices_per_hand(
 
         # Pass 3: Enforce music21 10.5.2 cross-barline tie safety invariant.
         # Frozen tuplets are excluded from clustering and are never capped.
-        if bar_ends and staff_out:
+        if special and staff_out:
+            # Ensure rolled/special notes never collide with ordinary notes in the same voice:
+            # 1) Unify slot_off within identical (voice, slot_on) clusters (non-tuplet only)
+            # 2) Trim earlier non-tuplet clusters so no intra-voice overlap remains
+            for vid in (1, 2):
+                v_notes = [nt for nt in staff_out if nt.voice == vid]
+                if not v_notes:
+                    continue
+                by_s: dict[int, list[ScoreNote]] = {}
+                for nt in v_notes:
+                    by_s.setdefault(nt.slot_on, []).append(nt)
+                s_keys = sorted(by_s)
+                for idx_s, s_on in enumerate(s_keys):
+                    grp = by_s[s_on]
+                    if all(nt.tuplet_ratio != _TUPLET_RATIO for nt in grp):
+                        uni_off = max(s_on + 1, min(nt.slot_off for nt in grp))
+                        for nt in grp:
+                            if nt.slot_off != uni_off:
+                                nt.slot_off = uni_off
+                                modified += 1
+                    if idx_s + 1 < len(s_keys):
+                        nxt_on = s_keys[idx_s + 1]
+                        for nt in grp:
+                            if nt.tuplet_ratio != _TUPLET_RATIO and nt.slot_off > nxt_on:
+                                nt.slot_off = max(nt.slot_on + 1, nxt_on)
+                                modified += 1
+            # 3) Enforce cross-barline tie safety across ALL staff_out (excluding frozen tuplets)
+            if bar_ends:
+                all_clusters: dict[tuple[int, int], list[ScoreNote]] = {}
+                for nt in staff_out:
+                    if nt.tuplet_ratio != _TUPLET_RATIO:
+                        all_clusters.setdefault((nt.voice, nt.slot_on), []).append(nt)
+                all_onsets = sorted({nt.slot_on for nt in staff_out})
+                for b_end in bar_ends:
+                    crossing = [
+                        (v, s_on, grp)
+                        for (v, s_on), grp in all_clusters.items()
+                        if s_on < b_end < grp[0].slot_off
+                    ]
+                    if not crossing:
+                        continue
+                    to_cap: set[tuple[int, int]] = set()
+                    for v, s_on, _grp in crossing:
+                        if any(s_on < o < b_end for o in all_onsets):
+                            to_cap.add((v, s_on))
+                    rem = [(v, s_on, grp) for v, s_on, grp in crossing if (v, s_on) not in to_cap]
+                    if len({v for v, _s, _g in rem}) > 1:
+                        rem.sort(key=lambda item: (item[1], 1 if item[0] == 1 else 0), reverse=True)
+                        for v, s_on, _grp in rem[1:]:
+                            to_cap.add((v, s_on))
+                    for key in to_cap:
+                        for nt in all_clusters[key]:
+                            if nt.slot_off > b_end:
+                                nt.slot_off = max(nt.slot_on + 1, b_end)
+                                barline_capped += 1
+            # 4) Enforce per-staff simultaneous span & note-count limits against earlier sustained notes
+            staff_onsets_all = sorted({nt.exact_start_ql for nt in staff_out})
+            for t_ql in staff_onsets_all:
+                sounding = [nt for nt in staff_out if nt.exact_start_ql <= t_ql < nt.exact_end_ql]
+                if len(sounding) <= MAX_NOTES_PER_HAND and (
+                    not sounding or max(n.midi for n in sounding) - min(n.midi for n in sounding) <= MAX_SPAN_PER_HAND
+                ):
+                    continue
+                earlier = [nt for nt in sounding if nt.exact_start_ql < t_ql and nt.tuplet_ratio != _TUPLET_RATIO]
+                for nt in earlier:
+                    t_slot = int(round(float(t_ql) * 4))
+                    nt.slot_off = max(nt.slot_on + 1, min(nt.slot_off, t_slot))
+                    modified += 1
+                # If still violating at t_ql, trim extreme non-rolled/lowest-priority notes at t_ql
+                sounding = [nt for nt in staff_out if nt.exact_start_ql <= t_ql < nt.exact_end_ql]
+                while len(sounding) > MAX_NOTES_PER_HAND:
+                    drop_cand = min(sounding, key=lambda n: (1 if n.rolled_group_id is not None else 0, n.velocity, n.midi))
+                    if drop_cand in staff_out:
+                        staff_out.remove(drop_cand)
+                    sounding.remove(drop_cand)
+                    modified += 1
+                while sounding and (max(n.midi for n in sounding) - min(n.midi for n in sounding) > MAX_SPAN_PER_HAND):
+                    hi = max(sounding, key=lambda n: n.midi)
+                    lo = min(sounding, key=lambda n: n.midi)
+                    drop_cand = lo if (hi.rolled_group_id is not None and lo.rolled_group_id is None) else (
+                        hi if (lo.rolled_group_id is not None and hi.rolled_group_id is None) else (
+                            lo if lo.velocity < hi.velocity else hi
+                        )
+                    )
+                    if drop_cand in staff_out:
+                        staff_out.remove(drop_cand)
+                    sounding.remove(drop_cand)
+                    modified += 1
+        elif bar_ends and staff_out:
             ordinary_out = [nt for nt in staff_out if nt not in special]
             clusters: dict[tuple[int, int], list[ScoreNote]] = {}
             for nt in ordinary_out:

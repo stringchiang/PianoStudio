@@ -264,7 +264,7 @@ def inject_pedal_directions_xml(xml_path: Path, pedal_events: list[dict]) -> int
                 )
                 staff_node = child.find("staff")
                 is_staff2 = staff_node is not None and (staff_node.text or "").strip() == "2"
-                if is_staff2:
+                if is_staff2 and child.find("chord") is None:
                     staff2_notes.append((cursor, child))
                 if child.find("chord") is None:
                     cursor += duration
@@ -290,11 +290,12 @@ def inject_pedal_directions_xml(xml_path: Path, pedal_events: list[dict]) -> int
                     reference = note
                     break
             if reference is None and staff2_notes:
-                last_position, last_note = staff2_notes[-1]
-                reference = last_note
-                # Insert after the complete final note, including any notations.
-                note_index = list(measure).index(last_note)
-                insert_index = note_index + 1
+                _last_position, last_note = staff2_notes[-1]
+                children_now = list(measure)
+                insert_index = children_now.index(last_note) + 1
+                # Skip trailing <chord/> notes belonging to the same chord
+                while insert_index < len(children_now) and children_now[insert_index].tag == "note" and children_now[insert_index].find("chord") is not None:
+                    insert_index += 1
             elif reference is not None:
                 insert_index = list(measure).index(reference)
             else:

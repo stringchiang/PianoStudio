@@ -572,6 +572,133 @@ def test_verify_roundtrip_staff_onset_and_multi_tempo() -> str:
     return "multi-tempo OK; onset mutation caught; staff swap caught"
 
 
+def test_route_a_default_arg_isolation() -> str:
+    # Review Focus #5: default args on shared functions preserve legacy Route A behavior
+    from pianosheet.engrave import build_piano_solo_score, export_musicxml_and_midi
+    from pianosheet.hand_split import split_hands_dp
+    import pianosheet.piano_quantize as pq
+
+    beats = [i * 0.30 for i in range(24)]
+    downbeats = [i * 1.80 for i in range(4)]
+    onsets_68: list[float] = []
+    for bar in range(4):
+        t0 = bar * 1.80
+        onsets_68.extend([t0, t0 + 0.01, t0 + 0.02, t0 + 0.90, t0 + 0.91, t0 + 0.92])
+    _m, _bpm, mn, md, _ = pq.build_measures_from_beats(beats, downbeats, end_s=7.2, note_onsets_s=onsets_68)
+    assert (mn, md) == (6, 4), (mn, md)
+
+    measures = [MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "")]
+    raw = [
+        {"start_s": 0.00, "end_s": 0.90, "pitch_midi": 48, "velocity": 80},
+        {"start_s": 0.03, "end_s": 0.90, "pitch_midi": 55, "velocity": 82},
+        {"start_s": 0.06, "end_s": 0.90, "pitch_midi": 60, "velocity": 84},
+        {"start_s": 0.500, "end_s": 0.650, "pitch_midi": 64, "velocity": 80},
+        {"start_s": 0.667, "end_s": 0.817, "pitch_midi": 65, "velocity": 80},
+        {"start_s": 0.833, "end_s": 0.983, "pitch_midi": 67, "velocity": 80},
+    ]
+    _q, qst = pq.quantize_piano_notes(raw, measures)
+    assert qst["rolled_chords"] == 0 and qst["triplet_beats"] == 0, qst
+
+    ped_notes = [ScoreNote(0, 2, 48, "RH", 80, pedal_slot_off=8)]
+    _sp, sst = split_hands_dp(ped_notes, "C", "major")
+    assert sst["pedal_extended"] >= 1, sst
+
+    bp = SongBlueprint(
+        "iso", "Iso", None, 120.0, 4, 4, "C", "major", measures, [], [], [],
+        [SectionMarker(0, "Chorus")],
+    )
+    score, _ = build_piano_solo_score(bp, [ScoreNote(0, 8, 60, "RH", 80)])
+    with tempfile.TemporaryDirectory() as td:
+        xp = Path(td) / "iso.musicxml"
+        mp = Path(td) / "iso.mid"
+        export_musicxml_and_midi(score, xp, mp)
+        assert "<dynamics" not in xp.read_text(encoding="utf-8")
+    return "default-arg isolation verified (6/4, 0 rolled, 0 triplet, pedal_bridge on, no dynamics)"
+
+
+def test_track_a_end_to_end_route_b() -> str:
+    from pianosheet.track_a import TRACK_A_ALGO_VERSION, build_track_a_from_notes
+
+    assert TRACK_A_ALGO_VERSION == 2
+    measures = [
+        MeasureInfo(i, i * 2.0, (i + 1) * 2.0, i * 16, (i + 1) * 16, 0, 0, 4, 4, "")
+        for i in range(4)
+    ]
+    bp = SongBlueprint("rb-e2e", "Route B E2E", None, 120.0, 4, 4, "C", "major", measures, [], [], [], [])
+    raw_notes = [
+        # Rolled chord on beat 0 bar 0 (quiet bar for velocity spread)
+        {"start_s": 0.00, "end_s": 0.80, "pitch_midi": 48, "velocity": 44},
+        {"start_s": 0.03, "end_s": 0.80, "pitch_midi": 55, "velocity": 46},
+        {"start_s": 0.06, "end_s": 0.80, "pitch_midi": 60, "velocity": 48},
+        # Triplet on beat 2 bar 0
+        {"start_s": 1.000, "end_s": 1.150, "pitch_midi": 64, "velocity": 46},
+        {"start_s": 1.167, "end_s": 1.317, "pitch_midi": 65, "velocity": 46},
+        {"start_s": 1.333, "end_s": 1.483, "pitch_midi": 67, "velocity": 48},
+        # Loud strong notes bars 1..3
+        {"start_s": 2.0, "end_s": 2.9, "pitch_midi": 48, "velocity": 95},
+        {"start_s": 2.0, "end_s": 2.9, "pitch_midi": 60, "velocity": 98},
+        {"start_s": 3.0, "end_s": 3.9, "pitch_midi": 45, "velocity": 92},
+        {"start_s": 3.0, "end_s": 3.9, "pitch_midi": 64, "velocity": 96},
+        {"start_s": 4.0, "end_s": 4.9, "pitch_midi": 41, "velocity": 94},
+        {"start_s": 4.0, "end_s": 4.9, "pitch_midi": 65, "velocity": 97},
+        {"start_s": 6.0, "end_s": 7.0, "pitch_midi": 43, "velocity": 95},
+        {"start_s": 6.0, "end_s": 7.0, "pitch_midi": 67, "velocity": 99},
+        # Weak off-grid chromatic ghost notes (should be dropped)
+        {"start_s": 0.63, "end_s": 0.67, "pitch_midi": 49, "velocity": 12},
+        {"start_s": 2.61, "end_s": 2.65, "pitch_midi": 54, "velocity": 14},
+        {"start_s": 4.62, "end_s": 4.66, "pitch_midi": 58, "velocity": 13},
+    ]
+    tk_stats = {"raw_notes": len(raw_notes), "kept_notes": len(raw_notes), "pedal_intervals": [[0.0, 1.5], [1.6, 3.0]]}
+    with tempfile.TemporaryDirectory() as td:
+        rep = build_track_a_from_notes(
+            bp=bp,
+            raw_notes=raw_notes,
+            out_dir=Path(td),
+            sep_info={"mode": "piano", "model": "mock", "rms_ratio": 0.5, "warnings": []},
+            transkun_stats=tk_stats,
+            grid_source="mock",
+            no_pdf=True,
+            no_wav=True,
+        )
+    assert rep["algo_version"] == 2, rep.get("algo_version")
+    assert rep["violations"] == [], rep["violations"]
+    assert rep["roundtrip"]["piano"]["ok"] is True, rep["roundtrip"]["piano"]
+    assert rep["xml_integrity"]["ok"] is True, rep["xml_integrity"]
+    assert rep["hand_split"]["pedal_extended"] == 0, rep["hand_split"]
+    assert 0 < rep["denoise"]["dropped_total"] < rep["denoise"]["input_notes"] // 2, rep["denoise"]
+    assert len(rep["pedal_events"]) >= 2, rep["pedal_events"]
+    return f"e2e v2 OK (dropped={rep['denoise']['dropped_total']}, ped={len(rep['pedal_events'])}, arp={rep['quantize']['rolled_chords']}, trip={rep['quantize']['triplet_beats']})"
+
+
+def test_track_a_micro_pedal_fallback_to_bridge() -> str:
+    from pianosheet.track_a import build_track_a_from_notes
+
+    measures = [MeasureInfo(0, 0.0, 2.0, 0, 16, 0, 0, 4, 4, "")]
+    bp = SongBlueprint("rb-mped", "Micro Pedal", None, 120.0, 4, 4, "C", "major", measures, [], [], [], [])
+    raw_notes = [
+        {"start_s": 0.0, "end_s": 0.25, "pitch_midi": 48, "velocity": 80, "pedal_end_s": 1.0},
+        {"start_s": 1.0, "end_s": 1.50, "pitch_midi": 60, "velocity": 82, "pedal_end_s": 1.5},
+    ]
+    # Micro pedal (<0.5 beats) gets filtered out -> pedal_events==[] -> falls back to note bridge
+    tk_stats = {"raw_notes": 2, "kept_notes": 2, "pedal_intervals": [[0.0, 0.08]]}
+    with tempfile.TemporaryDirectory() as td:
+        rep = build_track_a_from_notes(
+            bp=bp,
+            raw_notes=raw_notes,
+            out_dir=Path(td),
+            sep_info={"mode": "none", "model": "none", "rms_ratio": 1.0, "warnings": []},
+            transkun_stats=tk_stats,
+            grid_source="mock",
+            no_pdf=True,
+            no_wav=True,
+        )
+    assert rep["pedal_events"] == [], rep["pedal_events"]
+    assert rep["xml_integrity"]["n_pedal"] == 0, rep["xml_integrity"]
+    assert rep["hand_split"]["pedal_extended"] >= 1, rep["hand_split"]
+    assert rep["roundtrip"]["piano"]["ok"] is True, rep["roundtrip"]["piano"]
+    return "micro-pedal filtered -> clean fallback to note pedal_bridge"
+
+
 def _all_tests() -> list[tuple[str, Callable[[], str]]]:
     return [
         ("score_note_exact_fraction_fields", test_score_note_exact_fraction_fields),
@@ -589,6 +716,9 @@ def _all_tests() -> list[tuple[str, Callable[[], str]]]:
         ("engrave_pedal_cursor_staff2_midi_and_zero_warnings", test_engrave_pedal_cursor_staff2_midi_and_zero_warnings),
         ("engrave_section_and_velocity_dynamics", test_engrave_section_and_velocity_dynamics),
         ("verify_roundtrip_staff_onset_and_multi_tempo", test_verify_roundtrip_staff_onset_and_multi_tempo),
+        ("route_a_default_arg_isolation", test_route_a_default_arg_isolation),
+        ("track_a_end_to_end_route_b", test_track_a_end_to_end_route_b),
+        ("track_a_micro_pedal_fallback_to_bridge", test_track_a_micro_pedal_fallback_to_bridge),
     ]
 
 

@@ -625,7 +625,7 @@ def _part_staff_tag(part, part_idx: int) -> str:
     if "vocal" in name or "melody" in name:
         return "Vocal"
     abbr = (getattr(part, "partAbbreviation", "") or "").lower()
-    if "vocal" in abbr or "melody" in abbr or "voc" in abbr:
+    if "vocal" in abbr or "melody" in abbr or "voc" in abbr or abbr.startswith("mel"):
         return "Vocal"
 
     # PartStaff objects retain their staff number in id after a MusicXML parse.

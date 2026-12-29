@@ -22,10 +22,24 @@ from pianosheet.engrave import (
     export_musicxml_and_midi,
     verify_roundtrip,
 )
+from pianosheet.engrave_markup import (
+    derive_velocity_dynamics,
+    inject_pedal_cc64_midi,
+    inject_pedal_directions_xml,
+    normalize_pedal_events,
+    verify_route_b_xml_integrity,
+)
 from pianosheet.hand_split import split_hands_dp
-from pianosheet.piano_quantize import build_measures_for_track_a, quantize_piano_notes
+from pianosheet.piano_denoise import denoise_piano_notes
+from pianosheet.piano_quantize import (
+    build_measures_for_track_a,
+    estimate_key_from_notes,
+    quantize_piano_notes,
+)
 from pianosheet.piano_sep import separate_piano
 from pianosheet.transkun_adapter import load_transkun_notes, run_transkun
+
+TRACK_A_ALGO_VERSION = 2
 
 DEFAULT_BENCHMARKS: list[dict] = [
     {
@@ -73,10 +87,11 @@ def _render_proofread(report: dict) -> str:
     qt = report["quantize"]
     sp = report["hand_split"]
     lines = [
-        f"# proofread.md — {report['title']} (Track A v2)",
+        f"# proofread.md — {report['title']} (Track A algo v{report['algo_version']})",
         "",
         "## 1. Summary",
         f"- song_id: `{report['song_id']}`",
+        f"- algo_version: `{report['algo_version']}`",
         f"- grid_source: `{report['grid_source']}`",
         f"- key: `{report['key']}`"
         + (f" (K-S margin {report['key_margin']})" if report.get("key_margin") is not None else ""),
@@ -86,15 +101,20 @@ def _render_proofread(report: dict) -> str:
     for w in sep.get("warnings", []):
         lines.append(f"  - WARNING: {w}")
     lines.extend([
+        f"- denoise: `{report['denoise']}`",
         f"- transkun: raw=`{tk.get('raw_notes')}`, kept=`{tk.get('kept_notes')}` "
         f"(dropped vel={tk.get('dropped_velocity')}, dur={tk.get('dropped_duration')}, rng={tk.get('dropped_range')}); "
         f"pedal CC64 events=`{tk.get('n_pedal_events')}`, down_ratio=`{tk.get('pedal_down_ratio')}`",
         f"- quantize: in=`{qt.get('input_notes')}`, out=`{qt.get('output_notes')}`, "
-        f"deduped=`{qt.get('deduped')}`, dropped_poly=`{qt.get('dropped_polyphony')}`, truncated=`{qt.get('truncated_same_pitch')}`",
+        f"deduped=`{qt.get('deduped')}`, dropped_poly=`{qt.get('dropped_polyphony')}`, "
+        f"truncated=`{qt.get('truncated_same_pitch')}`, rolled_chords=`{qt.get('rolled_chords')}`, "
+        f"triplet_beats=`{qt.get('triplet_beats')}`",
         f"- hand_split: LH=`{sp.get('lh_notes')}`, RH=`{sp.get('rh_notes')}`, "
         f"dropped_guard=`{sp.get('dropped_guard')}`, trimmed_cross=`{sp.get('trimmed_cross')}`, "
         f"pedal_ext=`{sp.get('pedal_extended', 0)}`, v2_notes=`{sp.get('voice2_notes', 0)}`, "
         f"barline_cap=`{sp.get('barline_capped', 0)}`",
+        f"- pedal_events: `{len(report['pedal_events'])}`",
+        f"- dynamics_events: `{len(report['dynamics_events'])}`",
         "",
         "## 2. Quality Gates",
         f"- playability_violations: **{len(report['violations'])}**",
@@ -106,6 +126,7 @@ def _render_proofread(report: dict) -> str:
         f"- piano round-trip: `{'PASS' if rt['ok'] else 'FAIL'}` "
         f"(xml {rt['musicxml']['n_got']}/{rt['musicxml']['n_want']}, "
         f"midi {rt['midi']['n_got']}/{rt['midi']['n_want']})",
+        f"- XML integrity: `{'PASS' if report['xml_integrity']['ok'] else 'FAIL'}`",
         "",
         "## 3. PDF & Audible WAV Audit",
     ])
@@ -143,20 +164,71 @@ def build_track_a_from_notes(
     no_pdf: bool = False,
     no_wav: bool = False,
 ) -> dict:
-    """Quantize, DP hand-split, engrave 2-staff Grand Staff, and run PDF + WAV audit."""
+    """Denoize, quantize, DP hand-split, engrave, and audit the Grand Staff output."""
     song_out = out_dir / bp.song_id
     song_out.mkdir(parents=True, exist_ok=True)
 
-    q_notes, quant_stats = quantize_piano_notes(raw_notes, bp.measures)
-    hand_notes, split_stats = split_hands_dp(q_notes, bp.key_tonic, bp.key_mode, measures=bp.measures)
-    violations = check_playability(hand_notes, max_lh_notes=5)
+    denoised_notes, denoise_stats = denoise_piano_notes(
+        raw_notes,
+        bp.measures,
+        bp.key_tonic,
+        bp.key_mode,
+        chords=bp.chords,
+        sep_mode=sep_info.get("mode", "piano"),
+    )
+    if (
+        grid_source != "sheetsage2"
+        and denoise_stats["dropped_total"] > 0
+        and denoised_notes
+    ):
+        tonic, mode, new_margin = estimate_key_from_notes(denoised_notes)
+        bp.key_tonic = tonic
+        bp.key_mode = mode
+        key_margin = new_margin
 
-    score, logical = build_piano_solo_score(bp, hand_notes)
+    q_notes, quant_stats = quantize_piano_notes(
+        denoised_notes,
+        bp.measures,
+        enable_rolled_chords=True,
+        enable_local_triplets=True,
+    )
+    pedal_events = normalize_pedal_events(
+        transkun_stats.get("pedal_intervals", []), bp.measures
+    )
+    hand_notes, split_stats = split_hands_dp(
+        q_notes,
+        bp.key_tonic,
+        bp.key_mode,
+        measures=bp.measures,
+        enable_sustained_memory=True,
+        enable_pedal_bridge=(len(pedal_events) == 0),
+    )
+    violations = check_playability(hand_notes, max_lh_notes=5)
+    vel_dyns = None if bp.sections else derive_velocity_dynamics(hand_notes, bp.measures)
+
+    score, logical = build_piano_solo_score(
+        bp,
+        hand_notes,
+        emit_section_dynamics=bool(bp.sections),
+        velocity_dynamics=vel_dyns,
+    )
     xml_path = song_out / f"{bp.song_id}.piano.musicxml"
     mid_path = song_out / f"{bp.song_id}.piano.mid"
     pdf_path = song_out / f"{bp.song_id}.piano.pdf"
     export_musicxml_and_midi(score, xml_path, mid_path)
-    rt = verify_roundtrip(xml_path, mid_path, logical, bp.bpm)
+
+    if pedal_events:
+        inject_pedal_directions_xml(xml_path, pedal_events)
+        inject_pedal_cc64_midi(mid_path, pedal_events, bp.measures)
+
+    rt = verify_roundtrip(xml_path, mid_path, logical, bp.bpm, measures=bp.measures)
+    xml_integrity = verify_route_b_xml_integrity(
+        xml_path,
+        expect_pedal=bool(pedal_events),
+        expect_dynamics=bool(bp.sections or vel_dyns),
+        expect_tuplet=(quant_stats.get("triplet_beats", 0) > 0),
+        expect_arpeggiate=any(n.arpeggiate for n in hand_notes),
+    )
 
     outputs: dict[str, dict] = {}
     outputs["piano_pdf"] = {"skipped": "--no-pdf"} if no_pdf else render_pdf(xml_path, pdf_path)
@@ -184,6 +256,7 @@ def build_track_a_from_notes(
         "song_id": bp.song_id,
         "title": bp.title,
         "audio_path": str(bp.audio_path) if bp.audio_path else None,
+        "algo_version": TRACK_A_ALGO_VERSION,
         "grid_source": grid_source,
         "key": f"{bp.key_tonic} {bp.key_mode}",
         "key_margin": key_margin,
@@ -193,8 +266,12 @@ def build_track_a_from_notes(
         "n_measures": len(bp.measures),
         "separation": sep_info,
         "transkun": transkun_stats,
+        "denoise": denoise_stats,
         "quantize": quant_stats,
         "hand_split": split_stats,
+        "pedal_events": pedal_events,
+        "dynamics_events": vel_dyns if vel_dyns is not None else [],
+        "xml_integrity": xml_integrity,
         "violations": violations,
         "roundtrip": {"piano": rt},
         "outputs": outputs,
@@ -219,7 +296,7 @@ def process_song(
     ss2_dir: Path | None,
     stage0_json: Path | None,
     out_dir: Path,
-    min_velocity: int,
+    min_velocity: int | None,
     device: str,
     no_pdf: bool,
     no_wav: bool,
@@ -231,7 +308,11 @@ def process_song(
     sep_info = separate_piano(audio_path, song_out, sep_mode=sep_mode, force=force)
     raw_mid = song_out / "raw_transkun.mid"
     run_transkun(Path(sep_info["piano_path"]), raw_mid, device=device, force=force)
-    raw_notes, tk_stats = load_transkun_notes(raw_mid, min_velocity=min_velocity)
+    eff_min_vel = 8 if min_velocity is None else min_velocity
+    eff_min_dur = 0.025 if min_velocity is None else 0.045
+    raw_notes, tk_stats = load_transkun_notes(
+        raw_mid, min_velocity=eff_min_vel, min_dur_s=eff_min_dur
+    )
 
     measures, bpm, m_num, m_den, tonic, mode, key_margin, sections, chords, grid_source = (
         build_measures_for_track_a(
@@ -240,6 +321,7 @@ def process_song(
             raw_notes=raw_notes,
             ss2_dir=ss2_dir,
             stage0_json=stage0_json,
+            enable_compound_6_8=True,
         )
     )
     bp = SongBlueprint(
@@ -288,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ss2-dir", type=Path, default=None)
     parser.add_argument("--stage0-json", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "results" / "v2-track-a")
-    parser.add_argument("--min-velocity", type=int, default=20)
+    parser.add_argument("--min-velocity", type=int, default=None)
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--no-pdf", action="store_true")
     parser.add_argument("--no-wav", action="store_true")
@@ -350,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
             ok = (
                 len(rep["violations"]) == 0
                 and rep["roundtrip"]["piano"]["ok"]
+                and rep["xml_integrity"]["ok"]
                 and all(_status_ok(v) for v in rep["outputs"].values())
             )
             print(

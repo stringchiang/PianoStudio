@@ -1517,6 +1517,9 @@
     if (!canSplit && handPracticeMode !== "both") {
       stopPianoSampler(false);
       handPracticeMode = "both";
+      if (waitEngine || followEval) {
+        rebuildMidiPracticeEngines({ preserveSec: waitEngine ? waitEngine.getCurrentTime() : 0 });
+      }
     }
     const disabledTip = "此樂譜無明確左右手雙譜表分軌，僅支援雙手播放";
     practiceHandGroup?.querySelectorAll("button[data-hand]").forEach((btn) => {
@@ -1575,13 +1578,14 @@
     }
 
     if (transportSource === "stems" && nextMode !== "both") {
-      const wasPlaying = stemPlaying;
+      const wasPlaying = stemPlaying || waitPlaying;
       const curAudioSec = getStemCurrentTime();
       const wn = timeToWholeNotes(curAudioSec, "compare");
       const bpm = currentSyncMap?.bpm || 120;
       const targetPianoSec = window.PianoSampler?.wnToPianoSec
         ? window.PianoSampler.wnToPianoSec(wn, bpm)
         : Math.max(0, wn * (240 / bpm));
+      if (waitPlaying) stopMidiWait(false);
       stopStemNodes(false);
       stopRaf();
       transportSource = "piano";
@@ -1733,7 +1737,18 @@
   let waitPlaying = false;
   let waitEngine = null;
   let followEval = null;
+  let midiEngineConfigKey = "";
   let waitStartCtxTime = 0;
+
+  function getMidiEngineConfigKey() {
+    return `${currentXmlKey}|${handPracticeMode}|${canUseSingleHandSplit() ? 1 : 0}|${getActiveBpm()}`;
+  }
+
+  function ensureMidiPracticeEnginesSynced(preserveSec = null) {
+    if (!waitEngine || !followEval || midiEngineConfigKey !== getMidiEngineConfigKey()) {
+      rebuildMidiPracticeEngines({ preserveSec });
+    }
+  }
   let lastWaitTickMs = 0;
   let lastAccompTriggerCtxTime = null;
   let midiManager = null;
@@ -1881,12 +1896,14 @@
     if (!window.PianoMidiPractice) {
       waitEngine = null;
       followEval = null;
+      midiEngineConfigKey = "";
       return;
     }
     const notes = pianoRoll?.getNotes?.() || [];
     if (!notes.length) {
       waitEngine = null;
       followEval = null;
+      midiEngineConfigKey = "";
       syncMidiOverlayToRoll([]);
       updateMidiStatsUi();
       return;
@@ -1905,6 +1922,7 @@
       handPracticeMode,
       canSplitHands: canSplit,
     });
+    midiEngineConfigKey = getMidiEngineConfigKey();
     if (typeof preserveSec === "number" && Number.isFinite(preserveSec) && preserveSec > 0) {
       waitEngine.seekToSec(preserveSec);
       followEval.reset(preserveSec);
@@ -1927,7 +1945,7 @@
     }
     midiPracticeMode = nextMode;
     if (nextMode === "wait") {
-      if (!waitEngine) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      ensureMidiPracticeEnginesSynced(0);
       const st = getActivePlaybackState();
       const targetSec = getUnifiedScoreSec(st);
       if (waitEngine && targetSec !== null) {
@@ -1937,7 +1955,7 @@
         pauseActiveTransport();
       }
     } else if (nextMode === "follow") {
-      if (!followEval) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      ensureMidiPracticeEnginesSynced(0);
       const scoreSec = getUnifiedScoreSec(getActivePlaybackState());
       if (followEval && scoreSec !== null) {
         followEval.reset(scoreSec);
@@ -2147,7 +2165,7 @@
     if (!song) return false;
     const reqGen = expectedGen !== null ? expectedGen : ++playRequestGen;
     if (midiPracticeMode === "wait") {
-      if (!waitEngine) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      ensureMidiPracticeEnginesSynced(waitEngine ? waitEngine.getCurrentTime() : 0);
       const hasNotes = Boolean(waitEngine && (pianoRoll?.getNotes?.()?.length || 0) > 0);
       if (!hasNotes) return false;
       if (handPracticeMode === "both" || !canUseSingleHandSplit()) {
@@ -2653,7 +2671,7 @@
     if (!song) return;
 
     if (midiPracticeMode === "wait") {
-      if (!waitEngine) rebuildMidiPracticeEngines({ preserveSec: 0 });
+      ensureMidiPracticeEnginesSynced(waitEngine ? waitEngine.getCurrentTime() : 0);
       if (!waitEngine) return;
       if (transportSource === "stems") {
         const curAudioSec = getStemCurrentTime();
@@ -3040,6 +3058,7 @@
           stopPianoSampler(false);
           handPracticeMode = "both";
           syncHandPracticeUi();
+          rebuildMidiPracticeEngines({ preserveSec: curPianoSec });
         } else if (switchingFromPiano) {
           stopPianoSampler(false);
           stopPianoWa(false);
@@ -3118,6 +3137,7 @@
     if (handPracticeMode !== "both") {
       handPracticeMode = "both";
       syncHandPracticeUi();
+      rebuildMidiPracticeEngines({ preserveSec: audioPiano.currentTime || 0 });
     }
     if (!audioCompare.paused) audioCompare.pause();
     activeAudioMode = "piano";
@@ -3446,6 +3466,7 @@
     currentSyncMap = null;
     waitEngine = null;
     followEval = null;
+    midiEngineConfigKey = "";
     syncMidiOverlayToRoll([]);
     updateMidiStatsUi();
     practiceCtrl?.onScoreReset?.();
@@ -4089,18 +4110,18 @@
     const pills = [
       `<span class="pill">Key: ${escapeHtml(info.key)}</span>`,
       `<span class="pill">${escapeHtml(info.meter)} · ♩=${escapeHtml(info.bpm)}</span>`,
-      `<span class="pill ${info.violations_count === 0 ? "pill-ok" : "pill-err"}">Violations: ${info.violations_count}</span>`,
+      `<span class="pill ${Number(info.violations_count) === 0 ? "pill-ok" : "pill-err"}">Violations: ${escapeHtml(info.violations_count)}</span>`,
       `<span class="pill ${info.roundtrip_ok ? "pill-ok" : "pill-err"}">Round-trip: ${info.roundtrip_ok ? "PASS" : "FAIL"}</span>`,
     ];
     if (useVariant) {
-      pills.push(`<span class="pill">${info.notes_lh} LH / ${info.notes_rh} RH</span>`);
+      pills.push(`<span class="pill">${escapeHtml(info.notes_lh)} LH / ${escapeHtml(info.notes_rh)} RH</span>`);
       pills.push(`<span class="pill">${info.fingering ? "指法: ON" : "指法: OFF"}</span>`);
     } else if (isA && info.rms_ratio != null) {
-      pills.push(`<span class="pill">鋼琴軌 RMS 比: ${info.rms_ratio}</span>`);
-      pills.push(`<span class="pill">${info.notes_lh} LH / ${info.notes_rh} RH</span>`);
+      pills.push(`<span class="pill">鋼琴軌 RMS 比: ${escapeHtml(info.rms_ratio)}</span>`);
+      pills.push(`<span class="pill">${escapeHtml(info.notes_lh)} LH / ${escapeHtml(info.notes_rh)} RH</span>`);
     } else if (!isA) {
-      pills.push(`<span class="pill">八度調整: ${info.vocal_octave_shift >= 0 ? "+" : ""}${info.vocal_octave_shift}</span>`);
-      pills.push(`<span class="pill">轉位和弦: ${info.n_slash_chords}</span>`);
+      pills.push(`<span class="pill">八度調整: ${Number(info.vocal_octave_shift) >= 0 ? "+" : ""}${escapeHtml(info.vocal_octave_shift)}</span>`);
+      pills.push(`<span class="pill">轉位和弦: ${escapeHtml(info.n_slash_chords)}</span>`);
     }
     metaPills.innerHTML = pills.join("");
 

@@ -1,11 +1,15 @@
 # PianoSheet 專案狀態(Session 交接記錄)
 
-> 最後更新:2026-12-29(**Route A 獨奏編曲引擎(`2cfc1eb`)＋Route B Track A 轉錄/雕刻升級(`2e8c7a1`)＋Route B 接入 `simplify.py`(`8f460af`)全數完成並合併至 `main`:`SOLO_ALGO_VERSION = 3`、`ACCOMP_ALGO_VERSION = 2`、`TRACK_A_ALGO_VERSION = 2`、8/8 套自測全過、實曲驗證零違規零 fallback**)
+> 最後更新:2026-12-31(**USB-MIDI Wait/Follow 單手狀態同步加固(`app.js`)完成並驗證;Route A 獨奏編曲引擎(`2cfc1eb`)＋Route B Track A 轉錄/雕刻升級(`2e8c7a1`)＋Route B 接入 `simplify.py`(`8f460af`)已合併至 `main`**)
 > 專案目標、驗收記錄、路線图見 [README](../README.md)(權威文件);本檔只記「接手一個新 session 需要知道的事」。
 
 ## 現位置
 
-- **Git 狀態(2026-12-29)**:已初始化並推至 `origin/main`。`main` 已合併 Route A(`2cfc1eb`)、Route B(`2e8c7a1`)與 Route B → `simplify.py` 整合(`8f460af`)。
+- **Git 狀態(2026-12-31)**:已推至 `origin/main`。`main` 已合併 Route A(`2cfc1eb`)、Route B(`2e8c7a1`)、Route B → `simplify.py` 整合(`8f460af`),並補上 `app.js` USB-MIDI Wait/Follow 單手狀態同步加固。
+- **USB-MIDI Wait/Follow 單手狀態同步加固(2026-12-31)**:
+  - 已排查 iPad PWA 回報「Wait Mode + 只聽左/右手仍需按雙手」:實測 `G-DRAGON_-_Untitled_9kaCAbIXuyg.pianosheet.zip` 內全部鋼琴譜皆為標準雙譜表(`canSplitHands === true`),且 `midi_practice.js` 的 `buildPracticeSteps` / `createWaitEngine` 單手過濾邏輯正常。
+  - 補上 `pianosheet/ui_static/app.js` 狀態同步缺口:新增 `midiEngineConfigKey` + `getMidiEngineConfigKey()` + `ensureMidiPracticeEnginesSynced()`(涵蓋 `currentXmlKey` / `handPracticeMode` / `canUseSingleHandSplit()` / `getActiveBpm()`),於 `setMidiPracticeMode`、`prepareActiveTransportForCountIn`、`playActiveTransport` 確保引擎設定一致;在 `syncHandPracticeUi`、`stemPresets` 點擊與 `audioPiano` `play` 事件強制退回 `"both"` 時補呼叫 `rebuildMidiPracticeEngines()`;在 `setHandPracticeMode` 的 `stems` 分支納入 `waitPlaying` 並先呼叫 `stopMidiWait(false)`。
+  - 驗證:`node --check pianosheet\ui_static\app.js` 通過、`test_midi_practice.js` PASS、`selftest_ui` 25/25 PASS。待重新建置/更新 iPad PWA 後實機複測(若仍復現,需確認黃點亮燈手別、版本/按鈕狀態與有無伴奏聲)。
 - **Route A + Route B 最新狀態(2026-12-29)**:
   - **Route A 獨奏鋼琴編曲引擎(`2cfc1eb`)**:零新模型雙軌融合(Track A + Track B)+ 多層規則式獨奏編曲(`solo_standard`、`solo_concert`),修復所有 `solo_*` 前奏/間奏空白小節、快取版本控制、Fail-Closed staging 原子發布、錨點鎖定歌詞注入、`score_assets.py` 統一歌詞 PDF 快取指紋、`song_pack.py` 預熱驗證與雙軌 `variant_solo` Web UI 路由。新增 `pianosheet/solo_features.py`、`solo_arrange.py`、`solo_metrics.py`、`selftest_solo.py`(13/13 PASS)。5 首實曲 11 個 variant 零 fallback、4 項 Hard Gates 全過。
   - **Route B Track A 轉錄與雕刻升級(`2e8c7a1`)**:新增 `pianosheet/piano_denoise.py`(諧波+節拍感知 Ghost-Note Denoiser、主旋律/經過音豁免;合成 GT `P=1.00 / R=1.00 / FDR=0.000`)、`pianosheet/engrave_markup.py`(踏板正規化、力度推導、單一 `<part>` `<staff>2</staff>` `<pedal>` XML 游標注入、CC64 MIDI 注入、`verify_route_b_xml_integrity`),升級 `common.py`(`ScoreNote` 精確 `Fraction` 屬性與滾奏/三連音欄位)、`arrange.py`(`check_playability` 精確 `Fraction` 區間)、`piano_quantize.py`(多線索 `6/8`、速度正規化滾奏折疊、拍內局部三連音與跨拍保護)、`hand_split.py`(exact-`Fraction` Bounded-Beam Search 持續音記憶、滾奏同聲部與單音清除、三連音凍結)、`engrave.py`(全程 `Fraction` 雕刻、`<arpeggiate>`、`<dynamics>`、staff-aware 多速度 `verify_roundtrip`)、`track_a.py`(`TRACK_A_ALGO_VERSION = 2`、`--min-velocity` 預設 `None`)、`selftest_route_b.py`。5/5 首實曲 Track A 基準全部 `viol=0, rt=True, xml_ok=True, warns=0`(`trimmed_cross`: Adele 26→0、G-Dragon 8→0、Good_Without 2→0、Taeyang 12→0)。

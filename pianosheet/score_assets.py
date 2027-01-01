@@ -15,7 +15,15 @@ TRACK_DIR_MAP = {"track-a": "v2-track-a", "track-b": "v2-track-b"}
 
 
 def _is_valid_segment(seg: str) -> bool:
-    return bool(seg) and not seg.startswith(".") and "\x00" not in seg and "/" not in seg and "\\" not in seg and ".." not in seg
+    if not isinstance(seg, str):
+        return False
+    from pianosheet.common import PianoSheetError, validate_song_id
+
+    try:
+        validate_song_id(seg)
+    except PianoSheetError:
+        return False
+    return True
 
 
 def _safe_result_path(track_key: str, song_id: str, filename: str, results_root: Path) -> Path | None:
@@ -442,6 +450,11 @@ def rename_song_metadata(
         "a": results_root / TRACK_DIR_MAP["track-a"] / song_id,
         "b": results_root / TRACK_DIR_MAP["track-b"] / song_id,
     }
+    rr_resolved = results_root.resolve()
+    variants_root = results_root / "v2-variants" / song_id
+    for check_dir in (track_dirs["a"], track_dirs["b"], variants_root):
+        if not check_dir.resolve().is_relative_to(rr_resolved):
+            raise ValueError("Invalid song_id")
     report_paths = {key: directory / "report.json" for key, directory in track_dirs.items()}
     if not any(path.is_file() for path in report_paths.values()):
         raise FileNotFoundError(f"Song not found: {song_id}")
@@ -466,7 +479,7 @@ def rename_song_metadata(
         for musicxml_path in report_path.parent.glob("*.musicxml"):
             prepared_xmls.append((musicxml_path, clean))
 
-    variants_root = results_root / "v2-variants" / song_id
+    # variants_root already validated above
     if variants_root.is_dir():
         for vdir in variants_root.iterdir():
             if not vdir.is_dir():

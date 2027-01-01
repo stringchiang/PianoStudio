@@ -233,7 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stem_counts: dict[str, int] = {}
     for ap in args.audio:
-        stem_counts[ap.stem] = stem_counts.get(ap.stem, 0) + 1
+        stem_key = ap.stem.lower() if sys.platform == "win32" else ap.stem
+        stem_counts[stem_key] = stem_counts.get(stem_key, 0) + 1
     seen_stems: dict[str, int] = {}
     for audio_path in args.audio:
         result = analyze_one(audio_path, btc, file2beats)
@@ -242,9 +243,10 @@ def main(argv: list[str] | None = None) -> int:
             "beat_this_checkpoint": args.checkpoint,
             "device": device,
         }
-        if stem_counts.get(audio_path.stem, 0) > 1:
-            idx = seen_stems.get(audio_path.stem, 0) + 1
-            seen_stems[audio_path.stem] = idx
+        stem_key = audio_path.stem.lower() if sys.platform == "win32" else audio_path.stem
+        if stem_counts.get(stem_key, 0) > 1:
+            idx = seen_stems.get(stem_key, 0) + 1
+            seen_stems[stem_key] = idx
             out_name = f"{audio_path.parent.name}__{audio_path.stem}_{idx}.json"
         else:
             out_name = f"{audio_path.stem}.json"

@@ -1518,7 +1518,10 @@
       if (expectedToken !== bridge.getCurrentRenderToken()) return;
       const parsedMeta = parseMusicXmlMeta(xmlText || "");
       timeSignatures = parsedMeta.timeSignatures;
-      measureBoxes = extractOsmdMeasureBoxes(bridge.getOsmd(), bridge.getOsmdStageInner());
+      const customBoxes = typeof bridge.getCustomMeasureBoxes === "function" ? bridge.getCustomMeasureBoxes() : null;
+      measureBoxes = Array.isArray(customBoxes)
+        ? customBoxes
+        : extractOsmdMeasureBoxes(bridge.getOsmd(), bridge.getOsmdStageInner());
 
       const bridgeSm = bridge.getSyncMap();
       const hasBridgeSm = Boolean(bridgeSm && Array.isArray(bridgeSm.measures) && bridgeSm.measures.length > 0);
@@ -1560,9 +1563,16 @@
     }
 
     function onLayoutChanged() {
-      const osmdObj = bridge.getOsmd();
       const stageInner = bridge.getOsmdStageInner();
-      if (!osmdObj || !stageInner) return;
+      if (!stageInner) return;
+      const customBoxes = typeof bridge.getCustomMeasureBoxes === "function" ? bridge.getCustomMeasureBoxes() : null;
+      if (Array.isArray(customBoxes)) {
+        measureBoxes = customBoxes;
+        renderAbOverlay();
+        return;
+      }
+      const osmdObj = bridge.getOsmd();
+      if (!osmdObj) return;
       measureBoxes = extractOsmdMeasureBoxes(osmdObj, stageInner);
       renderAbOverlay();
     }

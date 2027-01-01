@@ -1,6 +1,8 @@
 """Piano beat-grid builder, K-S key estimator, and 16th-note quantization (Track A)."""
 from __future__ import annotations
 
+from bisect import bisect_right
+from fractions import Fraction
 import json
 import statistics
 from pathlib import Path
@@ -611,8 +613,13 @@ def quantize_piano_notes(
         notes = _detect_and_quantize_beat_triplets(notes, measures)
 
     max_slot = measures[-1].slot_end
-    bar_slots = max(4, measures[0].total_slots)
-    dur_cap = max(bar_slots, max_dur_bars * bar_slots)
+    measure_starts = [m.slot_start for m in measures]
+
+    def _local_dur_cap(slot_on: int) -> int:
+        m_idx = max(0, min(len(measures) - 1, bisect_right(measure_starts, slot_on) - 1))
+        window = measures[m_idx : m_idx + max(1, max_dur_bars)]
+        local_bar_slots = max(4, max((m.total_slots for m in window), default=4))
+        return max(local_bar_slots, max_dur_bars * local_bar_slots)
 
     # Map to slots and deduplicate identical (slot_on, midi)
     dedup: dict[tuple[int, int], ScoreNote] = {}
@@ -627,6 +634,7 @@ def quantize_piano_notes(
             on = time_to_slot(float(n["start_s"]), measures)
             off = time_to_slot(float(n["end_s"]), measures)
         on = max(0, min(max_slot - 1, on))
+        dur_cap = _local_dur_cap(on)
         off = max(on + 1, min(max_slot, min(on + dur_cap, off)))
         pedal_slot_off: int | None = None
         if n.get("pedal_end_s") is not None and float(n["pedal_end_s"]) > float(n["end_s"]):
@@ -709,18 +717,47 @@ def quantize_piano_notes(
     cleaned: list[ScoreNote] = []
     truncated_cnt = 0
     for _midi, grp in by_pitch.items():
-        grp.sort(key=lambda x: (x.slot_on, x.slot_off))
+        grp.sort(key=lambda x: (x.exact_start_ql, x.exact_end_ql, x.slot_on, x.slot_off))
         for i, nt in enumerate(grp):
             if i + 1 < len(grp):
-                nxt_on = grp[i + 1].slot_on
-                if nt.slot_off > nxt_on:
+                nxt = grp[i + 1]
+                nxt_on = nxt.slot_on
+                if (
+                    nt.tuplet_ratio == (3, 2)
+                    and nt.tuplet_beat_slot is not None
+                    and nt.tuplet_sub_on is not None
+                    and nt.tuplet_sub_dur is not None
+                ):
+                    if nt.exact_end_ql > nxt.exact_start_ql:
+                        beat_ql = Fraction(nt.tuplet_beat_slot, SLOTS_PER_BEAT)
+                        delta_sub = (nxt.exact_start_ql - beat_ql) * 3 - nt.tuplet_sub_on
+                        if delta_sub.denominator == 1 and delta_sub >= 1:
+                            nt.tuplet_sub_dur = int(delta_sub)
+                            nt.slot_off = max(
+                                nt.slot_on + 1,
+                                min(
+                                    nt.slot_off,
+                                    nt.tuplet_beat_slot
+                                    + round((nt.tuplet_sub_on + nt.tuplet_sub_dur) * 4.0 / 3.0),
+                                ),
+                            )
+                        else:
+                            nt.tuplet_beat_slot = None
+                            nt.tuplet_sub_on = None
+                            nt.tuplet_sub_dur = None
+                            nt.tuplet_ratio = None
+                            nt.slot_off = min(nt.slot_off, nxt_on)
+                        truncated_cnt += 1
+                    elif nt.slot_off > nxt_on and nxt.tuplet_beat_slot != nt.tuplet_beat_slot:
+                        nt.slot_off = nxt_on
+                elif nt.slot_off > nxt_on:
                     nt.slot_off = nxt_on
                     truncated_cnt += 1
                 if nt.pedal_slot_off is not None:
                     nt.pedal_slot_off = min(nt.pedal_slot_off, nxt_on)
                     if nt.pedal_slot_off <= nt.slot_off:
                         nt.pedal_slot_off = None
-            if nt.slot_off > nt.slot_on:
+            if nt.exact_end_ql > nt.exact_start_ql and nt.slot_off > nt.slot_on:
                 cleaned.append(nt)
 
     # Truncation must not discard the expressive metadata carried by a note.

@@ -416,18 +416,19 @@ def inject_pedal_cc64_midi(
         pm.write(str(mid_path))
         return 0
 
-    piano = next(
-        (
-            instrument
-            for instrument in pm.instruments
-            if not instrument.is_drum
-            and (
-                "piano" in instrument.name.lower()
-                or "lh" in instrument.name.lower()
-            )
-        ),
-        next((instrument for instrument in pm.instruments if not instrument.is_drum), pm.instruments[0]),
-    )
+    targets = [
+        instrument
+        for instrument in pm.instruments
+        if not instrument.is_drum
+        and (
+            "piano" in instrument.name.lower()
+            or "lh" in instrument.name.lower()
+            or "rh" in instrument.name.lower()
+        )
+    ]
+    if not targets:
+        non_drum = [instrument for instrument in pm.instruments if not instrument.is_drum]
+        targets = non_drum[:1] if non_drum else pm.instruments[:1]
 
     emitted: list[pretty_midi.ControlChange] = []
     for event in pedal_events:
@@ -452,8 +453,12 @@ def inject_pedal_cc64_midi(
         elif kind == "stop":
             emitted.append(pretty_midi.ControlChange(number=64, value=0, time=t))
 
-    piano.control_changes.extend(emitted)
-    piano.control_changes.sort(key=lambda cc: (cc.time, cc.number, cc.value))
+    for target in targets:
+        target.control_changes.extend(
+            pretty_midi.ControlChange(number=cc.number, value=cc.value, time=cc.time)
+            for cc in emitted
+        )
+        target.control_changes.sort(key=lambda cc: (cc.time, cc.number, cc.value))
     pm.write(str(mid_path))
     return len(emitted)
 

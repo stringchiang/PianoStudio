@@ -1,11 +1,21 @@
 # PianoSheet 專案狀態(Session 交接記錄)
 
-> 最後更新:2026-12-31(**USB-MIDI Wait/Follow 單手狀態同步加固(`app.js`)完成並驗證;Route A 獨奏編曲引擎(`2cfc1eb`)＋Route B Track A 轉錄/雕刻升級(`2e8c7a1`)＋Route B 接入 `simplify.py`(`8f460af`)已合併至 `main`**)
+> 最後更新:2027-01-01(**新增互動「數字簡譜 (Jianpu)」渲染引擎與列印、修復中文/日文/英文歌詞在 `.venv` 靜默退回 `"a"` 錯位、UI 瘦身改版與播放接續/單手切換/音量對齊修復＋2026-12-31 程式碼審查修復全數驗證並推至 `origin/main`**)
 > 專案目標、驗收記錄、路線图見 [README](../README.md)(權威文件);本檔只記「接手一個新 session 需要知道的事」。
 
 ## 現位置
 
-- **Git 狀態(2026-12-31)**:已推至 `origin/main`。`main` 已合併 Route A(`2cfc1eb`)、Route B(`2e8c7a1`)、Route B → `simplify.py` 整合(`8f460af`),並補上 `app.js` USB-MIDI Wait/Follow 單手狀態同步加固。
+- **Git 狀態(2027-01-01)**:已推至 `origin/main`（涵蓋 2026-12-31 程式碼審查修復與 2027-01-01 數字簡譜／歌詞對齊／UI 改版與播放體驗修復）。
+- **數字簡譜、歌詞對齊與 UI／播放體驗升級(2027-01-01)**:
+  - **互動數字簡譜 (`pianosheet/ui_static/jianpu_renderer.js`)**：新增零依賴 UMD 簡譜解析與 SVG 渲染引擎（支援 1 行主旋律譜、2 行大括號鋼琴譜含同聲部多音疊排與跨聲部對齊、3 行彈唱總譜），支援首調 (`1=主音`)／固定調 (`1=C`) 切換、高低八度點、按拍分組連續減時線、延音線、連音線、倚音、三連音、和弦、歌詞（含 `ps-lyric-cue-`）、指法、淺／深色原生配色、跟譜游標與瞬間跳轉定位、點小節跳轉／A–B 循環（`practice_tools.js` `getCustomMeasureBoxes`）、以及 `@media print` 列印／存 PDF。已加入 `pianosheet/ui.py` `STATIC_ALLOWED_FILES`，並新增 `tools/pwa_builder/test_jianpu_renderer.js` 與 `selftest_ui` 測試 26。
+  - **歌詞對齊根因修復 (`lyrics_align.py` + `lyrics_worker.py`)**：修復主環境 `.venv` 缺 `pypinyin`/`pykakasi`/`pyphen` 導致中文字全部退回 `align_token="a"`、MMS_FA 段落錯亂的根本問題；改由 `lyrics_align.py` 傳遞 `raw_text`/`source_format`/`bilingual_mode` 至 `.venv-lyrics`，由 `lyrics_worker._retokenize_stanzas_from_request()` 在 `.venv-lyrics` 內以真實拼音／假名／音節重新分詞（並保留 legacy fallback）。實曲《我愛的是愛我的你》重跑 10/10 段落依序對齊（0 unmatched、0 bad_a），新增 `selftest_lyrics` 測試 12（12/12 PASS）。
+  - **UI 命名、瘦身排版與播放體驗修復 (`index.html` / `style.css` / `app.js` / `piano_roll.js` / `piano_sampler.js`)**：
+    - 命名統一：「主旋律簡譜」→「主旋律譜」、「去鋼琴練琴」→「去鋼琴聲」、「唱歌去人聲」→「去人聲」、「合成琴譜」→「合成音色」、「白鍵 (C/Am)」→「自動移調」。
+    - 難度分頁過濾與精簡：`鋼琴譜` 顯示 `入門 / 普通 / 原汁原味`（由淺入深）；`鋼琴獨奏譜` 精簡為 3 階 `入門 / 標準 / 進階`（移除 `solo_beginner` 介面按鈕並自動遷移舊偏好）；`彈唱總譜` 與 `主旋律譜` 隱藏難度列。
+    - 介面瘦身改版：將 `五線譜 / 數字簡譜 / PDF` 移至上排譜別旁、`驗證對照` 收進 `⋯`、低頻顯示設定收進 `⚙ 顯示設定 ▾` 彈窗、未接 USB-MIDI 自動隱藏模式選單、曲庫未勾選時 `QR 傳送到 iPad (0)` 停用。
+    - 播放與跟練修復：①手動切換原曲分軌 ↔ 合成音色與切換難度／調性／譜別時自動保留拍子位置 `wn` 無縫接續播放；②`主旋律譜`＋`合成音色` 改走 `pianoSampler` 只播單行主旋律（不播 3 行伴奏）；③修復快速連切 `雙手 / 只聽左手 / 只聽右手` 的 `audioPiano` 非同步 `pause`/`play`/`AbortError` 競態卡死；④`piano_sampler.js` `masterGain` 由 `0.85` 調為 `0.38` 對齊 `piano.wav` 響度；⑤單手跟練時靜音手按鍵與擊鍵光暈不再變色；⑥五線譜 ↔ 數字簡譜切換改為瞬間定位捲動。
+  - **驗證**：`test_jianpu_renderer.js` / `test_piano_roll.js` / `test_piano_sampler.js` / `test_practice_tools.js` / `test_midi_practice.js` 全過、`selftest_lyrics` 12/12 PASS、`selftest_ui` 26/26 PASS、`build_pwa.py --verify` PASS。
+- **程式碼審查與安全／穩定性修復(2026-12-31)**：完成唯讀審查報告 `Docs/code-review-2026-12-31.md`，並同步修復路徑越界防護、PWA builder 刪除 guard、MIDI round-trip 判定、Track B leadsheet staff 標記、resume 快取驗證、離線曲包 XSS 與 LAN Host header 防護等項目。
 - **USB-MIDI Wait/Follow 單手狀態同步加固(2026-12-31)**:
   - 已排查 iPad PWA 回報「Wait Mode + 只聽左/右手仍需按雙手」:實測 `G-DRAGON_-_Untitled_9kaCAbIXuyg.pianosheet.zip` 內全部鋼琴譜皆為標準雙譜表(`canSplitHands === true`),且 `midi_practice.js` 的 `buildPracticeSteps` / `createWaitEngine` 單手過濾邏輯正常。
   - 補上 `pianosheet/ui_static/app.js` 狀態同步缺口:新增 `midiEngineConfigKey` + `getMidiEngineConfigKey()` + `ensureMidiPracticeEnginesSynced()`(涵蓋 `currentXmlKey` / `handPracticeMode` / `canUseSingleHandSplit()` / `getActiveBpm()`),於 `setMidiPracticeMode`、`prepareActiveTransportForCountIn`、`playActiveTransport` 確保引擎設定一致;在 `syncHandPracticeUi`、`stemPresets` 點擊與 `audioPiano` `play` 事件強制退回 `"both"` 時補呼叫 `rebuildMidiPracticeEngines()`;在 `setHandPracticeMode` 的 `stems` 分支納入 `waitPlaying` 並先呼叫 `stopMidiWait(false)`。

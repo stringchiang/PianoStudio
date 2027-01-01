@@ -2015,6 +2015,8 @@ def _test_25_solo_standard_concert_ui_wiring() -> str:
         try:
             c = Client(app, Response)
             html = c.get("/").data.decode("utf-8")
+            assert 'data-profile="solo_novice"' in html, "missing solo_novice pill"
+            assert 'data-profile="solo_beginner"' not in html, "solo_beginner should be hidden from 3-tier solo UI"
             assert 'data-profile="solo_standard"' in html, "missing solo_standard pill"
             assert 'data-profile="solo_concert"' in html, "missing solo_concert pill"
             assert 'id="lan-opt-solo-standard"' in html, "missing LAN solo_standard checkbox"
@@ -2023,6 +2025,7 @@ def _test_25_solo_standard_concert_ui_wiring() -> str:
             app_js = c.get("/static/app.js").data.decode("utf-8")
             assert "function isSoloProfile(" in app_js, "missing isSoloProfile helper"
             assert '"solo_standard"' in app_js and '"solo_concert"' in app_js
+            assert "hiddenForView" in app_js, "missing per-view difficulty pill filtering"
             assert "鋼琴獨奏譜" in app_js, "missing dual-track variant_solo tab label"
 
             lyr_js = c.get("/static/lyrics_ui.js").data.decode("utf-8")
@@ -2034,6 +2037,48 @@ def _test_25_solo_standard_concert_ui_wiring() -> str:
             if hasattr(app, "close_lan_share"):
                 app.close_lan_share()
     return "solo_standard/concert UI pills, dual-track variant_solo routing & hybrid_fusion lyrics PASS"
+
+
+def _test_26_jianpu_and_leadsheet_rename() -> str:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        r_root = tdp / "results"
+        u_root = tdp / "uploads"
+        _make_fixture(r_root)
+        app = create_app(results_root=r_root, uploads_root=u_root)
+        try:
+            c = Client(app, Response)
+            r_jp = c.get("/static/jianpu_renderer.js")
+            assert r_jp.status_code == 200, f"/static/jianpu_renderer.js returned {r_jp.status_code}"
+            jp_js = r_jp.data.decode("utf-8")
+            assert "/static/" not in jp_js, "Forbidden '/static/' literal in jianpu_renderer.js"
+            for sym in ("JianpuRenderer", "parseMusicXmlForJianpu", "midiToJianpuNote", "JianpuView"):
+                assert sym in jp_js, f"jianpu_renderer.js missing symbol: {sym}"
+
+            html = c.get("/").data.decode("utf-8")
+            for marker in ("mode-jianpu-btn", "jianpu-container", "jianpu-system-select", "jianpu-print-btn"):
+                assert marker in html, f"index.html missing Jianpu marker: {marker}"
+            idx_jp = html.find("/static/jianpu_renderer.js")
+            idx_app = html.find("/static/app.js")
+            assert 0 <= idx_jp < idx_app, "jianpu_renderer.js must be loaded before app.js"
+
+            # Verify #jianpu-container is sibling between #osmd-container and #practice-ab-overlay
+            c_start = html.find('id="osmd-container"')
+            j_start = html.find('id="jianpu-container"')
+            o_start = html.find('id="practice-ab-overlay"')
+            assert 0 <= c_start < j_start < o_start, "#jianpu-container must sit between #osmd-container and #practice-ab-overlay"
+
+            app_js = c.get("/static/app.js").data.decode("utf-8")
+            lyr_js = c.get("/static/lyrics_ui.js").data.decode("utf-8")
+            assert "主旋律譜" in app_js and "主旋律簡譜" not in app_js, "app.js rename incomplete"
+            assert "主旋律譜" in lyr_js and "主旋律簡譜" not in lyr_js, "lyrics_ui.js rename incomplete"
+            assert "/static/" not in app_js, "Forbidden '/static/' literal in app.js"
+            css = c.get("/static/style.css").data.decode("utf-8")
+            assert "printing-jianpu" in css and "/static/" not in css, "style.css Jianpu print rules missing or dirty"
+        finally:
+            if hasattr(app, "close_lan_share"):
+                app.close_lan_share()
+    return "jianpu_renderer.js 200 OK, UI wiring, print CSS & 主旋律譜 rename PASS"
 
 
 def run_self_test() -> int:
@@ -2063,6 +2108,7 @@ def run_self_test() -> int:
         ("23 Project 3 UI wiring", _test_23_project3_ui_wiring),
         ("24 MIDI practice wiring", _test_24_midi_practice_wiring),
         ("25 Solo standard/concert UI wiring", _test_25_solo_standard_concert_ui_wiring),
+        ("26 Jianpu mode & leadsheet rename", _test_26_jianpu_and_leadsheet_rename),
     ]
     passed = 0
     for name, fn in tests:

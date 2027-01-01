@@ -141,9 +141,11 @@ def section2_vocabularies(parsed: dict) -> None:
         ev_oov = sum(label_stats[l][0] for l in label_stats if oov[l])
         dur_oov = sum(label_stats[l][1] for l in label_stats if oov[l])
         uniq_oov = sum(1 for l in label_stats if oov[l])
+        ev_pct = (ev_oov / total_events * 100) if total_events else 0.0
+        dur_pct = (dur_oov / total_dur * 100) if total_dur else 0.0
         print(f"  {vocab:<14}{total_events:>8}{ev_oov:>8}"
-              f"{ev_oov / total_events * 100:>8.2f}%"
-              f"{dur_oov:>10.1f} {dur_oov / total_dur * 100:>9.2f}%"
+              f"{ev_pct:>8.2f}%"
+              f"{dur_oov:>10.1f} {dur_pct:>9.2f}%"
               f"{unique_all:>6}{uniq_oov:>9}")
         # OOV 標籤明細(按時長降冪,同時長按標籤排序 → 確定性)
         oov_labels = sorted(
@@ -172,8 +174,10 @@ def section3_top_labels(parsed: dict, top_n: int) -> None:
     print(f"\n[3] 全 GT unique 標籤 Top {top_n}(共 {len(label_stats)} 個)")
     print(f"  {'#':>3}  {'標籤':<16}{'events':>8}{'ev%':>8}{'dur_s':>9}{'dur%':>8}")
     for i, (lab, (ev, du)) in enumerate(ranked[:top_n], 1):
-        print(f"  {i:>3}  {lab:<16}{ev:>8}{ev / total_ev * 100:>7.2f}%"
-              f"{du:>9.1f}{du / total_dur * 100:>7.2f}%")
+        ev_pct = (ev / total_ev * 100) if total_ev else 0.0
+        dur_pct = (du / total_dur * 100) if total_dur else 0.0
+        print(f"  {i:>3}  {lab:<16}{ev:>8}{ev_pct:>7.2f}%"
+              f"{du:>9.1f}{dur_pct:>7.2f}%")
 
 
 def section4_mapping(gt_dir: Path, csv_dir: Path) -> int:
@@ -234,10 +238,13 @@ def section4_mapping(gt_dir: Path, csv_dir: Path) -> int:
         if first_diff is None:
             n_ok += 1
             if len(examples) < 3:
-                examples.append(
-                    f"{lp.name} ↔ {cp.name}:{len(lab_rows)} 列全吻合"
-                    f"(首列 {lab_rows[0][0]:.3f}/{lab_rows[0][1]:.3f} {lab_rows[0][2]})"
-                )
+                if lab_rows:
+                    examples.append(
+                        f"{lp.name} ↔ {cp.name}:{len(lab_rows)} 列全吻合"
+                        f"(首列 {lab_rows[0][0]:.3f}/{lab_rows[0][1]:.3f} {lab_rows[0][2]})"
+                    )
+                else:
+                    examples.append(f"{lp.name} ↔ {cp.name}:0 列全吻合")
         else:
             n_bad += 1
             ln, lt, ct = first_diff

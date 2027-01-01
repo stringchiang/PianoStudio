@@ -71,6 +71,10 @@ TORCH_CHECKPOINTS_SRC = Path.home() / ".cache" / "torch" / "hub" / "checkpoints"
 
 ROFORMER_INST_CKPT = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 ROFORMER_INST_YAML = "model_bs_roformer_ep_317_sdr_12.9755.yaml"
+ROFORMER_INST_SHA256 = {
+    ROFORMER_INST_CKPT: "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa",
+    ROFORMER_INST_YAML: "2bfdd16c656bd9519aba757cc4f8834b7ede675eb1e00ec4772d74ae1c41af7f",
+}
 ROFORMER_INST_FALLBACK_URLS = {
     ROFORMER_INST_CKPT: (
         "https://github.com/TRvlvr/model_repo/releases/download/"
@@ -292,6 +296,18 @@ def validate_manifest(dist_root: Path) -> list[str]:
         if key not in manifest:
             errors.append(f"Manifest missing key: {key}")
 
+    dist_resolved = dist_root.resolve()
+
+    def _safe_dist_rel(rel_str: str) -> Path | None:
+        norm_s = rel_str.replace("\\", "/")
+        if norm_s.startswith("/") or ".." in norm_s.split("/"):
+            return None
+        p_rel = Path(*norm_s.split("/"))
+        if p_rel.is_absolute() or p_rel.drive:
+            return None
+        resolved_fp = (dist_resolved / p_rel).resolve()
+        return resolved_fp if resolved_fp.is_relative_to(dist_resolved) else None
+
     req_files = manifest.get("required_files")
     listed_paths: set[str] = set()
     if not isinstance(req_files, list) or not req_files:
@@ -302,8 +318,11 @@ def validate_manifest(dist_root: Path) -> list[str]:
                 errors.append(f"Invalid required_files entry: {rel!r}")
                 continue
             norm = rel.replace("\\", "/")
+            fp = _safe_dist_rel(norm)
+            if fp is None:
+                errors.append(f"Path escapes dist_root: {rel!r}")
+                continue
             listed_paths.add(norm)
-            fp = dist_root / Path(*norm.split("/"))
             if not fp.is_file() or fp.stat().st_size <= 0:
                 errors.append(f"Missing or empty required file: {norm}")
 
@@ -322,8 +341,11 @@ def validate_manifest(dist_root: Path) -> list[str]:
                 errors.append(f"verified_models entry missing rel_path: {entry!r}")
                 continue
             norm = rel.replace("\\", "/")
+            fp = _safe_dist_rel(norm)
+            if fp is None:
+                errors.append(f"Path escapes dist_root: {rel!r}")
+                continue
             verified_paths.add(norm)
-            fp = dist_root / Path(*norm.split("/"))
             if not fp.is_file():
                 errors.append(f"Missing verified model file: {norm}")
                 continue
@@ -334,6 +356,15 @@ def validate_manifest(dist_root: Path) -> list[str]:
                 errors.append(
                     f"Model size mismatch for {norm}: manifest={recorded_size}, actual={actual_size}"
                 )
+
+    for rel in REQUIRED_RUNTIME_REL_PATHS:
+        fp = _safe_dist_rel(rel)
+        if fp is None or not fp.is_file() or fp.stat().st_size <= 0:
+            msg = f"Missing required runtime file: {rel}"
+            if msg not in errors:
+                errors.append(msg)
+        if rel not in listed_paths:
+            errors.append(f"Manifest does not list required runtime file: {rel}")
 
     for rel in REQUIRED_MODEL_REL_PATHS:
         fp = dist_root / Path(*rel.split("/"))
@@ -526,6 +557,28 @@ def _download_file(
             tmp_path.unlink(missing_ok=True)
         raise
     return dest
+
+
+def _verify_authenticode_microsoft(exe_path: Path) -> None:
+    """Verify Authenticode signature is Valid and issued to Microsoft on Windows."""
+    if sys.platform != "win32":
+        return
+    ps_cmd = (
+        "$sig = Get-AuthenticodeSignature -LiteralPath '"
+        + str(exe_path).replace("'", "''")
+        + "'; "
+        "if ($sig.Status -ne 'Valid' -or -not ($sig.SignerCertificate.Subject -match 'Microsoft')) "
+        "{ exit 1 }"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        **subprocess_text_kwargs(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Authenticode Microsoft signature verification failed for {exe_path}")
 
 
 def resolve_sources(
@@ -804,7 +857,12 @@ def stage_models(dist_root: Path) -> None:
         if local_fp is None:
             cache_fp = BUILD_CACHE_DIR / "models" / fname
             print(f"[Stage 4] Downloading {fname} from {inst_urls[fname]} ...", flush=True)
-            local_fp = _download_file(inst_urls[fname], cache_fp, timeout_s=600)
+            local_fp = _download_file(
+                inst_urls[fname],
+                cache_fp,
+                timeout_s=600,
+                expected_sha256=ROFORMER_INST_SHA256.get(fname),
+            )
         shutil.copy2(local_fp, dst_fp)
 
     torch_dst = models_dir / "torch_cache" / "hub" / "checkpoints"
@@ -924,7 +982,17 @@ def stage_launcher_and_redist(dist_root: Path) -> None:
     if not cached_wv2.is_file() or cached_wv2.stat().st_size <= 0:
         try:
             print(f"[Stage 6] Downloading optional {WEBVIEW2_BOOTSTRAPPER_NAME} ...", flush=True)
-            _download_file(WEBVIEW2_BOOTSTRAPPER_URL, cached_wv2, timeout_s=60)
+            _download_file(
+                WEBVIEW2_BOOTSTRAPPER_URL,
+                cached_wv2,
+                timeout_s=60,
+                expected_sha256=os.environ.get("PIANOSHEET_WEBVIEW2_SHA256") or None,
+            )
+            try:
+                _verify_authenticode_microsoft(cached_wv2)
+            except Exception:
+                cached_wv2.unlink(missing_ok=True)
+                raise
         except (urllib.error.URLError, OSError, RuntimeError) as exc:
             print(f"[Stage 6] [warn] Skipping optional WebView2 bootstrapper ({exc})", flush=True)
             return

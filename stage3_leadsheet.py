@@ -106,7 +106,9 @@ def main(argv: list | None = None) -> int:
     for i, (song_id, jp, ap) in enumerate(picked, 1):
         safe_id = sanitize_stage3_song_id(song_id)
         song_out = args.out_dir / safe_id
-        if not args.force and output_is_ready(song_out, bp_set=args.bp_params, key_override=args.key):
+        if not args.force and output_is_ready(
+            song_out, bp_set=args.bp_params, key_override=args.key, no_pdf=args.no_pdf
+        ):
             print(f"[{i}/{len(picked)}] {safe_id}:resume(輸出已存在且過 schema)→ 跳過")
             n_ok += 1
             continue

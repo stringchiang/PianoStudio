@@ -21,6 +21,7 @@ from pianosheet.common import (
     get_app_dir,
     get_python_exe,
     subprocess_text_kwargs,
+    validate_song_id,
 )
 from pianosheet.lyrics_dp import align_syllables_to_notes_dp, build_cue_phrases
 from pianosheet.lyrics_parse import parse_lyrics_input
@@ -329,6 +330,7 @@ def _resolve_vocals_path(
     sources: dict,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
+    validate_song_id(song_id)
     candidates = [
         sources["tb_dir"] / "stems" / "vocals.mp3",
         sources["ta_dir"] / "stems" / "vocals.mp3",
@@ -436,7 +438,11 @@ def _load_alignment_grid(
     return "track_a_vad", [], _fallback_measures(bpm, max_end_s=300.0), bpm
 
 
-def _run_worker_subprocess(request_payload: dict, log_cb: Callable[[str], None] | None = None) -> dict:
+def _run_worker_subprocess(
+    request_payload: dict,
+    log_cb: Callable[[str], None] | None = None,
+    timeout_s: int = 600,
+) -> dict:
     py_exe = _resolve_lyrics_python()
     if not py_exe.is_file():
         raise PianoSheetError(
@@ -460,13 +466,17 @@ def _run_worker_subprocess(request_payload: dict, log_cb: Callable[[str], None] 
         ]
         if log_cb:
             log_cb("Launching MMS_FA alignment worker in .venv-lyrics...")
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            cwd=str(get_app_dir()),
-            **subprocess_text_kwargs(),
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                cwd=str(get_app_dir()),
+                timeout=timeout_s,
+                **subprocess_text_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise PianoSheetError(f"Lyrics worker timed out after {timeout_s}s") from exc
         if proc.returncode != 0 or not resp_path.is_file():
             err = (proc.stderr or proc.stdout or "").strip()
             raise PianoSheetError(f"Lyrics worker failed (exit {proc.returncode}): {err}")
@@ -486,6 +496,7 @@ def align_song_lyrics(
     bilingual_mode: str = "auto",
 ) -> dict:
     """Align multilingual lyrics onto a song's vocal track and save `lyrics.json` atomically."""
+    validate_song_id(song_id)
     py_exe = _resolve_lyrics_python()
     if worker_cmd_override is None and not py_exe.is_file():
         raise PianoSheetError(
@@ -550,6 +561,9 @@ def align_song_lyrics(
         "vocals_path": str(vocals_path),
         "device": device,
         "language_hint": language_hint,
+        "raw_text": raw_text,
+        "source_format": source_format,
+        "bilingual_mode": bilingual_mode,
         "stanzas": req_stanzas,
     }
 

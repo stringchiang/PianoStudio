@@ -731,7 +731,7 @@
     if (popListenBtn) {
       popListenBtn.disabled = false;
     }
-    const shiftTip = "獨奏簡化譜不支援音符移位，請切換至主旋律簡譜或彈唱總譜";
+    const shiftTip = "獨奏簡化譜不支援音符移位，請切換至主旋律譜或彈唱總譜";
     [popLeftBtn, popRightBtn, popExtendBtn].forEach((b) => {
       if (!b) return;
       b.disabled = alignBusy || !allowShift;

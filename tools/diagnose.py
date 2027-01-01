@@ -124,7 +124,10 @@ def diagnose(json_path: str) -> None:
     if n_tested:
         print(f"→ 根音符合率: {n_root_ok}/{n_tested} ({n_root_ok / n_tested * 100:.0f}%)"
               f" | 根音+性质符合率: {n_full_ok}/{n_tested} ({n_full_ok / n_tested * 100:.0f}%)")
-    print(f"N(留白)时间占比: {(n_time_total - n_time_nonN) / n_time_total * 100:.0f}%")
+    if n_time_total > 0:
+        print(f"N(留白)时间占比: {(n_time_total - n_time_nonN) / n_time_total * 100:.0f}%")
+    else:
+        print("N(留白)时间占比: N/A (空和弦)")
 
 
 if __name__ == "__main__":

@@ -140,7 +140,9 @@
         return;
       }
       masterGain = ctx.createGain();
-      masterGain.gain.value = 0.85;
+      // Match FluidSynth piano.wav perceived loudness (~0.04-0.07 RMS) so switching
+      // between 雙手 (piano.wav) and 只聽左/右手 / 主旋律譜 (pianoSampler) has no volume jump.
+      masterGain.gain.value = 0.38;
 
       compressor = ctx.createDynamicsCompressor();
       compressor.threshold.value = -12;

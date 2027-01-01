@@ -11,6 +11,7 @@ import argparse
 import copy
 from datetime import datetime, timezone
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -63,6 +64,7 @@ STATIC_ALLOWED_FILES = frozenset({
     "style.css",
     "app.js",
     "piano_roll.js",
+    "jianpu_renderer.js",
     "piano_sampler.js",
     "midi_practice.js",
     "lyrics_ui.js",
@@ -524,9 +526,11 @@ def scan_songs(results_root: Path) -> list[dict]:
                 rep = json.loads(rep_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
+            if not isinstance(rep, dict):
+                continue
             sid = song_dir.name
             mtime = rep_path.stat().st_mtime
-            sort_ts = float(rep["sort_ts"]) if rep.get("sort_ts") is not None else mtime
+            sort_ts = _safe_sort_ts(rep.get("sort_ts"), mtime)
             raw_reports.setdefault(sid, {"track-a": None, "track-b": None})[track_key] = rep
             entry = merged.setdefault(
                 sid,
@@ -558,18 +562,25 @@ def scan_songs(results_root: Path) -> list[dict]:
                         "proofread_md": "proofread.md",
                     },
                 )
+                viol_a = rep.get("violations")
+                rt_a = rep.get("roundtrip") if isinstance(rep.get("roundtrip"), dict) else {}
+                sep_a = rep.get("separation") if isinstance(rep.get("separation"), dict) else {}
+                hs_a = rep.get("hand_split") if isinstance(rep.get("hand_split"), dict) else {}
+                out_a = rep.get("outputs") if isinstance(rep.get("outputs"), dict) else {}
                 entry["track_a"] = {
                     "key": rep.get("key"),
                     "bpm": rep.get("bpm"),
                     "meter": rep.get("meter"),
-                    "violations_count": len(rep.get("violations", [])),
-                    "roundtrip_ok": bool(rep.get("roundtrip", {}).get("piano", {}).get("ok")),
-                    "rms_ratio": rep.get("separation", {}).get("rms_ratio"),
-                    "sep_mode": rep.get("separation", {}).get("mode"),
+                    "violations_count": len(viol_a) if isinstance(viol_a, list) else 0,
+                    "roundtrip_ok": bool(
+                        isinstance(rt_a.get("piano"), dict) and rt_a["piano"].get("ok")
+                    ),
+                    "rms_ratio": sep_a.get("rms_ratio"),
+                    "sep_mode": sep_a.get("mode"),
                     "grid_source": rep.get("grid_source"),
-                    "notes_lh": rep.get("hand_split", {}).get("lh_notes"),
-                    "notes_rh": rep.get("hand_split", {}).get("rh_notes"),
-                    "pdf_pages": rep.get("outputs", {}).get("piano_pdf", {}).get("pages"),
+                    "notes_lh": hs_a.get("lh_notes"),
+                    "notes_rh": hs_a.get("rh_notes"),
+                    "pdf_pages": out_a.get("piano_pdf", {}).get("pages") if isinstance(out_a.get("piano_pdf"), dict) else None,
                     "urls": urls,
                 }
             else:
@@ -588,20 +599,25 @@ def scan_songs(results_root: Path) -> list[dict]:
                         "proofread_md": "proofread.md",
                     },
                 )
-                rt_b = rep.get("roundtrip", {})
+                viol_b = rep.get("violations")
+                rt_b = rep.get("roundtrip") if isinstance(rep.get("roundtrip"), dict) else {}
+                out_b = rep.get("outputs") if isinstance(rep.get("outputs"), dict) else {}
                 entry["track_b"] = {
                     "key": rep.get("key"),
                     "bpm": rep.get("bpm"),
                     "meter": rep.get("meter"),
-                    "violations_count": len(rep.get("violations", [])),
+                    "violations_count": len(viol_b) if isinstance(viol_b, list) else 0,
                     "roundtrip_ok": bool(
-                        rt_b.get("leadsheet", {}).get("ok") and rt_b.get("piano", {}).get("ok")
+                        isinstance(rt_b.get("leadsheet"), dict)
+                        and rt_b["leadsheet"].get("ok")
+                        and isinstance(rt_b.get("piano"), dict)
+                        and rt_b["piano"].get("ok")
                     ),
                     "vocal_octave_shift": rep.get("vocal_octave_shift", 0),
                     "n_slash_chords": rep.get("n_slash_chords", 0),
-                    "sections": rep.get("sections", []),
-                    "pdf_pages": rep.get("outputs", {}).get("piano_pdf", {}).get("pages"),
-                    "leadsheet_pages": rep.get("outputs", {}).get("leadsheet_pdf", {}).get("pages"),
+                    "sections": rep.get("sections", []) if isinstance(rep.get("sections"), list) else [],
+                    "pdf_pages": out_b.get("piano_pdf", {}).get("pages") if isinstance(out_b.get("piano_pdf"), dict) else None,
+                    "leadsheet_pages": out_b.get("leadsheet_pdf", {}).get("pages") if isinstance(out_b.get("leadsheet_pdf"), dict) else None,
                     "urls": urls,
                 }
                 entry["has_track_b"] = True
@@ -1545,6 +1561,16 @@ class PackExportManager:
                 self._queue.task_done()
 
 
+def _safe_sort_ts(val: object, fallback: float) -> float:
+    if val is None:
+        return fallback
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if math.isfinite(parsed) else fallback
+
+
 def _is_trusted_host(req: Request) -> bool:
     """Allow only loopback Host headers to mitigate browser DNS rebinding on /api/*."""
     raw_host = (req.host or "").strip().lower()
@@ -1554,6 +1580,29 @@ def _is_trusted_host(req: Request) -> bool:
     else:
         host_only = raw_host.split(":", 1)[0]
     return host_only in {"127.0.0.1", "localhost", "[::1]"}
+
+
+def _is_trusted_api_client(req: Request) -> bool:
+    """Require loopback Host header and loopback REMOTE_ADDR when present."""
+    if not _is_trusted_host(req):
+        return False
+    remote = (req.remote_addr or "").strip()
+    if remote and remote not in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}:
+        return False
+    return True
+
+
+def _is_trusted_origin(req: Request) -> bool:
+    """Reject cross-site state-changing requests via Sec-Fetch-Site and Origin headers."""
+    sfs = (req.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sfs and sfs not in {"same-origin", "none"}:
+        return False
+    origin = (req.headers.get("Origin") or "").strip()
+    if origin:
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != (req.host or "").strip().lower():
+            return False
+    return True
 
 
 def _is_trusted_local_control(req: Request) -> bool:
@@ -1679,8 +1728,10 @@ def create_app(
         if method in {"GET", "HEAD"} and path == "/guide":
             return Response(b"", status=302, headers={"Location": "/guide/"})
 
-        if path.startswith("/api/") and not _is_trusted_host(req):
-            return _json_response({"error": "Forbidden Host header"}, status=403)
+        if (path.startswith("/api/") or path.startswith("/files/")) and not _is_trusted_api_client(req):
+            return _json_response({"error": "Forbidden"}, status=403)
+        if path.startswith("/api/") and method in {"POST", "PUT", "PATCH", "DELETE"} and not _is_trusted_origin(req):
+            return _json_response({"error": "Forbidden cross-origin request"}, status=403)
 
         if method in {"GET", "HEAD"} and path == "/guide/":
             guide_index = g_root / "index.html"
@@ -1757,7 +1808,7 @@ def create_app(
             if not raw_sid or "/" in raw_sid:
                 return _json_response({"error": "Invalid song_id"}, status=400)
             song_id = urllib.parse.unquote(raw_sid).strip()
-            if not song_id or "\x00" in song_id or "/" in song_id or "\\" in song_id or ".." in song_id:
+            if not _is_valid_segment(song_id):
                 return _json_response({"error": "Invalid song_id"}, status=400)
             if jobs.is_song_active(song_id) or pack_jobs.is_song_active(song_id) or lan_manager.is_song_active(song_id):
                 return _json_response(
@@ -2300,8 +2351,17 @@ def create_app(
                     conditional=True,
                 )
             if method == "POST" and path == "/api/lan-share/stop":
-                payload = req.get_json(force=False, silent=True) or {}
-                force = bool(payload.get("force", False)) if isinstance(payload, dict) else False
+                raw_body = req.get_data(as_text=True).strip()
+                if raw_body:
+                    try:
+                        payload = json.loads(raw_body)
+                    except json.JSONDecodeError:
+                        return _json_response({"error": "Invalid JSON body"}, status=400)
+                    if not isinstance(payload, dict):
+                        return _json_response({"error": "Invalid JSON body"}, status=400)
+                else:
+                    payload = {}
+                force = bool(payload.get("force", False))
                 return _json_response(lan_manager.stop(force=force))
             return _json_response({"error": "Not found"}, status=404)
 

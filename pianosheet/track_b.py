@@ -15,7 +15,7 @@ from pathlib import Path
 
 from pianosheet.arrange import arrange_accompaniment, check_playability
 from pianosheet.audio_render import build_sync_map, render_compare_wav, render_pdf, render_wav
-from pianosheet.common import REPO_ROOT, PianoSheetError, SongBlueprint
+from pianosheet.common import REPO_ROOT, PianoSheetError, SongBlueprint, safe_song_dir, validate_song_id
 from pianosheet.engrave import (
     build_leadsheet_score,
     build_piano_vocal_score,
@@ -120,7 +120,7 @@ def build_track_b_from_blueprint(
     no_wav: bool = False,
 ) -> dict:
     """Run arrangement, engraving, round-trip, PDF, and WAV audit from a SongBlueprint."""
-    song_out = out_dir / bp.song_id
+    song_out = safe_song_dir(out_dir, bp.song_id)
     song_out.mkdir(parents=True, exist_ok=True)
 
     accomp_notes = arrange_accompaniment(bp)
@@ -211,6 +211,7 @@ def process_song(
     no_wav: bool,
     force: bool = False,
 ) -> dict:
+    validate_song_id(song_id)
     run_sheetsage2(audio_path, ss2_dir, force=force)
     bp = load_blueprint_from_ss2(
         song_id=song_id,
@@ -223,7 +224,7 @@ def process_song(
 
 
 def _status_ok(val: dict) -> bool:
-    return bool(val.get("ok") or val.get("skipped"))
+    return bool(val.get("ok") or (val.get("skipped") and not val.get("missing_dependency")))
 
 
 def main(argv: list[str] | None = None) -> int:

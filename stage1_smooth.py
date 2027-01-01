@@ -329,10 +329,25 @@ def extract_posteriors(btc, audio_path: Path) -> tuple:
 # ---------------------------------------------------------------------------
 # 輸出組裝 + schema 檢查(規格 §7)
 # ---------------------------------------------------------------------------
+def _file_sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def build_output(baseline: dict, baseline_path: Path, chords: list,
                  smoothing: dict) -> dict:
     """stage0 原 schema + smoothing 區塊(§7)。beats/downbeats/tempo 等自
     baseline 複製(不重跑 Beat This,避免 A/B 混入節拍變因)。"""
+    meta = {**(baseline.get("meta") or {}), "smoothed_from": str(baseline_path)}
+    if baseline_path.is_file():
+        meta["baseline_sha256"] = _file_sha256(baseline_path)
     return {
         "audio": baseline.get("audio"),
         "chords": chords,
@@ -343,8 +358,7 @@ def build_output(baseline: dict, baseline_path: Path, chords: list,
         "n_beats": baseline.get("n_beats"),
         "n_measures": baseline.get("n_measures"),
         "timing_sec": baseline.get("timing_sec"),
-        "meta": {**(baseline.get("meta") or {}),
-                 "smoothed_from": str(baseline_path)},
+        "meta": meta,
         "smoothing": smoothing,
     }
 
@@ -424,15 +438,44 @@ def validate_output_schema(data) -> list:
     return problems
 
 
-def output_is_ready(path: Path) -> bool:
-    """resume 判断:存在、可解析、過 schema 檢查(§8)。"""
+def output_is_ready(
+    path: Path,
+    *,
+    p_stay: float | None = None,
+    snap: bool | None = None,
+    baseline_path: Path | None = None,
+    audio_path: Path | None = None,
+) -> bool:
+    """resume 判断:存在、可解析、過 schema 檢查且綁定參數與輸入(§8)。"""
     if not path.is_file():
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    return not validate_output_schema(data)
+    if validate_output_schema(data):
+        return False
+    sm = data.get("smoothing") or {}
+    meta = data.get("meta") or {}
+    if p_stay is not None:
+        if not isinstance(sm.get("p_stay"), (int, float)) or isinstance(sm.get("p_stay"), bool):
+            return False
+        if abs(float(sm["p_stay"]) - float(p_stay)) > 1e-9:
+            return False
+    if snap is not None and bool(sm.get("snap")) != bool(snap):
+        return False
+    if baseline_path is not None:
+        if meta.get("smoothed_from") not in (baseline_path.name, str(baseline_path)):
+            return False
+        if baseline_path.is_file():
+            if path.stat().st_mtime_ns < baseline_path.stat().st_mtime_ns:
+                return False
+            if meta.get("baseline_sha256") and meta.get("baseline_sha256") != _file_sha256(baseline_path):
+                return False
+    if audio_path is not None and audio_path.is_file():
+        if path.stat().st_mtime_ns < audio_path.stat().st_mtime_ns:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +543,9 @@ def process_song(song_id: str, audio_path: Path, baseline_path: Path,
 
     # -- 寫 HMM 臂 --
     out_path = out_dir / f"{song_id}.json"
-    if force or not output_is_ready(out_path):
+    if force or not output_is_ready(
+        out_path, p_stay=p_stay, snap=False, baseline_path=baseline_path, audio_path=audio_path
+    ):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         doc = build_output(
             baseline, baseline_path, hmm_chords,
@@ -534,7 +579,9 @@ def process_song(song_id: str, audio_path: Path, baseline_path: Path,
         summary["n_after_snap"] = len(snapped)
         summary["n_snapped"] = n_snapped
         snap_out_path = snap_out_dir / f"{song_id}.json"
-        if force or not output_is_ready(snap_out_path):
+        if force or not output_is_ready(
+            snap_out_path, p_stay=p_stay, snap=True, baseline_path=baseline_path, audio_path=audio_path
+        ):
             snap_out_path.parent.mkdir(parents=True, exist_ok=True)
             doc = build_output(
                 baseline, baseline_path, snapped,
@@ -610,9 +657,16 @@ def run(args) -> int:
             continue
         hmm_out = out_dir / f"{song_id}.json"
         snap_out = None if snap_out_dir is None else snap_out_dir / f"{song_id}.json"
-        hmm_ready = (not args.force) and output_is_ready(hmm_out)
-        snap_ready = (snap_out is not None
-                      and (not args.force) and output_is_ready(snap_out))
+        hmm_ready = (not args.force) and output_is_ready(
+            hmm_out, p_stay=args.p_stay, snap=False, baseline_path=baseline_path, audio_path=audio
+        )
+        snap_ready = (
+            snap_out is not None
+            and (not args.force)
+            and output_is_ready(
+                snap_out, p_stay=args.p_stay, snap=True, baseline_path=baseline_path, audio_path=audio
+            )
+        )
         if hmm_ready and (snap_out is None or snap_ready):
             print(f"  {song_id}:resume(輸出已存在且過 schema)→ 跳過")
             continue

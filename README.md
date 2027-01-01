@@ -153,7 +153,7 @@ uv pip install --python .\.venv\Scripts\python.exe -r tools\windows_pkg\requirem
 .\.venv\Scripts\python.exe -m pianosheet.track_a --audio audio\你的歌.mp3 --sep-mode piano --out-dir results\v2-track-a
 
 # Track B：Lead Sheet + Piano-Vocal 總譜
-.\.venv\Scripts\python.exe -m pianosheet.track_b --audio audio\你的歌.mp3 --out-dir results\v2-track-b
+.\.venv\Scripts\python.exe -m pianosheet.track_b --audio audio\你的歌.mp3 --ss2-dir results\ss2\你的歌 --out-dir results\v2-track-b
 ```
 
 進階架構與歷史開發記錄請見：

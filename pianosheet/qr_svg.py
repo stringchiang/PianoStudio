@@ -1,7 +1,20 @@
 """Pure-Python zero-dependency ISO/IEC 18004 QR Code (Byte Mode, ECC-M, Versions 1-6) SVG generator."""
 from __future__ import annotations
 
+import re
+
 MAX_QR_UTF8_BYTES = 106
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_NAMED_COLOR_RE = re.compile(r"^[a-zA-Z]{3,20}$")
+
+
+def _validate_svg_color(color: str, name: str) -> str:
+    if not isinstance(color, str):
+        raise ValueError(f"Invalid {name}: {color!r}")
+    val = color.strip()
+    if _HEX_COLOR_RE.fullmatch(val) or _NAMED_COLOR_RE.fullmatch(val):
+        return val
+    raise ValueError(f"Invalid {name}: {color!r}")
 
 
 _VERSIONS = (
@@ -345,6 +358,8 @@ def render_qr_svg(
     light_color: str = "#ffffff",
 ) -> str:
     """Render a crisp single-path SVG QR Code with quiet zone."""
+    dark_color = _validate_svg_color(dark_color, "dark_color")
+    light_color = _validate_svg_color(light_color, "light_color")
     mat = encode_qr_matrix(text)
     if not isinstance(quiet_zone, int) or isinstance(quiet_zone, bool) or quiet_zone < 0:
         raise ValueError("quiet_zone must be a non-negative integer")

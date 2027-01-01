@@ -6,6 +6,7 @@ arrangement.json/proofread.md 無時間戳 → 同輸入重跑 byte-identical(§
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import replace
@@ -68,7 +69,12 @@ def sanitize_stage2_song_id(raw_stem: str) -> str:
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(raw_stem or "").strip())
     s = re.sub(r"\.{2,}", "_", s)
     s = re.sub(r"[\s_]+", "_", s).strip("._- ")
-    return s[:80] if s else "song"
+    if not s:
+        return "song"
+    if len(s) > 80:
+        digest = hashlib.sha1(str(raw_stem).encode("utf-8")).hexdigest()[:8]
+        return f"{s[:71]}_{digest}"
+    return s
 
 
 def arrange_song(json_path: Path, out_dir: Path, pattern: str, n_policy: str,
@@ -130,7 +136,8 @@ def arrange_song(json_path: Path, out_dir: Path, pattern: str, n_policy: str,
         else:
             v = voicing_by_idx[i]
             prev_real = v
-        lh = (LH_MIN_MIDI + sl.parsed.root_pc,)
+        lh_pc = sl.parsed.bass_pc if sl.parsed.bass_pc is not None else sl.parsed.root_pc
+        lh = (LH_MIN_MIDI + lh_pc,)
         if not (LH_MIN_MIDI <= lh[0] <= LH_MAX_MIDI):
             raise ArrangeError(f"{sl.parsed.symbol}:LH 根音超出 [{LH_MIN_MIDI},{LH_MAX_MIDI}]")
         slices[i] = replace(sl, voicing_rh=v, voicing_lh=lh,
@@ -143,12 +150,12 @@ def arrange_song(json_path: Path, out_dir: Path, pattern: str, n_policy: str,
     # -- [F] 調號 + Score + 匯出 --
     if key_override:
         tonic, mode = parse_key_signature(key_override)
-        key_info = {"estimated": None, "overridden": True, "applied": f"{tonic}{mode}"}
+        key_info = {"estimated": None, "overridden": True, "override_arg": key_override, "applied": f"{tonic}{mode}"}
     else:
         tonic, mode, minor_ratio = estimate_key(slices)
         key_info = {"estimated": {"tonic": tonic, "mode": mode,
                                   "minor_ratio": round(minor_ratio, 3)},
-                    "overridden": False, "applied": f"{tonic}{mode}"}
+                    "overridden": False, "override_arg": None, "applied": f"{tonic}{mode}"}
     n_score_measures = math.ceil(len(beats) / grid.ts)
     score = build_score(events, n_score_measures, grid.ts, grid.bpm, tonic, mode)
 
@@ -348,8 +355,12 @@ def output_is_ready(
     *,
     pattern: str | None = None,
     n_policy: str | None = None,
+    key_override: str | None = None,
+    no_pdf: bool | None = None,
+    source_json: Path | None = None,
+    check_key: bool = False,
 ) -> bool:
-    """resume 判断:arrangement.json 存在、可解析、過 schema、零違規、roundtrip/pdf 成功且參數相符。"""
+    """resume 判断:arrangement.json 與實體產物存在、過 schema、零違規、roundtrip/pdf 成功且參數相符。"""
     if not path.is_file():
         return False
     try:
@@ -373,9 +384,34 @@ def output_is_ready(
         return False
     if not (isinstance(xml_rt, dict) and xml_rt.get("ok") is True):
         return False
-    pdf = doc.get("pdf")
-    if not isinstance(pdf, dict) or not (pdf.get("ok") is True or bool(pdf.get("skipped"))):
+    song_out = path.parent
+    sid = doc.get("song_id")
+    if not isinstance(sid, str) or not sid:
         return False
+    for req_name in (f"{sid}.mid", f"{sid}.musicxml", "proofread.md"):
+        if not (song_out / req_name).is_file():
+            return False
+    pdf = doc.get("pdf")
+    if not isinstance(pdf, dict):
+        return False
+    if no_pdf is False:
+        if pdf.get("ok") is not True or not (song_out / f"{sid}.pdf").is_file():
+            return False
+    else:
+        if not (pdf.get("ok") is True or bool(pdf.get("skipped"))):
+            return False
+        if pdf.get("ok") is True and not (song_out / f"{sid}.pdf").is_file():
+            return False
+    ks = doc.get("key_signature") if isinstance(doc.get("key_signature"), dict) else {}
+    if key_override is not None:
+        if ks.get("overridden") is not True or ks.get("override_arg") != key_override:
+            return False
+    elif check_key:
+        if ks.get("overridden"):
+            return False
+    if source_json is not None and source_json.is_file():
+        if path.stat().st_mtime_ns < source_json.stat().st_mtime_ns:
+            return False
     return True
 
 
@@ -383,12 +419,17 @@ def collect_json_files(json_dirs: list[Path], only: list[str] | None,
                        limit: int | None) -> list[Path]:
     """--json-dir(可重複)+ --only(stem 精確配對)+ --limit(§9)。"""
     found: dict[str, Path] = {}
+    sanitized_seen: dict[str, Path] = {}
     for d in json_dirs:
         if not d.is_dir():
             raise ArrangeError(f"json 目錄不存在:{d}")
         for p in sorted(d.glob("*.json")):
             if p.stem in found:
                 raise ArrangeError(f"song_id 重复:{p.stem}({found[p.stem]} 与 {p})")
+            skey = sanitize_stage2_song_id(p.stem).lower()
+            if skey in sanitized_seen:
+                raise ArrangeError(f"sanitized song_id 衝突:{skey}({sanitized_seen[skey]} 与 {p})")
+            sanitized_seen[skey] = p
             found[p.stem] = p
     if only:
         missing = [s for s in only if s not in found]

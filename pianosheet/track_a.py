@@ -15,7 +15,7 @@ from pathlib import Path
 
 from pianosheet.arrange import check_playability
 from pianosheet.audio_render import build_sync_map, render_compare_wav, render_pdf, render_wav
-from pianosheet.common import REPO_ROOT, PianoSheetError, SongBlueprint
+from pianosheet.common import REPO_ROOT, PianoSheetError, SongBlueprint, safe_song_dir
 from pianosheet.engrave import (
     build_piano_solo_score,
     build_synced_playback_score,
@@ -165,7 +165,7 @@ def build_track_a_from_notes(
     no_wav: bool = False,
 ) -> dict:
     """Denoize, quantize, DP hand-split, engrave, and audit the Grand Staff output."""
-    song_out = out_dir / bp.song_id
+    song_out = safe_song_dir(out_dir, bp.song_id)
     song_out.mkdir(parents=True, exist_ok=True)
 
     denoised_notes, denoise_stats = denoise_piano_notes(
@@ -302,7 +302,7 @@ def process_song(
     no_wav: bool,
     force: bool,
 ) -> dict:
-    song_out = out_dir / song_id
+    song_out = safe_song_dir(out_dir, song_id)
     song_out.mkdir(parents=True, exist_ok=True)
 
     sep_info = separate_piano(audio_path, song_out, sep_mode=sep_mode, force=force)
@@ -354,7 +354,7 @@ def process_song(
 
 
 def _status_ok(val: dict) -> bool:
-    return bool(val.get("ok") or val.get("skipped"))
+    return bool(val.get("ok") or (val.get("skipped") and not val.get("missing_dependency")))
 
 
 def main(argv: list[str] | None = None) -> int:

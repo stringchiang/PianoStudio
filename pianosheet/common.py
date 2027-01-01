@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from fractions import Fraction
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -402,3 +404,55 @@ class SongBlueprint:
     sections: list[SectionMarker]
     vocal_octave_shift: int = 0
     metadata: dict = field(default_factory=dict)
+
+
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_FORBIDDEN_SONG_ID_CHARS = frozenset('/\\:"\'<>|*?;\x00') - {";"}
+
+
+def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Return the hex SHA-256 digest of a file, streaming in chunks."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_song_id(song_id: str) -> str:
+    """Validate that song_id is a single safe path segment on Windows and POSIX."""
+    if (
+        not isinstance(song_id, str)
+        or not song_id
+        or song_id != song_id.strip()
+        or song_id in {".", ".."}
+        or song_id.startswith(".")
+        or ".." in song_id
+    ):
+        raise PianoSheetError(f"Invalid song_id: {song_id!r}")
+    if any((c in _FORBIDDEN_SONG_ID_CHARS or ord(c) < 32) for c in song_id):
+        raise PianoSheetError(f"Invalid song_id: {song_id!r}")
+    p = Path(song_id)
+    if p.is_absolute() or p.drive or len(p.parts) != 1:
+        raise PianoSheetError(f"Invalid song_id: {song_id!r}")
+    stem = song_id.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        raise PianoSheetError(f"Invalid song_id: {song_id!r}")
+    return song_id
+
+
+def safe_song_dir(base_dir: Path, song_id: str) -> Path:
+    """Validate song_id and return a resolved child directory strictly inside base_dir."""
+    validate_song_id(song_id)
+    base = base_dir.resolve()
+    target = (base / song_id).resolve()
+    if target == base or target.parent != base or not target.is_relative_to(base):
+        raise PianoSheetError(f"song_id escapes output directory: {song_id!r}")
+    return target

@@ -288,7 +288,7 @@ def _decode_pcm_mono_s16(audio_path: Path) -> tuple[float, float]:
         str(SAMPLE_RATE),
         "pipe:1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, check=False, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(
             f"ffmpeg decode failed for {audio_path}: {proc.stderr.decode('utf-8', errors='replace')}"

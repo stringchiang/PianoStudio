@@ -28,7 +28,7 @@ def render_pdf(
     """Render MusicXML to PDF via MuseScore 4 CLI and verify file integrity."""
     ms_exe = get_musescore_exe()
     if not ms_exe.is_file():
-        return {"skipped": f"MuseScore not installed ({ms_exe})"}
+        return {"skipped": f"MuseScore not installed ({ms_exe})", "missing_dependency": True}
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [str(ms_exe)]
     if style_path is not None:
@@ -97,7 +97,7 @@ def render_wav(xml_path: Path, wav_path: Path, timeout_s: int = 300) -> dict:
 
     ms_exe = get_musescore_exe()
     if not ms_exe.is_file():
-        return {"skipped": f"MuseScore not installed ({ms_exe})"}
+        return {"skipped": f"MuseScore not installed ({ms_exe})", "missing_dependency": True}
     wav_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         tmp_wav = Path(td) / "raw.wav"
@@ -165,7 +165,7 @@ def render_compare_wav(
 
     ms_exe = get_musescore_exe()
     if not ms_exe.is_file():
-        return {"skipped": f"MuseScore not installed ({ms_exe})"}
+        return {"skipped": f"MuseScore not installed ({ms_exe})", "missing_dependency": True}
     if not original_audio_path.is_file():
         return {"ok": False, "error": f"Original audio missing: {original_audio_path}"}
 

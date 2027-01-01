@@ -61,6 +61,14 @@ class ParsedChord:
     intervals: tuple[int, ...]
     letter_steps: tuple[int, ...]
     fallback: bool
+    bass_pc: int | None = None
+
+
+_BASS_DEGREES: dict[str, int] = {
+    "1": 0, "b2": 1, "#1": 1, "2": 2, "b3": 3, "#2": 3,
+    "3": 4, "4": 5, "#4": 6, "b5": 6, "5": 7, "#5": 8,
+    "b6": 8, "6": 9, "b7": 10, "7": 11,
+}
 
 
 def parse_chord(symbol: str) -> ParsedChord | None:
@@ -75,12 +83,20 @@ def parse_chord(symbol: str) -> ParsedChord | None:
     root_pc = ROOTS.get(root_s)
     if root_pc is None:
         raise ArrangeError(f"无法解析的根音:{root_s!r}(来自 {symbol!r})")
-    spec = QUALITIES.get(qual)
+    qual_base, _, bass_raw = qual.partition("/")
+    spec = QUALITIES.get(qual_base)
     if spec is None:
         spec, fallback = (FALLBACK_INTERVALS, FALLBACK_LETTERS), True
     else:
         fallback = False
-    return ParsedChord(symbol, root_s, root_pc, qual, spec[0], spec[1], fallback)
+    bass_pc: int | None = None
+    if bass_raw:
+        b = bass_raw.strip()
+        if b in ROOTS:
+            bass_pc = ROOTS[b]
+        elif b in _BASS_DEGREES:
+            bass_pc = (root_pc + _BASS_DEGREES[b]) % 12
+    return ParsedChord(symbol, root_s, root_pc, qual_base, spec[0], spec[1], fallback, bass_pc=bass_pc)
 
 
 def chord_tones(parsed: ParsedChord) -> list[tuple[int, int, int]]:

@@ -7,6 +7,7 @@ melody.json / leadsheet.json / proofread.md(§2/§8.3/§12)。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -187,7 +188,12 @@ def sanitize_stage3_song_id(raw_stem: str) -> str:
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(raw_stem or "").strip())
     s = re.sub(r"\.{2,}", "_", s)
     s = re.sub(r"[\s_]+", "_", s).strip("._- ")
-    return s[:80] if s else "song"
+    if not s:
+        return "song"
+    if len(s) > 80:
+        digest = hashlib.sha1(str(raw_stem).encode("utf-8")).hexdigest()[:8]
+        return f"{s[:71]}_{digest}"
+    return s
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +574,7 @@ def output_is_ready(
     *,
     bp_set: str | None = None,
     key_override: str | None = None,
+    no_pdf: bool = False,
 ) -> bool:
     """resume 判断:核心產物齐 + leadsheet.json/melody.json 過 schema、零違規、roundtrip/pdf 成功且參數相符。"""
     song_id = song_out.name
@@ -597,15 +604,27 @@ def output_is_ready(
     if not (isinstance(rt.get("musicxml"), dict) and rt["musicxml"].get("ok") is True):
         return False
     pdf = ls.get("pdf")
-    if not isinstance(pdf, dict) or not (pdf.get("ok") is True or bool(pdf.get("skipped"))):
+    if not isinstance(pdf, dict):
         return False
-    if pdf.get("ok") and not (song_out / f"{song_id}.leadsheet.pdf").is_file():
-        return False
-    if bp_set is not None and ml.get("bp_param_set") not in (None, bp_set):
-        return False
+    if not no_pdf:
+        if pdf.get("ok") is not True or not (song_out / f"{song_id}.leadsheet.pdf").is_file():
+            return False
+    else:
+        if not (pdf.get("ok") is True or bool(pdf.get("skipped"))):
+            return False
+        if pdf.get("ok") is True and not (song_out / f"{song_id}.leadsheet.pdf").is_file():
+            return False
+    if bp_set is not None:
+        bp_blk = ml.get("bp_params") if isinstance(ml.get("bp_params"), dict) else {}
+        got_bp = bp_blk.get("set") or ml.get("bp_param_set")
+        if got_bp != bp_set:
+            return False
+    key_blk = ls.get("key") if isinstance(ls.get("key"), dict) else {}
     if key_override is not None:
-        key_blk = ls.get("key") if isinstance(ls.get("key"), dict) else {}
         if key_blk.get("override_arg") != key_override:
+            return False
+    else:
+        if key_blk.get("override_arg") is not None or key_blk.get("overridden"):
             return False
     return True
 
@@ -629,12 +648,17 @@ def collect_inputs(json_dirs: list[Path], audio_dirs: list[Path],
     回傳 [(song_id, json_path, audio_path), ...];缺音檔 → LeadSheetError。
     """
     found: dict[str, Path] = {}
+    sanitized_seen: dict[str, Path] = {}
     for d in json_dirs:
         if not d.is_dir():
             raise LeadSheetError(f"json 目錄不存在:{d}")
         for p in sorted(d.glob("*.json")):
             if p.stem in found:
                 raise LeadSheetError(f"song_id 重复:{p.stem}({found[p.stem]} 与 {p})")
+            skey = sanitize_stage3_song_id(p.stem).lower()
+            if skey in sanitized_seen:
+                raise LeadSheetError(f"sanitized song_id 衝突:{skey}({sanitized_seen[skey]} 与 {p})")
+            sanitized_seen[skey] = p
             found[p.stem] = p
     if only:
         missing = [s for s in only if s not in found]

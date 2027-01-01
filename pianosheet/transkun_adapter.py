@@ -1,6 +1,7 @@
 """Transkun V2 adapter (subprocess inside isolated .venv-track-a)."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path
 from pianosheet.common import (
     PianoSheetError,
     detect_torch_device,
+    file_sha256,
     get_python_exe,
     subprocess_text_kwargs,
 )
@@ -37,13 +39,25 @@ def run_transkun(
     timeout_s: int = 1200,
 ) -> Path:
     """Run Transkun V2 transcription in .venv-track-a -> MIDI file (cached)."""
-    if out_mid_path.is_file() and out_mid_path.stat().st_size > 0 and not force:
-        return out_mid_path
+    if not piano_audio_path.is_file():
+        raise PianoSheetError(f"Piano audio missing: {piano_audio_path}")
+    piano_hash = file_sha256(piano_audio_path)
+    cache_meta_path = out_mid_path.with_name(f"{out_mid_path.name}.cache.json")
+    if (
+        not force
+        and out_mid_path.is_file()
+        and out_mid_path.stat().st_size > 0
+        and cache_meta_path.is_file()
+    ):
+        try:
+            c_meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
+            if c_meta.get("piano_sha256") == piano_hash:
+                return out_mid_path
+        except (OSError, json.JSONDecodeError):
+            pass
     py_exe = get_python_exe("track_a")
     if not py_exe.is_file():
         raise PianoSheetError(f"Track A venv missing: {py_exe}")
-    if not piano_audio_path.is_file():
-        raise PianoSheetError(f"Piano audio missing: {piano_audio_path}")
 
     resolved_device = detect_torch_device(device)
     out_mid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,6 +84,12 @@ def run_transkun(
     if proc.returncode != 0 or not out_mid_path.is_file() or out_mid_path.stat().st_size == 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
         raise PianoSheetError(f"Transkun failed (exit={proc.returncode}): {tail}")
+    tmp_cache = cache_meta_path.with_name(f"{cache_meta_path.name}.tmp")
+    tmp_cache.write_text(
+        json.dumps({"piano_sha256": piano_hash}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(str(tmp_cache), str(cache_meta_path))
     return out_mid_path
 
 

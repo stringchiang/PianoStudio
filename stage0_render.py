@@ -119,6 +119,8 @@ def build_notes(
     stab_every=N:每 N 個 beat 發音一次(N=2 即半速)。
     stabs=False:所有音整段持續(純和聲時間線渲染)。
     """
+    if stab_every < 1:
+        raise ValueError("stab_every must be >= 1")
     notes: list[tuple[float, float, int, int]] = []
     warnings: list[str] = []
     beat_list = [float(b) for b in (beats or [])]
@@ -150,7 +152,8 @@ def build_notes(
                 continue
             for midi, vel in tones:
                 notes.append((b_start, stab_end, midi, vel))
-        if ":" in symbol and symbol.partition(":")[2] not in QUALITIES:
+        qual_base = symbol.partition(":")[2].partition("/")[0]
+        if ":" in symbol and qual_base not in QUALITIES and qual_base.lower() not in QUALITIES:
             warnings.append(symbol)
     return notes, warnings
 
@@ -245,6 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sr", type=int, default=44100, help="WAV 取樣率(預設 44100)")
     args = parser.parse_args(argv)
 
+    if args.stab_every < 1:
+        print("錯誤:--stab-every 必須 >= 1", file=sys.stderr)
+        return 2
     if args.no_midi and args.no_wav:
         print("錯誤:--no-midi 与 --no-wav 同時使用就 nothing to do", file=sys.stderr)
         return 2

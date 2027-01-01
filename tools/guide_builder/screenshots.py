@@ -177,7 +177,7 @@ def capture_all_screenshots(base_url: str, out_dir: Path) -> dict[str, Path]:
         _close_drawers(page)
 
         # Inline lyric popover: switch to Track B Lead Sheet where melody lyrics are editable
-        leadsheet_tab = page.locator('#view-tabs button:has-text("主旋律簡譜")').first
+        leadsheet_tab = page.locator('#view-tabs button:has-text("主旋律譜")').first
         if leadsheet_tab.count() > 0 and leadsheet_tab.is_visible():
             leadsheet_tab.click()
             page.wait_for_timeout(1600)

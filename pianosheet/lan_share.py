@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 import weakref
 from pathlib import Path
@@ -270,9 +271,11 @@ def _mobile_page(
             for song_id in song_ids:
                 safe_id = html.escape(song_id, quote=True)
                 song_title = html.escape(titles.get(song_id, song_id))
+                encoded_id = urllib.parse.quote(song_id, safe="")
+                song_href = html.escape(_page_url(token, f"/song/{encoded_id}.pianosheet.zip"), quote=True)
                 links.append(
                     "<li>"
-                    f"<a href={json.dumps(_page_url(token, f'/song/{song_id}.pianosheet.zip'), ensure_ascii=False)}>"
+                    f'<a href="{song_href}">'
                     f"{song_title}</a>"
                     f"<span class='song-id'>{safe_id}</span>"
                     "</li>"
@@ -280,11 +283,12 @@ def _mobile_page(
             individual = f"""
 <details><summary>單曲下載備援（共 {len(song_ids)} 首）</summary>
 <ul>{''.join(links)}</ul></details>"""
+        dl_href = html.escape(_page_url(token, "/download"), quote=True)
         state = f"""
 <h1>曲包已準備完成</h1>
 <p>共 {len(song_ids)} 首歌曲，可一次下載並匯入。</p>
 {size_text}
-<a class="download" href={json.dumps(_page_url(token, '/download'), ensure_ascii=False)}>
+<a class="download" href="{dl_href}">
 ⬇ 一鍵下載曲包（{len(song_ids)} 首）</a>
 <ol class="steps">
 <li>① 點擊上方按鈕下載至 iPad「檔案 → 下載項目」</li>
@@ -369,6 +373,7 @@ class LanShareManager:
         self._server = None
         self._server_thread = None
         self._bundle_path: Path | None = None
+        self._owned_bundles: set[Path] = set()
         self._download_path: Path | None = None
         self._download_name: str | None = None
         self._total_bytes: int = 0
@@ -591,6 +596,9 @@ class LanShareManager:
                     / f"PianoStudio-{len(packed)}songs-{session_id}.pianosheet.zip"
                 )
                 build_song_bundle(packed, bundle_path)
+                with self._lock:
+                    if bundle_path is not None:
+                        self._owned_bundles.add(bundle_path)
                 download_path = bundle_path
                 download_name = bundle_path.name
 
@@ -604,6 +612,8 @@ class LanShareManager:
                     return
 
                 self._bundle_path = bundle_path
+                if bundle_path is not None:
+                    self._owned_bundles.add(bundle_path)
                 self._download_path = download_path
                 self._download_name = download_name
                 self._total_bytes = int(download_path.stat().st_size)
@@ -706,23 +716,25 @@ class LanShareManager:
         self._download_name = None
         self._total_bytes = 0
         self._port = None
+        to_delete = set(self._owned_bundles)
+        if self._bundle_path is not None:
+            to_delete.add(self._bundle_path)
         self._bundle_path = None
+        self._owned_bundles.clear()
         self._error = None
         self._progress = ""
 
         self._stop_server_locked()
 
         if delete_bundles:
-            bundle_dir = self.results_root / "v2-packs" / "_bundles"
-            try:
-                if bundle_dir.is_dir():
-                    for path in bundle_dir.glob("*.zip"):
-                        try:
-                            path.unlink()
-                        except OSError:
-                            pass
-            except OSError:
-                pass
+            for path in to_delete:
+                if path is None:
+                    continue
+                try:
+                    if path.is_file():
+                        path.unlink()
+                except OSError:
+                    pass
 
     def _lan_wsgi_app(self, environ, start_response):
         req = Request(environ)

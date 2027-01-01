@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -284,6 +285,10 @@ def staging_complete(song_staging: Path, gt_src: Path) -> bool:
     return True
 
 
+def _is_finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def score_json_is_valid(path: Path) -> tuple:
     """計分 JSON 完整性:(存在, 可用, 说明)。"""
     if not path.is_file():
@@ -301,6 +306,13 @@ def score_json_is_valid(path: Path) -> tuple:
             return True, False, f"計分 JSON 第 {idx} 列缺必要欄位"
         if not isinstance(row.get("vocabulary"), str) or not row["vocabulary"]:
             return True, False, f"計分 JSON 第 {idx} 列 vocabulary 無效"
+        csr = row.get("csr")
+        if csr is not None and not _is_finite_num(csr):
+            return True, False, f"計分 JSON 第 {idx} 列數值無效"
+        for k in ("scorable_s", "excluded_s", "gt_duration_s"):
+            val = row.get(k)
+            if not _is_finite_num(val) or val < 0:
+                return True, False, f"計分 JSON 第 {idx} 列數值無效"
     return True, True, f"{len(files)} 列"
 
 
@@ -366,7 +378,7 @@ def aggregate_wcsr(song_results: list) -> dict:
         for row in rows:
             csr = row.get("csr")
             dur = row.get("gt_duration_s")
-            if csr is None or dur is None:
+            if csr is None or dur is None or not (_is_finite_num(csr) and _is_finite_num(dur)):
                 continue
             num += csr * dur
             den += dur
@@ -491,8 +503,13 @@ def run(args) -> int:
     need_stage0, need_convert, need_stage_gt, need_score = [], [], [], []
     n_json_ok = n_pred_ok = n_stag_ok = n_score_ok = 0
     for pair in pairs:
+        audio_mtime = pair.audio.stat().st_mtime_ns if pair.audio.is_file() else 0
         jp = find_json(json_dir, pair)
-        json_ok = jp is not None and json_is_valid(jp)[1]
+        json_ok = (
+            jp is not None
+            and json_is_valid(jp)[1]
+            and jp.stat().st_mtime_ns >= audio_mtime
+        )
         will_run_stage0 = not (json_ok and not args.force)
         if not will_run_stage0:
             n_json_ok += 1
@@ -514,17 +531,20 @@ def run(args) -> int:
         else:
             need_convert.append(pair)
         sd = staging_song_dir(staging_dir, pair)
-        if not args.force and staging_complete(sd, pair.gt):
+        gt_fresh = (not args.force) and staging_complete(sd, pair.gt)
+        if gt_fresh:
             n_stag_ok += 1
         else:
             need_stage_gt.append(pair)
+        gt_mtime = pair.gt.stat().st_mtime_ns if pair.gt.is_file() else 0
         sp = score_path(score_dir, pair)
         score_ok = (
             pred_fresh
+            and gt_fresh
             and not args.force
             and not stale
             and score_json_is_valid(sp)[1]
-            and sp.stat().st_mtime_ns >= pp.stat().st_mtime_ns
+            and sp.stat().st_mtime_ns >= max(pp.stat().st_mtime_ns, gt_mtime)
         )
         if score_ok:
             n_score_ok += 1

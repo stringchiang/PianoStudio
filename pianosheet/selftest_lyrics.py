@@ -1325,6 +1325,108 @@ def _test_11_hybrid_chord_melody_anchors_and_coalesce() -> str:
     return "hybrid_fusion chord-melody top_pitch_midi, lyric_anchor_slots & coalesce merge PASS"
 
 
+def _test_12_worker_retokenize_in_lyrics_venv() -> str:
+    from unittest.mock import patch
+    from pianosheet.lyrics_align import align_song_lyrics
+    from pianosheet.lyrics_worker import _retokenize_stanzas_from_request
+    from pianosheet.lyrics_parse import ParsedToken
+
+    # 1. align_song_lyrics must pass raw_text, source_format, bilingual_mode to worker
+    captured: dict = {}
+
+    def _mock_worker(req: dict) -> dict:
+        captured.update(req)
+        return {
+            "device_used": "cpu",
+            "spans": [
+                {
+                    "span_idx": 0,
+                    "stanza_idx": 0,
+                    "start_s": 0.0,
+                    "end_s": 1.0,
+                    "score": 0.9,
+                    "is_auto_repeat": False,
+                    "is_unmatched": False,
+                }
+            ],
+            "syllables": [
+                {
+                    "span_idx": 0,
+                    "stanza_idx": 0,
+                    "line_id": "ln_0_0",
+                    "text": "我",
+                    "align_token": "wo",
+                    "syllabic": "single",
+                    "lang": "zh",
+                    "start_s": 0.0,
+                    "end_s": 0.5,
+                    "confidence": 0.9,
+                }
+            ],
+        }
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        ta = root / "v2-track-a" / "zh_song"
+        (ta / "stems").mkdir(parents=True)
+        (ta / "stems" / "vocals.mp3").write_bytes(b"FAKE")
+        (ta / "report.json").write_text(json.dumps({"bpm": 100}), encoding="utf-8")
+        align_song_lyrics(
+            "zh_song",
+            "我愛的是愛我的你",
+            root,
+            source_format="paste",
+            language_hint="zh",
+            bilingual_mode="none",
+            worker_cmd_override=_mock_worker,
+            preserve_locked=False,
+        )
+    assert captured.get("raw_text") == "我愛的是愛我的你", captured.get("raw_text")
+    assert captured.get("source_format") == "paste", captured.get("source_format")
+    assert captured.get("bilingual_mode") == "none", captured.get("bilingual_mode")
+
+    # 2. _retokenize_stanzas_from_request re-tokenizes using raw_text and fallback path
+    fake_toks = [
+        ParsedToken(surface=ch, align_token=py, syllabic="single", lang="zh")
+        for ch, py in zip("我愛的是愛我的你", ["wo", "ai", "de", "shi", "ai", "wo", "de", "ni"])
+    ]
+    with patch("pianosheet.lyrics_worker.tokenize_line_runs", return_value=fake_toks):
+        fallback_out = _retokenize_stanzas_from_request(
+            {
+                "language_hint": "zh",
+                "stanzas": [
+                    {
+                        "source_idx": 0,
+                        "label": "Stanza 1",
+                        "lines": [
+                            {
+                                "id": "ln_0_0",
+                                "text": "我愛的是愛我的你",
+                                "tokens": [
+                                    {"surface": ch, "align_token": "a", "syllabic": "single", "lang": "zh"}
+                                    for ch in "我愛的是愛我的你"
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    got_fb = [t["align_token"] for t in fallback_out[0]["lines"][0]["tokens"]]
+    assert got_fb == ["wo", "ai", "de", "shi", "ai", "wo", "de", "ni"], got_fb
+
+    raw_out = _retokenize_stanzas_from_request(
+        {
+            "raw_text": "我愛的是愛我的你",
+            "source_format": "paste",
+            "language_hint": "zh",
+            "bilingual_mode": "none",
+        }
+    )
+    assert len(raw_out) == 1 and len(raw_out[0]["lines"][0]["tokens"]) == 8
+    return "request carries raw_text/source_format/bilingual_mode & worker retokenizes cleanly PASS"
+
+
 def run_self_test() -> int:
     tests = [
         ("1 Parser LRC & explicit repeats", _test_1_parser_lrc_and_repeats),
@@ -1338,6 +1440,7 @@ def run_self_test() -> int:
         ("9 Per-measure cue layout & worker helpers", _test_9_per_measure_cue_layout_and_worker_helpers),
         ("10 Bilingual interleaved lyrics", _test_10_bilingual_interleaved_lyrics),
         ("11 Hybrid chord-melody anchors & coalesce", _test_11_hybrid_chord_melody_anchors_and_coalesce),
+        ("12 Worker retokenize in lyrics venv", _test_12_worker_retokenize_in_lyrics_venv),
     ]
     passed = 0
     for name, fn in tests:

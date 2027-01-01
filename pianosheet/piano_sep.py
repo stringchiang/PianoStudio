@@ -12,6 +12,7 @@ from pathlib import Path
 from pianosheet.common import (
     NO_PIANO_RMS_GATE,
     PianoSheetError,
+    file_sha256,
     get_ffmpeg_exe,
     get_python_exe,
     get_track_a_models_dir,
@@ -190,9 +191,31 @@ def build_practice_stems_from_wavs(
             arr = arr[:, :2]
         return arr, int(sr_val)
 
+    def _resample_stereo(arr: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+        if orig_sr == target_sr or arr.size == 0:
+            return arr
+        try:
+            import librosa
+
+            resampled = librosa.resample(arr.T, orig_sr=orig_sr, target_sr=target_sr).T
+            return np.asarray(resampled, dtype=np.float32)
+        except Exception:
+            import math
+            from scipy.signal import resample_poly
+
+            g = math.gcd(int(orig_sr), int(target_sr))
+            up = int(target_sr) // g
+            down = int(orig_sr) // g
+            resampled = resample_poly(arr, up, down, axis=0)
+            return np.asarray(resampled, dtype=np.float32)
+
     voc, sr = _load_stereo(vocals_p)
-    pno, _sr2 = _load_stereo(piano_p)
-    band_arrs = [_load_stereo(bp)[0] for bp in band_ps]
+    pno, sr_pno = _load_stereo(piano_p)
+    pno = _resample_stereo(pno, sr_pno, sr)
+    band_arrs = []
+    for bp in band_ps:
+        b_arr, b_sr = _load_stereo(bp)
+        band_arrs.append(_resample_stereo(b_arr, b_sr, sr))
 
     all_arrs = [voc, pno] + band_arrs
     min_len = min(a.shape[0] for a in all_arrs)
@@ -285,9 +308,23 @@ def separate_piano(
     song_out.mkdir(parents=True, exist_ok=True)
     piano_wav = song_out / "piano.wav"
     stems_dir = song_out / "stems"
+    cache_meta_path = song_out / ".sep_cache.json"
+    audio_hash = file_sha256(audio_path)
     warnings: list[str] = []
 
-    if not piano_wav.is_file() or force:
+    cache_valid = False
+    if not force and piano_wav.is_file() and cache_meta_path.is_file():
+        try:
+            c_meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
+            cache_valid = (
+                c_meta.get("audio_sha256") == audio_hash
+                and c_meta.get("sep_mode") == sep_mode
+                and c_meta.get("model") == chosen_model
+            )
+        except (OSError, json.JSONDecodeError):
+            cache_valid = False
+
+    if not cache_valid:
         tmp_dir = song_out / "_sep_tmp"
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -300,6 +337,20 @@ def separate_piano(
             except Exception as exc:
                 warnings.append(f"Practice stems encode skipped: {type(exc).__name__}: {exc}")
             shutil.move(str(stem_path), str(piano_wav))
+            tmp_cache = cache_meta_path.with_suffix(".json.tmp")
+            tmp_cache.write_text(
+                json.dumps(
+                    {
+                        "audio_sha256": audio_hash,
+                        "sep_mode": sep_mode,
+                        "model": chosen_model,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(str(tmp_cache), str(cache_meta_path))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

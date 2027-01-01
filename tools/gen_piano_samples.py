@@ -362,6 +362,8 @@ def verify_piano_sample_bank(
             )
         if not has_valid_mpeg_frame:
             errors.append(f"{label}: slice lacks valid MPEG audio frame header after ID3 tag")
+        elif not any(slice_data[frame_pos + 4 :]):
+            errors.append(f"{label}: slice has zeroed MPEG payload")
 
     if bank_data is not None and not errors and expected_offset != bin_size:
         errors.append(f"Bank trailing bytes: covered {expected_offset} of {bin_size} bytes")

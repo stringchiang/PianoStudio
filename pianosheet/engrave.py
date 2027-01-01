@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -296,7 +296,7 @@ def _select_leadsheet_notes(
             if m.slot_start <= nt.slot_on < m.slot_end:
                 sec = m.structure.strip().lower()
                 if sec in {"intro", "interlude"} and m.index not in vocal_bars:
-                    cue_notes.append(nt)
+                    cue_notes.append(replace(nt, staff="Vocal"))
                 break
     return sorted(
         list(bp.vocal_notes) + cue_notes, key=lambda n: (n.slot_on, n.midi)
@@ -948,6 +948,10 @@ def _note_duration_seconds(
     return total
 
 
+def _ql_to_seconds(ql: float, tempo_segments: list[tuple[float, float]]) -> float:
+    return _note_duration_seconds(0.0, ql, tempo_segments)
+
+
 def verify_roundtrip(
     xml_path: Path,
     mid_path: Path,
@@ -1004,12 +1008,37 @@ def verify_roundtrip(
     pm = pretty_midi.PrettyMIDI(str(mid_path))
     midi_notes = [nt for inst in pm.instruments for nt in inst.notes]
     got_pcs = {int(nt.pitch) % 12 for nt in midi_notes}
+    want_pitches = Counter(n.midi for n in logical_notes)
+    got_pitches = Counter(int(nt.pitch) for nt in midi_notes)
+    pitch_ok = got_pitches == want_pitches
+
+    want_by_pitch: dict[int, list[tuple[float, float]]] = {}
+    for n in logical_notes:
+        s_sec = _ql_to_seconds(float(n.exact_start_ql), tempo_segments)
+        e_sec = _ql_to_seconds(float(n.exact_end_ql), tempo_segments)
+        want_by_pitch.setdefault(int(n.midi), []).append((s_sec, e_sec))
+    got_by_pitch: dict[int, list[tuple[float, float]]] = {}
+    for nt in midi_notes:
+        got_by_pitch.setdefault(int(nt.pitch), []).append((float(nt.start), float(nt.end)))
+
+    timing_ok = pitch_ok
+    if timing_ok:
+        for pitch_midi, exp_list in want_by_pitch.items():
+            exp_list.sort()
+            got_list = sorted(got_by_pitch.get(pitch_midi, []))
+            for (exp_s, exp_e), (got_s, got_e) in zip(exp_list, got_list):
+                if abs(got_s - exp_s) > 0.05 or abs(got_e - exp_e) > 0.05:
+                    timing_ok = False
+                    break
+            if not timing_ok:
+                break
+
     got_dur_s = float(sum(float(nt.end) - float(nt.start) for nt in midi_notes))
     n_want = len(logical_notes)
     n_got = len(midi_notes)
     dur_tol = max(0.05, 0.002 * want_dur_s)
     dur_ok = abs(got_dur_s - want_dur_s) <= dur_tol
-    midi_ok = (n_got == n_want) and (got_pcs == want_pcs) and dur_ok
+    midi_ok = (n_got == n_want) and (got_pcs == want_pcs) and pitch_ok and timing_ok and dur_ok
 
     return {
         "ok": bool(xml_ok and midi_ok),
@@ -1024,6 +1053,8 @@ def verify_roundtrip(
             "n_want": n_want,
             "n_got": n_got,
             "pc_match": got_pcs == want_pcs,
+            "pitch_match": bool(pitch_ok),
+            "timing_ok": bool(timing_ok),
             "dur_want_s": round(want_dur_s, 3),
             "dur_got_s": round(got_dur_s, 3),
             "dur_ok": bool(dur_ok),

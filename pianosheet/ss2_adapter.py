@@ -28,6 +28,7 @@ from pianosheet.common import (
     get_python_exe,
     get_ss2_snapshot_dir,
     subprocess_text_kwargs,
+    validate_song_id,
 )
 
 SECTION_DISPLAY_NAMES: dict[str, str] = {
@@ -269,6 +270,7 @@ def load_blueprint_from_ss2(
     vocal_octave_shift: str = "auto",
 ) -> SongBlueprint:
     """Load SheetSage2 JSON/LAB artifacts into a unified SongBlueprint."""
+    validate_song_id(song_id)
     events_path = ss2_dir / "events.json"
     pb_path = ss2_dir / "playback.json"
     if not events_path.is_file() or not pb_path.is_file():

@@ -670,17 +670,17 @@ audio { width: 100%; height: 32px; }
 /* Unified Transport Card */
 .transport-card {
   flex: 0 0 auto;
-  padding: 7px 14px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+  padding: 6px 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
 }
 .transport-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px 14px;
+  gap: 8px 12px;
 }
-.transport-btns { display: flex; gap: 6px; }
-.transport-btn { padding: 6px 14px; font-size: 12px; font-weight: 700; }
+.transport-btns { display: flex; gap: 4px; }
+.transport-btn { padding: 4px 11px; font-size: 13px; font-weight: 700; min-width: 34px; }
 .transport-seek-wrap {
   flex: 1;
   min-width: 200px;
@@ -700,10 +700,54 @@ audio { width: 100%; height: 32px; }
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 8px;
-  margin-top: 6px;
-  padding-top: 6px;
+  gap: 5px 10px;
+  margin-top: 5px;
+  padding-top: 5px;
   border-top: 1px solid var(--border);
+}
+.transport-modes-row .practice-bar {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+  gap: 6px 8px;
+}
+.midi-mode-select:disabled {
+  display: none;
+}
+.more-menu {
+  min-width: 150px;
+}
+.stage-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.display-settings-popover {
+  min-width: 260px;
+  max-width: min(320px, 92vw);
+  padding: 10px 12px;
+  z-index: 40;
+}
+.settings-section + .settings-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.settings-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 4px;
+}
+.settings-grid .compact-select {
+  width: 100%;
+}
+.hand-legend-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 .transport-mode-actions { display: flex; align-items: center; gap: 8px; }
 .stem-extract-inline { display: flex; align-items: center; gap: 6px; }
@@ -851,11 +895,31 @@ audio { width: 100%; height: 32px; }
   color-scheme: light;
   background: #ffffff;
   color: #111827;
+  --jianpu-ink: #111827;
+  --jianpu-muted: #64748b;
+  --jianpu-chord: #0f172a;
+  --jianpu-lyric: #b45309;
+  --jianpu-barline: #334155;
+  --jianpu-active: #0284c7;
+  --jianpu-cursor-fill: rgba(2, 132, 199, 0.16);
+  --jianpu-cursor-stroke: #0284c7;
+  --jianpu-badge-bg: #f1f5f9;
+  --jianpu-badge-border: #94a3b8;
 }
 .osmd-wrap.sheet-dark {
   color-scheme: dark;
   background: #14171f;
   color: #f1f5f9;
+  --jianpu-ink: #f1f5f9;
+  --jianpu-muted: #94a3b8;
+  --jianpu-chord: #e2e8f0;
+  --jianpu-lyric: #fbbf24;
+  --jianpu-barline: #64748b;
+  --jianpu-active: #38bdf8;
+  --jianpu-cursor-fill: rgba(56, 189, 248, 0.20);
+  --jianpu-cursor-stroke: #38bdf8;
+  --jianpu-badge-bg: #1e293b;
+  --jianpu-badge-border: #475569;
 }
 .osmd-wrap.sheet-dark #osmd-container {
   filter: invert(0.92) hue-rotate(180deg);
@@ -1555,4 +1619,128 @@ body.stand-focus-mode #stage-workspace {
   background: rgba(56, 189, 248, 0.24);
   border-color: #38bdf8;
   color: #e0f2fe;
+}
+
+/* ---- Jianpu (Numbered Musical Notation) Renderer ---- */
+.jianpu-container {
+  width: 100%;
+  min-width: 320px;
+  color: var(--jianpu-ink);
+  font-family: "Noto Sans TC", "Microsoft JhengHei", "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+  padding-bottom: 24px;
+}
+.jianpu-header {
+  text-align: center;
+  margin-bottom: 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--jianpu-barline) 25%, transparent);
+}
+.jianpu-title {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--jianpu-ink);
+  margin-bottom: 4px;
+}
+.jianpu-meta {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--jianpu-muted);
+}
+.jianpu-system-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-bottom: 10px;
+  overflow: visible;
+}
+.jianpu-cursor-bar {
+  fill: var(--jianpu-cursor-fill);
+  stroke: var(--jianpu-cursor-stroke);
+  stroke-width: 1;
+}
+.jianpu-note-active text,
+.jianpu-note-active circle {
+  fill: var(--jianpu-active) !important;
+}
+.jianpu-note-active line {
+  stroke: var(--jianpu-active) !important;
+}
+.jianpu-measure-hit {
+  cursor: pointer;
+}
+
+@media print {
+  body.printing-jianpu {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+  body.printing-jianpu .sidebar,
+  body.printing-jianpu .song-header-card,
+  body.printing-jianpu .transport-bar,
+  body.printing-jianpu .practice-bar,
+  body.printing-jianpu .preview-mode-bar,
+  body.printing-jianpu #stand-focus-bar,
+  body.printing-jianpu #stage-splitter,
+  body.printing-jianpu #piano-pane,
+  body.printing-jianpu #pdf-wrap,
+  body.printing-jianpu #osmd-container,
+  body.printing-jianpu #osmd-status,
+  body.printing-jianpu #practice-ab-overlay,
+  body.printing-jianpu #practice-countin-overlay,
+  body.printing-jianpu .modal-backdrop,
+  body.printing-jianpu .lyric-popover,
+  body.printing-jianpu .lyrics-toast {
+    display: none !important;
+  }
+  body.printing-jianpu .app,
+  body.printing-jianpu .main,
+  body.printing-jianpu #viewer-body,
+  body.printing-jianpu #stage-workspace,
+  body.printing-jianpu #sheet-pane,
+  body.printing-jianpu #osmd-wrap,
+  body.printing-jianpu #osmd-stage-inner {
+    display: block !important;
+    position: static !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+    box-shadow: none !important;
+  }
+  body.printing-jianpu #osmd-wrap {
+    --jianpu-ink: #111827;
+    --jianpu-muted: #475569;
+    --jianpu-chord: #0f172a;
+    --jianpu-lyric: #92400e;
+    --jianpu-barline: #334155;
+    --jianpu-active: #111827;
+    --jianpu-badge-bg: #f1f5f9;
+    --jianpu-badge-border: #94a3b8;
+  }
+  body.printing-jianpu #jianpu-container {
+    display: block !important;
+    width: 100% !important;
+    padding: 0 !important;
+  }
+  body.printing-jianpu .jianpu-cursor-bar {
+    display: none !important;
+  }
+  body.printing-jianpu .jianpu-system-svg {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    width: 100% !important;
+    height: auto !important;
+  }
 }

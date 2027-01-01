@@ -260,13 +260,23 @@
           </div>
           <div class="head-actions">
             <div id="view-tabs" class="tabs"></div>
+            <div id="sheet-mode-group" class="seg-group">
+              <button id="mode-osmd-btn" type="button" class="seg-btn active">🎼 五線譜</button>
+              <button id="mode-jianpu-btn" type="button" class="seg-btn">🔢 數字簡譜</button>
+              <button id="mode-pdf-btn" type="button" class="seg-btn">📄 PDF</button>
+            </div>
             <button id="toggle-lyrics-panel-btn" type="button" class="btn btn-ghost small">✏️ 歌詞</button>
             <div class="dropdown-wrap">
-              <button id="download-menu-btn" type="button" class="btn btn-ghost small">⬇ 下載檔案 ▾</button>
+              <button id="download-menu-btn" type="button" class="btn btn-ghost small">⬇ 下載 ▾</button>
               <div id="download-menu" class="dropdown-menu hidden"></div>
             </div>
-            <button id="toggle-verify-btn" type="button" class="btn btn-ghost small">🛠 驗證對照 ▾</button>
-            <button id="collapse-song-header-btn" type="button" class="btn btn-ghost small" title="收折曲目與難度列（釋放畫面高度）">▴ 收折</button>
+            <div class="dropdown-wrap">
+              <button id="header-more-btn" type="button" class="btn btn-ghost small" title="更多工具">⋯</button>
+              <div id="header-more-menu" class="dropdown-menu more-menu hidden">
+                <button id="toggle-verify-btn" type="button" class="dl-link">🛠 驗證對照 ▾</button>
+              </div>
+            </div>
+            <button id="collapse-song-header-btn" type="button" class="btn btn-ghost small" title="收折曲目與難度列（釋放畫面高度）">▴</button>
           </div>
         </div>
 
@@ -274,19 +284,18 @@
           <div class="variant-group">
             <span class="variant-label">難度</span>
             <div id="profile-pills" class="variant-pills">
+              <button type="button" class="vp-btn" data-profile="accomp_novice">入門</button>
+              <button type="button" class="vp-btn" data-profile="accomp_beginner">普通</button>
               <button type="button" class="vp-btn" data-profile="original">原汁原味</button>
-              <button type="button" class="vp-btn" data-profile="accomp_novice">伴奏・入門</button>
-              <button type="button" class="vp-btn" data-profile="accomp_beginner">伴奏・普通</button>
-              <button type="button" class="vp-btn" data-profile="solo_novice">獨奏・入門</button>
-              <button type="button" class="vp-btn" data-profile="solo_beginner">獨奏・普通</button>
-              <button type="button" class="vp-btn" data-profile="solo_standard">獨奏・標準</button>
-              <button type="button" class="vp-btn" data-profile="solo_concert">獨奏・進階</button>
+              <button type="button" class="vp-btn" data-profile="solo_novice">入門</button>
+              <button type="button" class="vp-btn" data-profile="solo_standard">標準</button>
+              <button type="button" class="vp-btn" data-profile="solo_concert">進階</button>
             </div>
           </div>
           <div class="variant-group">
             <div class="variant-pills">
               <button type="button" class="vk-btn active" data-key="original">原調</button>
-              <button type="button" class="vk-btn" data-key="c_am">白鍵 (C/Am)</button>
+              <button type="button" class="vk-btn" data-key="c_am" title="自動移調至 C 大調 / A 小調（少黑鍵）">自動移調</button>
             </div>
             <label class="inline-check">
               <input id="fingering-check" type="checkbox" />
@@ -318,9 +327,9 @@
       <section id="stem-mixer-card" class="card transport-card">
         <div class="transport-row">
           <div class="transport-btns">
-            <button id="btn-play" type="button" class="btn btn-primary transport-btn">▶ 播放</button>
-            <button id="btn-pause" type="button" class="btn btn-ghost transport-btn">⏸ 暫停</button>
-            <button id="btn-stop" type="button" class="btn btn-ghost transport-btn">⏹ 停止</button>
+            <button id="btn-play" type="button" class="btn btn-primary transport-btn" title="播放 (Space)">▶</button>
+            <button id="btn-pause" type="button" class="btn btn-ghost transport-btn" title="暫停 (Space)">⏸</button>
+            <button id="btn-stop" type="button" class="btn btn-ghost transport-btn" title="停止 (Esc)">⏹</button>
           </div>
           <div class="transport-seek-wrap">
             <span id="transport-now" class="time-text">0:00</span>
@@ -338,26 +347,57 @@
               </select>
             </label>
             <span id="stem-status" class="muted small"></span>
-            <span class="muted small shortcut-hint">Space 播放/暫停 · Esc 停止</span>
           </div>
         </div>
 
         <div class="transport-modes-row">
           <div id="stem-presets" class="variant-pills">
-            <span class="variant-label">播放模式</span>
-            <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="0" data-b="100">🎹 去鋼琴練琴</button>
+            <span class="variant-label">音源</span>
+            <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="0" data-b="100">🎹 去鋼琴聲</button>
             <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="25" data-b="100">💡 鋼琴 25%</button>
             <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="0" data-b="0">🎤 只留人聲</button>
-            <button type="button" class="vp-btn" data-mode="stems" data-v="0" data-p="100" data-b="100">🎶 唱歌去人聲</button>
+            <button type="button" class="vp-btn" data-mode="stems" data-v="0" data-p="100" data-b="100">🎶 去人聲</button>
             <button type="button" class="vp-btn" data-mode="stems" data-v="100" data-p="100" data-b="100">🔊 原曲全開</button>
-            <button type="button" class="vp-btn" data-mode="piano">🎵 合成琴譜</button>
+            <button type="button" class="vp-btn" data-mode="piano">🎵 合成音色</button>
           </div>
           <div class="transport-mode-actions">
             <div id="stem-extract-bar" class="stem-extract-inline hidden">
               <button id="extract-stems-btn" type="button" class="btn btn-ghost small">✨ 補抽練習分軌</button>
               <span id="stem-extract-msg" class="muted small hidden"></span>
             </div>
-            <button id="toggle-sliders-btn" type="button" class="btn btn-ghost small">🎚 滑桿 ▾</button>
+            <button id="toggle-sliders-btn" type="button" class="btn btn-ghost small" title="三軌細調滑桿">🎚 滑桿</button>
+          </div>
+          <!-- Practice Tools inline on same row (wraps gracefully on smaller screens) -->
+          <div id="practice-bar" class="practice-bar">
+            <div id="practice-hand-group" class="practice-group practice-hand-group" role="group" aria-label="左右手跟練切換">
+              <button type="button" class="vp-btn active" data-hand="both" title="雙手播放（完整合成音色）">🎹 雙手</button>
+              <button type="button" class="vp-btn" data-hand="lh" title="只聽左手，靜音右手（自己練習右手）">🟣 只聽左手</button>
+              <button type="button" class="vp-btn" data-hand="rh" title="只聽右手，靜音左手（自己練習左手）">🔵 只聽右手</button>
+            </div>
+            <div class="practice-group">
+              <button id="practice-countin-btn" type="button" class="vp-btn" title="播放前數一小節預備拍 (C)" aria-pressed="false">🥁 預備拍</button>
+            </div>
+            <div class="practice-group practice-ab-group">
+              <button id="practice-ab-a-btn" type="button" class="vp-btn" title="設循環起點 A ([)">A</button>
+              <button id="practice-ab-b-btn" type="button" class="vp-btn" title="設循環終點 B (])">B</button>
+              <button id="practice-ab-toggle-btn" type="button" class="vp-btn" title="啟用或暫停 A–B 循環 (L)" disabled>🔁</button>
+              <button id="practice-ab-clear-btn" type="button" class="vp-btn" title="清除 A–B 循環" disabled>✕</button>
+              <span id="practice-ab-label" class="practice-ab-label muted small"></span>
+            </div>
+            <div id="practice-midi-group" class="practice-group practice-midi-group" role="group" aria-label="USB-MIDI 鍵盤跟彈">
+              <button id="midi-connect-btn" type="button" class="vp-btn" title="連接 USB-MIDI 電鋼琴 (Casio GP-310 等)">🎹 MIDI</button>
+              <select id="midi-device-select" class="compact-select midi-device-select hidden" aria-label="MIDI 輸入裝置"></select>
+              <select id="midi-mode-select" class="compact-select midi-mode-select" aria-label="MIDI 跟彈模式" title="請先連接 USB-MIDI 鍵盤" disabled>
+                <option value="off" selected>MIDI：關閉</option>
+                <option value="wait">⏸ Wait 停等</option>
+                <option value="follow">🎯 自由跟彈</option>
+              </select>
+              <button id="midi-skip-btn" type="button" class="vp-btn hidden" title="跳過目前停等步驟 (Tab)">⏭ 跳過</button>
+              <span id="midi-stats-pill" class="midi-stats-pill hidden" aria-live="polite"></span>
+            </div>
+            <div class="practice-group practice-focus-group">
+              <button id="stand-focus-btn" type="button" class="btn btn-ghost small" title="譜架專注模式 (F)">🎼 專注</button>
+            </div>
           </div>
         </div>
 
@@ -378,40 +418,6 @@
             <input id="slider-band" type="range" min="0" max="100" value="100" />
             <span id="val-band" class="muted small">100%</span>
           </label>
-        </div>
-
-        <!-- Practice Tools Bar: Count-in, Hand Mute, A-B Loop, Sections, Stand Focus -->
-        <div id="practice-bar" class="practice-bar">
-          <div class="practice-group">
-            <button id="practice-countin-btn" type="button" class="vp-btn" title="播放前數一小節預備拍 (C)" aria-pressed="false">🥁 預備拍</button>
-          </div>
-          <div id="practice-hand-group" class="practice-group practice-hand-group" role="group" aria-label="左右手跟練切換">
-            <button type="button" class="vp-btn active" data-hand="both" title="雙手播放（完整合成琴譜）">🎹 雙手</button>
-            <button type="button" class="vp-btn" data-hand="lh" title="只聽左手，靜音右手（自己練習右手）">🟣 只聽左手</button>
-            <button type="button" class="vp-btn" data-hand="rh" title="只聽右手，靜音左手（自己練習左手）">🔵 只聽右手</button>
-          </div>
-          <div class="practice-group practice-ab-group">
-            <button id="practice-ab-a-btn" type="button" class="vp-btn" title="設循環起點 A ([)">A</button>
-            <button id="practice-ab-b-btn" type="button" class="vp-btn" title="設循環終點 B (])">B</button>
-            <button id="practice-ab-toggle-btn" type="button" class="vp-btn" title="啟用或暫停 A–B 循環 (L)" disabled>🔁</button>
-            <button id="practice-ab-clear-btn" type="button" class="vp-btn" title="清除 A–B 循環" disabled>✕</button>
-            <span id="practice-ab-label" class="practice-ab-label muted small"></span>
-          </div>
-          <div id="practice-midi-group" class="practice-group practice-midi-group" role="group" aria-label="USB-MIDI 鍵盤跟彈">
-            <button id="midi-connect-btn" type="button" class="vp-btn" title="連接 USB-MIDI 電鋼琴 (Casio GP-310 等)">🎹 連接 MIDI</button>
-            <select id="midi-device-select" class="compact-select midi-device-select hidden" aria-label="MIDI 輸入裝置"></select>
-            <select id="midi-mode-select" class="compact-select midi-mode-select" aria-label="MIDI 跟彈模式" title="請先連接 USB-MIDI 鍵盤" disabled>
-              <option value="off" selected>MIDI：關閉</option>
-              <option value="wait">⏸ Wait 停等</option>
-              <option value="follow">🎯 自由跟彈</option>
-            </select>
-            <button id="midi-skip-btn" type="button" class="vp-btn hidden" title="跳過目前停等步驟 (Tab)">⏭ 跳過</button>
-            <span id="midi-stats-pill" class="midi-stats-pill hidden" aria-live="polite"></span>
-          </div>
-          <div id="practice-sections-bar" class="practice-sections-bar" aria-label="段落快速跳轉"></div>
-          <div class="practice-group practice-focus-group">
-            <button id="stand-focus-btn" type="button" class="btn btn-ghost small" title="譜架專注模式 (F)">🎼 譜架專注</button>
-          </div>
         </div>
       </section>
 
@@ -436,71 +442,91 @@
         <button id="stand-focus-exit-btn" type="button" class="btn btn-ghost small">✕ 退出專注</button>
       </div>
 
-      <!-- Sheet Controls Bar -->
+      <!-- Slim Stage Utility Bar (Single Row + Display Settings Popover) -->
       <div class="preview-mode-bar">
         <div class="preview-switch">
           <div id="layout-mode-group" class="seg-group">
-            <button id="layout-sheet-btn" type="button" class="seg-btn" data-layout="sheet">🎼 純曲譜</button>
-            <button id="layout-split-btn" type="button" class="seg-btn active" data-layout="split">🎼+🎹 曲譜+鋼琴</button>
-            <button id="layout-piano-btn" type="button" class="seg-btn" data-layout="piano">🎹 純鋼琴</button>
-          </div>
-          <div id="sheet-mode-group" class="seg-group">
-            <button id="mode-osmd-btn" type="button" class="seg-btn active">▶ 互動跟譜</button>
-            <button id="mode-pdf-btn" type="button" class="seg-btn">📄 PDF 預覽</button>
+            <button id="layout-sheet-btn" type="button" class="seg-btn" data-layout="sheet">🎼 純譜</button>
+            <button id="layout-split-btn" type="button" class="seg-btn active" data-layout="split">🎼+🎹 譜+琴</button>
+            <button id="layout-piano-btn" type="button" class="seg-btn" data-layout="piano">🎹 純琴</button>
           </div>
           <div id="sheet-theme-group" class="seg-group">
-            <button id="sheet-light-btn" type="button" class="seg-btn active">☀ 白底黑音符</button>
-            <button id="sheet-dark-btn" type="button" class="seg-btn">🌙 黑底白音符</button>
+            <button id="sheet-light-btn" type="button" class="seg-btn active" title="白底黑音符">☀</button>
+            <button id="sheet-dark-btn" type="button" class="seg-btn" title="黑底白音符（護眼）">🌙</button>
           </div>
-        </div>
-        <div id="osmd-controls" class="osmd-controls">
           <span id="sync-status" class="pill">跟隨：就緒</span>
-          <label id="toggle-lyrics-wrap" class="inline-check">
-            <input id="toggle-lyrics-check" type="checkbox" checked />
-            <span>顯示歌詞</span>
-          </label>
-          <label class="inline-check">
-            <input id="auto-scroll-check" type="checkbox" checked />
-            <span>自動捲動</span>
-          </label>
-          <label class="zoom-ctl">
+          <button id="jianpu-print-btn" type="button" class="btn btn-ghost small hidden" title="列印或另存簡譜 PDF">🖨 列印</button>
+          <div id="practice-sections-bar" class="practice-sections-bar" aria-label="段落快速跳轉"></div>
+        </div>
+        <div class="stage-bar-right">
+          <label class="zoom-ctl" id="zoom-ctl-wrap">
             <span>縮放 <strong id="zoom-val">95%</strong></span>
             <input id="zoom-slider" type="range" min="65" max="130" step="5" value="95" />
           </label>
-        </div>
-        <div id="pdf-controls" class="osmd-controls hidden">
-          <span id="pdf-label" class="muted">PDF 樂譜預覽</span>
-          <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
-        </div>
-        <div id="piano-controls" class="osmd-controls">
-          <span id="hand-legend-lh" class="hand-legend"><span class="hand-dot hand-dot-lh"></span><span class="hand-legend-label">左手</span></span>
-          <span id="hand-legend-rh" class="hand-legend"><span class="hand-dot hand-dot-rh"></span><span class="hand-legend-label">右手</span></span>
-          <select id="piano-range-select" class="compact-select" title="鍵盤顯示範圍">
-            <option value="auto" selected>鍵盤：自動範圍</option>
-            <option value="88">鍵盤：88 鍵</option>
-          </select>
-          <select id="piano-bar-label-select" class="compact-select" title="下落音條標示方式">
-            <option value="solfege" selected>音條：數字 1-7</option>
-            <option value="note">音條：英文 C-B</option>
-            <option value="fingering">音條：指法 1-5</option>
-            <option value="none">音條：不顯示</option>
-          </select>
-          <select id="piano-label-select" class="compact-select" title="白鍵標示方式">
-            <option value="solfege" selected>琴鍵：數字 1-7</option>
-            <option value="note">琴鍵：英文 C-B</option>
-            <option value="none">琴鍵：不顯示</option>
-          </select>
-          <select id="piano-solfege-system-select" class="compact-select" title="簡譜唱名系統">
-            <option value="fixed" selected>簡譜：固定調 (C=1)</option>
-            <option value="movable">簡譜：首調 (1=主音)</option>
-          </select>
-          <span id="piano-solfege-key-badge" class="pill solfege-key-badge hidden"></span>
-          <select id="ktv-font-size-select" class="compact-select" title="卡拉OK字幕大小">
-            <option value="16">字幕：小</option>
-            <option value="22" selected>字幕：中</option>
-            <option value="28">字幕：大</option>
-            <option value="34">字幕：特大</option>
-          </select>
+          <div class="dropdown-wrap">
+            <button id="display-settings-btn" type="button" class="btn btn-ghost small">⚙ 顯示設定 ▾</button>
+            <div id="display-settings-popover" class="dropdown-menu display-settings-popover hidden">
+              <div id="osmd-controls" class="settings-section">
+                <div class="dl-group-title">樂譜顯示</div>
+                <div class="settings-grid">
+                  <label id="toggle-lyrics-wrap" class="inline-check">
+                    <input id="toggle-lyrics-check" type="checkbox" checked />
+                    <span>顯示歌詞</span>
+                  </label>
+                  <label class="inline-check">
+                    <input id="auto-scroll-check" type="checkbox" checked />
+                    <span>自動捲動</span>
+                  </label>
+                  <select id="jianpu-system-select" class="compact-select hidden" title="數字簡譜調性記譜">
+                    <option value="movable" selected>簡譜：首調 (1=主音)</option>
+                    <option value="fixed">簡譜：固定調 (1=C)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="pdf-controls" class="settings-section hidden">
+                <div class="dl-group-title">PDF 預覽</div>
+                <div class="settings-grid">
+                  <span id="pdf-label" class="muted small">PDF 樂譜預覽</span>
+                  <a id="pdf-open-link" class="btn btn-ghost small" target="_blank" rel="noopener">↗ 新分頁開啟 PDF</a>
+                </div>
+              </div>
+              <div id="piano-controls" class="settings-section">
+                <div class="dl-group-title">瀑布流與鍵盤</div>
+                <div class="settings-grid">
+                  <div class="hand-legend-row">
+                    <span id="hand-legend-lh" class="hand-legend"><span class="hand-dot hand-dot-lh"></span><span class="hand-legend-label">左手</span></span>
+                    <span id="hand-legend-rh" class="hand-legend"><span class="hand-dot hand-dot-rh"></span><span class="hand-legend-label">右手</span></span>
+                    <span id="piano-solfege-key-badge" class="pill solfege-key-badge hidden"></span>
+                  </div>
+                  <select id="piano-range-select" class="compact-select" title="鍵盤顯示範圍">
+                    <option value="auto" selected>鍵盤：自動範圍</option>
+                    <option value="88">鍵盤：88 鍵</option>
+                  </select>
+                  <select id="piano-bar-label-select" class="compact-select" title="下落音條標示方式">
+                    <option value="solfege" selected>音條：數字 1-7</option>
+                    <option value="note">音條：英文 C-B</option>
+                    <option value="fingering">音條：指法 1-5</option>
+                    <option value="none">音條：不顯示</option>
+                  </select>
+                  <select id="piano-label-select" class="compact-select" title="白鍵標示方式">
+                    <option value="solfege" selected>琴鍵：數字 1-7</option>
+                    <option value="note">琴鍵：英文 C-B</option>
+                    <option value="none">琴鍵：不顯示</option>
+                  </select>
+                  <select id="piano-solfege-system-select" class="compact-select" title="簡譜唱名系統">
+                    <option value="fixed" selected>唱名：固定調 (C=1)</option>
+                    <option value="movable">唱名：首調 (1=主音)</option>
+                  </select>
+                  <select id="ktv-font-size-select" class="compact-select" title="卡拉OK字幕大小">
+                    <option value="16">字幕：小</option>
+                    <option value="22" selected>字幕：中</option>
+                    <option value="28">字幕：大</option>
+                    <option value="34">字幕：特大</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -511,6 +537,7 @@
             <div id="osmd-status" class="osmd-status hidden"></div>
             <div id="osmd-stage-inner" class="osmd-stage-inner">
               <div id="osmd-container"></div>
+              <div id="jianpu-container" class="jianpu-container hidden"></div>
               <div id="practice-ab-overlay" class="practice-ab-overlay" aria-hidden="true"></div>
             </div>
           </div>
@@ -650,6 +677,7 @@
   <script src="/static/vendor/fflate.min.js"></script>
   <script src="/static/storage_adapter.js"></script>
   <script src="/static/piano_roll.js"></script>
+  <script src="/static/jianpu_renderer.js"></script>
   <script src="/static/piano_sampler.js"></script>
   <script src="/static/midi_practice.js"></script>
   <script src="/static/lyrics_ui.js"></script>

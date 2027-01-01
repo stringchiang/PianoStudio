@@ -1012,14 +1012,13 @@
         ctx.fillStyle = baseGrad;
         ctx.fillRect(kr.x, hitY + 1, kr.w, kbH - 1);
 
-        if (hand) {
+        if (hand && !isMuted) {
           const pal = COLORS[hand];
           const kg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + kbH);
           kg.addColorStop(0, "#ffffff");
           kg.addColorStop(0.18, pal.white);
           kg.addColorStop(1, pal.black);
           ctx.save();
-          if (isMuted) ctx.globalAlpha = 0.42;
           ctx.fillStyle = kg;
           ctx.fillRect(kr.x, hitY + 1, kr.w, kbH - 1);
           ctx.restore();
@@ -1081,7 +1080,7 @@
           }
           if (m === 60 && this.whiteW >= 14) {
             ctx.font = `700 ${Math.max(8, Math.floor(whiteFontSize * 0.68))}px system-ui, sans-serif`;
-            ctx.fillStyle = hand ? "#0f172a" : "#0284c7";
+            ctx.fillStyle = hand && !isMuted ? "#0f172a" : "#0284c7";
             if (this.solfegeSystem !== "movable" || movableDiatonic) {
               ctx.fillText("C4", cx, hitY + kbH - whiteFontSize - 8);
             } else {
@@ -1093,7 +1092,7 @@
           ctx.font = `700 ${Math.max(8, whiteFontSize - (kr.pc === 0 ? 1 : 0))}px system-ui, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
-          ctx.fillStyle = hand ? "#0f172a" : kr.pc === 0 ? "#0284c7" : "#0f172a";
+          ctx.fillStyle = hand && !isMuted ? "#0f172a" : kr.pc === 0 ? "#0284c7" : "#0f172a";
           ctx.fillText(lbl, cx, hitY + kbH - 6);
         }
       }
@@ -1114,14 +1113,13 @@
         drawRoundedRect(ctx, kr.x, hitY + 1, kr.w, blackH, 3);
         ctx.fill();
 
-        if (hand) {
+        if (hand && !isMuted) {
           const pal = COLORS[hand];
           const bg = ctx.createLinearGradient(0, hitY + 1, 0, hitY + blackH);
           bg.addColorStop(0, pal.white);
           bg.addColorStop(0.35, pal.activeKeyBlack);
           bg.addColorStop(1, pal.black);
           ctx.save();
-          if (isMuted) ctx.globalAlpha = 0.42;
           ctx.fillStyle = bg;
           drawRoundedRect(ctx, kr.x, hitY + 1, kr.w, blackH, 3);
           ctx.fill();
@@ -1200,6 +1198,7 @@
         const baseR = Math.max(14, this.whiteW * 1.1);
         const secPerWn = 240 / Math.max(30, this.bpm);
         for (const [m, info] of activeHands.entries()) {
+          if (this.mutedHands && this.mutedHands[info.hand]) continue;
           const kr = this.keyRects[m];
           if (!kr) continue;
           const pal = COLORS[info.hand] || COLORS.RH;
@@ -1210,7 +1209,7 @@
           const grad = ctx.createRadialGradient(gx, hitY, 1, gx, hitY, r);
           grad.addColorStop(0, `rgba(255, 255, 255, ${(0.95 * intensity).toFixed(3)})`);
           grad.addColorStop(0.32, pal.glow);
-          ctx.globalAlpha = intensity * (this.mutedHands && this.mutedHands[info.hand] ? 0.42 : 1);
+          ctx.globalAlpha = intensity;
           grad.addColorStop(1, "rgba(0, 0, 0, 0)");
           ctx.fillStyle = grad;
           ctx.fillRect(gx - r, hitY - r, r * 2, r * 2);

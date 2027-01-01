@@ -116,6 +116,20 @@ def configure_offline_env(roots: RuntimeRoots) -> dict[str, str]:
     hf_modules_cache = roots.cache_dir / "hf_modules"
     hf_modules_cache.mkdir(parents=True, exist_ok=True)
 
+    bundled_hf = roots.app_dir / "models" / "hf_cache"
+    if roots.fallback_to_localappdata and not bundled_hf.exists():
+        hf_home = roots.cache_dir / "hf_cache"
+        hf_home.mkdir(parents=True, exist_ok=True)
+    else:
+        hf_home = bundled_hf
+
+    bundled_torch = roots.app_dir / "models" / "torch_cache"
+    if roots.fallback_to_localappdata and not bundled_torch.exists():
+        torch_home = roots.cache_dir / "torch_cache"
+        torch_home.mkdir(parents=True, exist_ok=True)
+    else:
+        torch_home = bundled_torch
+
     ffmpeg_dir = roots.app_dir / "runtime" / "ffmpeg"
     ffmpeg_dir_str = str(ffmpeg_dir)
     current_path = os.environ.get("PATH", "")
@@ -139,9 +153,9 @@ def configure_offline_env(roots: RuntimeRoots) -> dict[str, str]:
         "PIANOSHEET_TRACK_A_MODELS_DIR": str(roots.app_dir / "models" / "track_a"),
         "PIANOSHEET_GUIDE_DIR": str(roots.app_dir / "guide"),
         "PIANOSHEET_FFMPEG_EXE": str(ffmpeg_dir / "ffmpeg.exe"),
-        "HF_HOME": str(roots.app_dir / "models" / "hf_cache"),
+        "HF_HOME": str(hf_home),
         "HF_MODULES_CACHE": str(hf_modules_cache),
-        "TORCH_HOME": str(roots.app_dir / "models" / "torch_cache"),
+        "TORCH_HOME": str(torch_home),
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "PYTHONUTF8": "1",

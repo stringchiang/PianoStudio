@@ -129,7 +129,15 @@
   const sheetModeGroup = document.getElementById("sheet-mode-group");
   const sheetThemeGroup = document.getElementById("sheet-theme-group");
   const modeOsmdBtn = document.getElementById("mode-osmd-btn");
+  const modeJianpuBtn = document.getElementById("mode-jianpu-btn");
   const modePdfBtn = document.getElementById("mode-pdf-btn");
+  const jianpuSystemSelect = document.getElementById("jianpu-system-select");
+  const jianpuPrintBtn = document.getElementById("jianpu-print-btn");
+  const displaySettingsBtn = document.getElementById("display-settings-btn");
+  const displaySettingsPopover = document.getElementById("display-settings-popover");
+  const headerMoreBtn = document.getElementById("header-more-btn");
+  const headerMoreMenu = document.getElementById("header-more-menu");
+  const zoomCtlWrap = document.getElementById("zoom-ctl-wrap");
   const sheetLightBtn = document.getElementById("sheet-light-btn");
   const sheetDarkBtn = document.getElementById("sheet-dark-btn");
   const osmdControls = document.getElementById("osmd-controls");
@@ -151,6 +159,7 @@
   const osmdStageInner = document.getElementById("osmd-stage-inner");
   const osmdStatus = document.getElementById("osmd-status");
   const osmdContainer = document.getElementById("osmd-container");
+  const jianpuContainer = document.getElementById("jianpu-container");
   const pdfWrap = document.getElementById("pdf-wrap");
   const pdfFrame = document.getElementById("pdf-frame");
   const pdfLabel = document.getElementById("pdf-label");
@@ -177,7 +186,8 @@
   let activeFingering = false;
   let variantBusy = false;
   let pendingVariantRefresh = false;
-  let previewMode = "osmd"; // "osmd" | "pdf"
+  let previewMode = "osmd"; // "osmd" | "jianpu" | "pdf"
+  let jianpuSystem = "movable"; // "movable" | "fixed"
   let sheetTheme = "light"; // "light" | "dark"
   let stageLayout = "split"; // "sheet" | "split" | "piano"
   let pianoRangeMode = "auto"; // "auto" | "88"
@@ -209,6 +219,10 @@
     if (savedLabel === "solfege" || savedLabel === "note" || savedLabel === "none") pianoLabelMode = savedLabel;
     const savedSolfegeSys = localStorage.getItem("pianosheet_solfege_system");
     if (savedSolfegeSys === "fixed" || savedSolfegeSys === "movable") pianoSolfegeSystem = savedSolfegeSys;
+    const savedPreviewMode = localStorage.getItem("pianosheet_preview_mode");
+    if (savedPreviewMode === "osmd" || savedPreviewMode === "jianpu") previewMode = savedPreviewMode;
+    const savedJianpuSys = localStorage.getItem("pianosheet_jianpu_system");
+    if (savedJianpuSys === "fixed" || savedJianpuSys === "movable") jianpuSystem = savedJianpuSys;
     songHeaderCollapsed = localStorage.getItem("pianosheet_header_collapsed") === "1";
     const savedSongId = localStorage.getItem("pianosheet_last_song_id");
     if (savedSongId) activeSongId = savedSongId;
@@ -277,6 +291,14 @@
   if (pianoBarLabelSelect) pianoBarLabelSelect.value = pianoBarLabelMode;
   if (pianoLabelSelect) pianoLabelSelect.value = pianoLabelMode;
   if (pianoSolfegeSystemSelect) pianoSolfegeSystemSelect.value = pianoSolfegeSystem;
+  if (jianpuSystemSelect) jianpuSystemSelect.value = jianpuSystem;
+  const jianpuView =
+    typeof window !== "undefined" && window.JianpuRenderer && jianpuContainer
+      ? new window.JianpuRenderer.JianpuView(jianpuContainer, {
+          system: jianpuSystem,
+          zoom: zoomPct / 100,
+        })
+      : null;
   if (zoomSlider) zoomSlider.value = String(zoomPct);
   if (zoomVal) zoomVal.textContent = `${zoomPct}%`;
   if (autoScrollCheck) autoScrollCheck.checked = autoScrollEnabled;
@@ -285,7 +307,12 @@
   if (sliderPiano) sliderPiano.value = String(savedStemGains.p);
   if (sliderBand) sliderBand.value = String(savedStemGains.b);
   let pendingOsmdXml = null;
+  let currentXmlText = "";
   let osmdRenderedKey = "";
+  let jianpuRenderedKey = "";
+  let practiceNotifiedXmlKey = "";
+  let jianpuLastWidth = 0;
+  let pendingSwitchResume = null; // { songId, wn, wasPlaying, source }
   let pendingDeleteId = null;
   let prevDoneCount = 0;
   let pollTimer = null;
@@ -557,6 +584,7 @@
   }
 
   function hydrateSongPrefs(song) {
+    pendingSwitchResume = null;
     practiceCtrl?.onScoreReset?.();
     hydratedSongId = song ? song.song_id : null;
     activeProfile = "original";
@@ -565,16 +593,17 @@
     activeViewKey = null;
     if (!song) return;
 
-    const validProfiles = new Set(["original", "accomp_novice", "accomp_beginner", "solo_novice", "solo_beginner", "solo_standard", "solo_concert"]);
+    const validProfiles = new Set(["original", "accomp_novice", "accomp_beginner", "solo_novice", "solo_standard", "solo_concert"]);
     const validViewKeys = new Set(["a_piano", "variant_solo", "b_piano", "b_leadsheet"]);
     const saved = songPrefsMap[song.song_id];
     let restoredExistingVariant = false;
-    if (saved && typeof saved === "object" && validProfiles.has(saved.profile)) {
+    const savedProfile = saved?.profile === "solo_beginner" ? "solo_novice" : saved?.profile;
+    if (saved && typeof saved === "object" && validProfiles.has(savedProfile)) {
       const km = saved.keyMode === "c_am" ? "c_am" : "original";
       const fg = Boolean(saved.fingering);
-      const vkey = makeVariantKey(saved.profile, km, fg);
+      const vkey = makeVariantKey(savedProfile, km, fg);
       if (vkey === "original__original__f0" || Boolean(song.variants?.[vkey])) {
-        activeProfile = saved.profile;
+        activeProfile = savedProfile;
         activeKeyMode = km;
         activeFingering = fg;
         restoredExistingVariant = vkey !== "original__original__f0";
@@ -955,19 +984,15 @@
       librarySelectAllBtn.disabled = filtered.length === 0;
     }
     if (librarySelCount) {
-      const effectiveCount = selectedSongIds.size > 0 ? selectedSongIds.size : activeSongId ? 1 : 0;
-      librarySelCount.textContent = String(effectiveCount);
+      librarySelCount.textContent = String(selectedSongIds.size);
     }
     if (libraryQrShareBtn) {
-      libraryQrShareBtn.disabled = songs.length === 0;
+      libraryQrShareBtn.disabled = selectedSongIds.size === 0;
     }
   }
 
   function getSelectedSongIdsForShare() {
-    if (selectedSongIds.size > 0) {
-      return songs.filter((s) => selectedSongIds.has(s.song_id)).map((s) => s.song_id);
-    }
-    return activeSongId ? [activeSongId] : [];
+    return songs.filter((s) => selectedSongIds.has(s.song_id)).map((s) => s.song_id);
   }
 
   librarySearchInput?.addEventListener("input", () => {
@@ -1292,22 +1317,45 @@
     }
     return ms[ms.length - 1].audio_end_s;
   }
-  function scrollCursorIntoView() {
-    if (!autoScrollCheck.checked || !osmd?.cursor?.cursorElement) return;
+  function scrollElementIntoViewInWrap(el, opts = {}) {
+    if (!autoScrollCheck.checked || !el) return;
     if (practiceCtrl?.isAutoScrollSuppressed?.()) return;
-    const cRect = osmd.cursor.cursorElement.getBoundingClientRect();
+    const cRect = el.getBoundingClientRect();
     const wRect = osmdWrap.getBoundingClientRect();
     if (cRect.height === 0 && cRect.width === 0) return;
     const relTop = cRect.top - wRect.top;
     if (relTop < wRect.height * 0.22 || relTop > wRect.height * 0.72) {
-      osmdWrap.scrollTop += relTop - wRect.height * 0.35;
+      const delta = relTop - wRect.height * 0.35;
+      const targetTop = Math.max(0, osmdWrap.scrollTop + delta);
+      const useInstant = Boolean(opts.instant) || Math.abs(delta) > wRect.height * 0.85;
+      if (useInstant && typeof osmdWrap.scrollTo === "function") {
+        osmdWrap.scrollTo({ top: targetTop, behavior: "instant" });
+      } else {
+        osmdWrap.scrollTop = targetTop;
+      }
     }
   }
-  function syncCursorToTime(t, mode) {
+  function scrollCursorIntoView(opts = {}) {
+    scrollElementIntoViewInWrap(osmd?.cursor?.cursorElement, opts);
+  }
+  function syncCursorToTime(t, mode, opts = {}) {
+    if (previewMode === "jianpu") {
+      const wn = timeToWholeNotes(t, mode);
+      const prevIdx = jianpuView ? jianpuView.activeIdx : -1;
+      const cursorEl = jianpuView?.syncToWn?.(wn);
+      if (cursorEl && (opts.forceScroll || (jianpuView && jianpuView.activeIdx !== prevIdx))) {
+        scrollElementIntoViewInWrap(cursorEl, opts);
+      }
+      return;
+    }
     if (!osmd?.cursor || !cursorTimeline.length) return;
     const wn = timeToWholeNotes(t, mode);
     const target = findStepIndex(wn);
-    if (target < 0 || target === currentStep) return;
+    if (target < 0) return;
+    if (target === currentStep) {
+      if (opts.forceScroll) scrollCursorIntoView(opts);
+      return;
+    }
     if (target === currentStep + 1) {
       osmd.cursor.next();
     } else if (target > currentStep && target - currentStep <= 48) {
@@ -1319,9 +1367,14 @@
     currentStep = target;
     osmd.cursor.show();
     highlightCurrentNotes();
-    scrollCursorIntoView();
+    scrollCursorIntoView(opts);
   }
   function resetCursorToStart() {
+    if (previewMode === "jianpu") {
+      jianpuView?.resetCursor?.();
+      osmdWrap.scrollTop = 0;
+      return;
+    }
     if (!osmd?.cursor || !cursorTimeline.length) return;
     osmd.cursor.reset();
     osmd.cursor.show();
@@ -1498,7 +1551,7 @@
           ? "▶ 單手跟練（只聽左手）"
           : handPracticeMode === "rh"
           ? "▶ 單手跟練（只聽右手）"
-          : "▶ 跟隨合成琴譜";
+          : "▶ 跟隨合成音色";
       stopRaf();
       rafId = requestAnimationFrame(transportTick);
       acquireWakeLock();
@@ -1511,6 +1564,9 @@
   }
   function canUseSingleHandSplit() {
     return Boolean(pianoSampler && pianoRoll?.getHandSplitMeta?.()?.canSplitHands);
+  }
+  function shouldUseScoreSampler() {
+    return Boolean(pianoSampler && (handPracticeMode !== "both" || activeViewKey === "b_leadsheet"));
   }
   function syncHandPracticeUi() {
     const canSplit = canUseSingleHandSplit();
@@ -1533,7 +1589,7 @@
       } else if (m === "rh") {
         btn.title = "只聽右手，靜音左手（自己練習左手）";
       } else {
-        btn.title = "雙手播放（完整合成琴譜）";
+        btn.title = "雙手播放（完整合成音色）";
       }
       btn.classList.toggle("active", m === handPracticeMode);
     });
@@ -1600,7 +1656,7 @@
       updateTransportReadout(targetPianoSec, getPianoDuration());
       syncVisualsToTime(targetPianoSec, "piano", wasPlaying);
       rebuildMidiPracticeEngines({ preserveSec: targetPianoSec });
-      window.LyricsUI?.showToast?.("已切至合成琴譜單手跟練", "info", 2800);
+      window.LyricsUI?.showToast?.("已切至合成音色單手跟練", "info", 2800);
       practiceCtrl?.notifyExternalSeek?.(targetPianoSec);
       if (wasPlaying) {
         unlockAudioContextSync();
@@ -1610,9 +1666,11 @@
     }
 
     const st = getActivePlaybackState();
-    const wasPlaying = st.playing && (transportSource === "piano" || st.path === "midi_wait");
+    const wasPlaying = (st.playing || transportStarting) && (transportSource === "piano" || st.path === "midi_wait");
     const cur = transportSource === "piano" || st.path === "midi_wait" ? st.t : samplerOffsetSec;
 
+    playRequestGen += 1;
+    transportStarting = false;
     if (waitPlaying) stopMidiWait(false);
     stopPianoSampler(false);
     stopPianoWa(false);
@@ -1711,7 +1769,7 @@
       pianoWa.duration = dur;
       pianoWa.playing = true;
       activeAudioMode = "piano";
-      syncStatus.textContent = "▶ 跟隨合成琴譜";
+      syncStatus.textContent = "▶ 跟隨合成音色";
       stopRaf();
       rafId = requestAnimationFrame(transportTick);
       acquireWakeLock();
@@ -1722,6 +1780,7 @@
     }
   }
   let playRequestGen = 0;
+  let transportStarting = false;
   let practiceCtrl = null;
 
   // ---- Project 4: USB-MIDI Practice (Wait Mode & Live Follow) ----
@@ -2143,7 +2202,7 @@
     if (!audioPiano.paused && !audioPiano.ended && !pianoSampler?.isPlaying?.() && !pianoWa.playing) {
       return { t: audioPiano.currentTime || 0, mode: "piano", path: "piano_html", playing: true };
     }
-    if (pianoSampler?.isPlaying?.() || (handPracticeMode !== "both" && pianoSampler)) {
+    if (pianoSampler?.isPlaying?.() || shouldUseScoreSampler()) {
       return {
         t: getSamplerCurrentTime(),
         mode: "piano",
@@ -2201,7 +2260,7 @@
       }
       return true;
     }
-    if (handPracticeMode !== "both" && pianoSampler) {
+    if (shouldUseScoreSampler()) {
       const ctx = unlockAudioContextSync();
       if (!ctx) return false;
       try {
@@ -2253,6 +2312,7 @@
     practiceCtrl.startCountInThenPlay();
   }
   function stopAllPlayback(resetToStart = false) {
+    if (resetToStart) pendingSwitchResume = null;
     // User-initiated stop ALWAYS takes priority over A-B wrapInProgress and Count-in
     if (midiPracticeMode === "follow" && followEval) {
       showFollowSummaryToastIfNeeded();
@@ -2262,6 +2322,7 @@
       }
     }
     playRequestGen += 1;
+    transportStarting = false;
     practiceCtrl?.cancelCountIn?.();
     practiceCtrl?.setWrapInProgress?.(false);
     stopMidiWait(resetToStart);
@@ -2718,12 +2779,15 @@
       }
     }
 
+    const myGen = ++playRequestGen;
+    transportStarting = true;
+    try {
     const resolvedStems = resolveActiveStemsEntry(song, activeTransposeSemitones);
     if (transportSource === "stems" && resolvedStems.entry) {
       stopPianoSampler(false);
       stopPianoWa(false);
       if (!stemPlaying) await startStemPlayback(song, stemOffsetSec, startAtCtxTime);
-    } else if (handPracticeMode !== "both" && pianoSampler) {
+    } else if (shouldUseScoreSampler()) {
       stopStemNodes(false);
       stopPianoWa(false);
       if (!audioPiano.paused) audioPiano.pause();
@@ -2748,16 +2812,33 @@
       const startPos = audioPiano.currentTime || 0;
       try {
         await audioPiano.play();
-      } catch (_err) {
+      } catch (err) {
+        if (myGen !== playRequestGen || err?.name === "AbortError") {
+          try { audioPiano.pause(); } catch { /* ignore */ }
+          return;
+        }
         pianoWa.useFallback = true;
         try { audioPiano.pause(); } catch { /* ignore */ }
         await startPianoWaPlayback(url, startPos, getSpeed());
         return;
       }
+      if (myGen !== playRequestGen || shouldUseScoreSampler() || transportSource !== "piano") {
+        try { audioPiano.pause(); } catch { /* ignore */ }
+        return;
+      }
       const checkSeq = pianoWa.seq;
       pianoWa.fallbackTimer = setTimeout(() => {
         pianoWa.fallbackTimer = null;
-        if (checkSeq !== pianoWa.seq || activeAudioMode !== "piano" || pianoWa.playing) return;
+        if (
+          myGen !== playRequestGen ||
+          checkSeq !== pianoWa.seq ||
+          activeAudioMode !== "piano" ||
+          pianoWa.playing ||
+          shouldUseScoreSampler() ||
+          transportSource !== "piano"
+        ) {
+          return;
+        }
         const curAfter = audioPiano.currentTime || 0;
         if (
           audioPiano.paused ||
@@ -2773,10 +2854,14 @@
         }
       }, 400);
     }
+    } finally {
+      if (myGen === playRequestGen) transportStarting = false;
+    }
   }
 
   function pauseActiveTransport() {
     playRequestGen += 1;
+    transportStarting = false;
     practiceCtrl?.cancelCountIn?.();
     practiceCtrl?.setWrapInProgress?.(false);
     if (waitPlaying) {
@@ -2832,7 +2917,7 @@
       updateTransportReadout(clamped, stemDurationSec);
       syncVisualsToTime(clamped, "compare", stemPlaying);
       if (stemPlaying) startStemPlayback(song, clamped);
-    } else if (handPracticeMode !== "both" && pianoSampler) {
+    } else if (shouldUseScoreSampler()) {
       const dur = getPianoDuration();
       const clamped = Math.max(0, Math.min(dur || targetSec, targetSec));
       const wasPlaying = pianoSampler.isPlaying();
@@ -3027,7 +3112,7 @@
       stemDurationSec = resolved.entry.duration_s || song.stems.duration_s || stemDurationSec || 0;
       if (!stemPlaying) updateTransportReadout(stemOffsetSec, stemDurationSec);
     } else if (!isCurrentlyPlaying()) {
-      const curP = handPracticeMode !== "both" ? samplerOffsetSec : (audioPiano.currentTime || 0);
+      const curP = shouldUseScoreSampler() ? samplerOffsetSec : (audioPiano.currentTime || 0);
       updateTransportReadout(curP, getPianoDuration());
     }
     applyStemGains();
@@ -3041,28 +3126,52 @@
       const mode = btn.dataset.mode;
       if (mode === "piano") {
         const wasPlaying = isCurrentlyPlaying();
-        practiceCtrl?.notifyExternalSeek?.(getActivePlaybackState().t);
-        stopStemNodes(false);
+        const switchingFromStems = transportSource !== "piano";
+        let targetPianoSec = getActivePlaybackState().t;
+        if (switchingFromStems) {
+          const curAudioSec = getStemCurrentTime();
+          const wn = timeToWholeNotes(curAudioSec, "compare");
+          const bpm = currentSyncMap?.bpm || 120;
+          targetPianoSec = window.PianoSampler?.wnToPianoSec
+            ? window.PianoSampler.wnToPianoSec(wn, bpm)
+            : Math.max(0, wn * (240 / bpm));
+          stopStemNodes(false);
+          stopRaf();
+          samplerOffsetSec = targetPianoSec;
+          pianoWa.offsetSec = targetPianoSec;
+          if (audioPiano.dataset.src) {
+            try { audioPiano.currentTime = targetPianoSec; } catch { /* ignore */ }
+          }
+        }
         transportSource = "piano";
         preferredTransportSource = "piano";
         persistTransportPrefs();
         highlightPresetButtons();
-        if (wasPlaying) playActiveTransport();
+        if (switchingFromStems) {
+          updateTransportReadout(targetPianoSec, getPianoDuration());
+          syncVisualsToTime(targetPianoSec, "piano", wasPlaying);
+          practiceCtrl?.notifyExternalSeek?.(targetPianoSec);
+          if (wasPlaying) {
+            unlockAudioContextSync();
+            playActiveTransport();
+          }
+        }
       } else {
         const wasPlaying = isCurrentlyPlaying();
         const switchingFromPiano = transportSource !== "stems";
-        if (switchingFromPiano && handPracticeMode !== "both") {
+        if (switchingFromPiano) {
           const curPianoSec = getActivePlaybackState().t;
           const wn = timeToWholeNotes(curPianoSec, "piano");
           stemOffsetSec = wnToAudioSeconds(wn);
           stopPianoSampler(false);
-          handPracticeMode = "both";
-          syncHandPracticeUi();
-          rebuildMidiPracticeEngines({ preserveSec: curPianoSec });
-        } else if (switchingFromPiano) {
-          stopPianoSampler(false);
           stopPianoWa(false);
           if (!audioPiano.paused) audioPiano.pause();
+          stopRaf();
+          if (handPracticeMode !== "both") {
+            handPracticeMode = "both";
+            syncHandPracticeUi();
+            rebuildMidiPracticeEngines({ preserveSec: curPianoSec });
+          }
         }
         if (sliderVocals) sliderVocals.value = btn.dataset.v;
         if (sliderPiano) sliderPiano.value = btn.dataset.p;
@@ -3072,10 +3181,14 @@
         preferredTransportSource = "stems";
         persistTransportPrefs();
         highlightPresetButtons();
-        practiceCtrl?.notifyExternalSeek?.(stemOffsetSec);
-        if (switchingFromPiano && wasPlaying) {
-          unlockAudioContextSync();
-          startStemPlayback(song, stemOffsetSec);
+        if (switchingFromPiano) {
+          updateTransportReadout(stemOffsetSec, stemDurationSec || getPianoDuration());
+          syncVisualsToTime(stemOffsetSec, "compare", wasPlaying);
+          practiceCtrl?.notifyExternalSeek?.(stemOffsetSec);
+          if (wasPlaying) {
+            unlockAudioContextSync();
+            startStemPlayback(song, stemOffsetSec);
+          }
         }
       }
     });
@@ -3131,6 +3244,10 @@
     }
   });
   audioPiano.addEventListener("play", () => {
+    if (shouldUseScoreSampler() && (pianoSampler?.isPlaying?.() || transportStarting)) {
+      try { audioPiano.pause(); } catch { /* ignore */ }
+      return;
+    }
     if (waitPlaying) stopMidiWait(false);
     if (stemPlaying) stopStemNodes(false);
     if (pianoSampler?.isPlaying?.()) stopPianoSampler(false);
@@ -3141,14 +3258,15 @@
     }
     if (!audioCompare.paused) audioCompare.pause();
     activeAudioMode = "piano";
-    syncStatus.textContent = "▶ 跟隨合成琴譜";
+    syncStatus.textContent = "▶ 跟隨合成音色";
     stopRaf();
     rafId = requestAnimationFrame(transportTick);
     acquireWakeLock();
   });
   audioPiano.addEventListener("pause", () => {
+    if (isCurrentlyPlaying() || transportStarting) return;
     if (activeAudioMode === "piano") { stopRaf(); syncStatus.textContent = "跟隨：已暫停"; }
-    if (!isCurrentlyPlaying()) releaseWakeLock();
+    releaseWakeLock();
   });
   audioPiano.addEventListener("ended", () => {
     if (activeAudioMode === "piano") {
@@ -3261,17 +3379,55 @@
   // ---- Preview Mode, Stage Layout & Zoom ----
   function applyPreviewMode() {
     const isOsmd = previewMode === "osmd";
+    const isJianpu = previewMode === "jianpu";
+    const isInteractive = isOsmd || isJianpu;
     const showSheet = stageLayout !== "piano";
     const showPiano = stageLayout !== "sheet";
     modeOsmdBtn.classList.toggle("active", isOsmd);
-    modePdfBtn.classList.toggle("active", !isOsmd);
-    osmdWrap.classList.toggle("hidden", !isOsmd);
-    pdfWrap.classList.toggle("hidden", isOsmd);
+    modeJianpuBtn?.classList.toggle("active", isJianpu);
+    modePdfBtn.classList.toggle("active", !isInteractive);
+    osmdWrap.classList.toggle("hidden", !isInteractive);
+    pdfWrap.classList.toggle("hidden", isInteractive);
+    osmdContainer.classList.toggle("hidden", !isOsmd);
+    jianpuContainer?.classList.toggle("hidden", !isJianpu);
     sheetModeGroup?.classList.toggle("hidden", !showSheet);
-    sheetThemeGroup?.classList.toggle("hidden", !showSheet || !isOsmd);
-    osmdControls.classList.toggle("hidden", !showSheet || !isOsmd);
-    pdfControls.classList.toggle("hidden", !showSheet || isOsmd);
+    sheetThemeGroup?.classList.toggle("hidden", !showSheet || !isInteractive);
+    zoomCtlWrap?.classList.toggle("hidden", !showSheet || !isInteractive);
+    syncStatus?.classList.toggle("hidden", !showSheet || !isInteractive);
+    osmdControls.classList.toggle("hidden", !showSheet || !isInteractive);
+    jianpuSystemSelect?.classList.toggle("hidden", !showSheet || !isJianpu);
+    jianpuPrintBtn?.classList.toggle("hidden", !showSheet || !isJianpu);
+    pdfControls.classList.toggle("hidden", !showSheet || isInteractive);
     pianoControls?.classList.toggle("hidden", !showPiano);
+  }
+  function renderPendingJianpuIfNeeded() {
+    if (!jianpuView || !currentXmlText || stageLayout === "piano" || previewMode !== "jianpu") return;
+    const widthNow = jianpuContainer?.clientWidth || 0;
+    const targetKey = `${currentXmlKey}|${jianpuSystem}|${zoomPct}|${Math.round(widthNow / 24)}`;
+    if (jianpuRenderedKey === targetKey) return;
+    const token = renderToken;
+    try {
+      jianpuView.setOptions({ system: jianpuSystem, zoom: zoomPct / 100 });
+      jianpuView.setScore(currentXmlText);
+      jianpuView.render();
+      jianpuRenderedKey = targetKey;
+      jianpuLastWidth = widthNow;
+      osmdStatus.classList.add("hidden");
+      syncStatus.textContent = "跟隨：就緒";
+      if (practiceNotifiedXmlKey !== currentXmlKey) {
+        practiceNotifiedXmlKey = currentXmlKey;
+        practiceCtrl?.onScoreRendered?.(token, currentXmlText, window.LyricsUI?.getCurrentLyrics?.() || null);
+      } else {
+        practiceCtrl?.onLayoutChanged?.();
+      }
+      const { t, mode } = getActiveTimeAndMode();
+      if (t > 0) syncCursorToTime(t, mode, { instant: true, forceScroll: true });
+    } catch (err) {
+      if (token !== renderToken) return;
+      osmdStatus.textContent = `數字簡譜載入失敗：${err.message}`;
+      osmdStatus.classList.remove("hidden");
+      syncStatus.textContent = "跟隨：載入失敗";
+    }
   }
   async function renderPendingOsmdIfNeeded() {
     if (!pendingOsmdXml || stageLayout === "piano" || osmdRenderedKey === currentXmlKey) return;
@@ -3311,6 +3467,7 @@
       buildCursorTimeline();
       osmdRenderedKey = keySnap;
       pendingOsmdXml = null;
+      practiceNotifiedXmlKey = keySnap;
       osmdStatus.classList.add("hidden");
       syncStatus.textContent = "跟隨：就緒";
       notifyLyricsOsmdRendered();
@@ -3347,7 +3504,9 @@
       });
     }
     if (stageLayout !== "piano") {
-      if (pendingOsmdXml && osmdRenderedKey !== currentXmlKey) {
+      if (previewMode === "jianpu") {
+        requestAnimationFrame(() => { renderPendingJianpuIfNeeded(); });
+      } else if (pendingOsmdXml && osmdRenderedKey !== currentXmlKey) {
         requestAnimationFrame(() => { renderPendingOsmdIfNeeded(); });
       } else if (t > 0) {
         syncCursorToTime(t, mode);
@@ -3416,13 +3575,96 @@
     });
   }
 
-  modeOsmdBtn.addEventListener("click", () => { previewMode = "osmd"; applyPreviewMode(); });
+  modeOsmdBtn.addEventListener("click", () => {
+    previewMode = "osmd";
+    try { localStorage.setItem("pianosheet_preview_mode", "osmd"); } catch { /* ignore */ }
+    applyPreviewMode();
+    if (pendingOsmdXml && osmdRenderedKey !== currentXmlKey) {
+      requestAnimationFrame(() => { renderPendingOsmdIfNeeded(); });
+    } else {
+      practiceCtrl?.onLayoutChanged?.();
+      const { t, mode } = getActiveTimeAndMode();
+      if (t > 0) syncCursorToTime(t, mode, { instant: true, forceScroll: true });
+    }
+  });
+  modeJianpuBtn?.addEventListener("click", () => {
+    previewMode = "jianpu";
+    try { localStorage.setItem("pianosheet_preview_mode", "jianpu"); } catch { /* ignore */ }
+    applyPreviewMode();
+    requestAnimationFrame(() => {
+      renderPendingJianpuIfNeeded();
+      practiceCtrl?.onLayoutChanged?.();
+      const { t, mode } = getActiveTimeAndMode();
+      if (t > 0) syncCursorToTime(t, mode, { instant: true, forceScroll: true });
+    });
+  });
+  jianpuSystemSelect?.addEventListener("change", () => {
+    jianpuSystem = jianpuSystemSelect.value === "fixed" ? "fixed" : "movable";
+    try { localStorage.setItem("pianosheet_jianpu_system", jianpuSystem); } catch { /* ignore */ }
+    jianpuRenderedKey = "";
+    renderPendingJianpuIfNeeded();
+  });
+  jianpuPrintBtn?.addEventListener("click", () => {
+    if (previewMode !== "jianpu") return;
+    document.body.classList.add("printing-jianpu");
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      document.body.classList.remove("printing-jianpu");
+      window.removeEventListener("afterprint", cleanup);
+    };
+    window.addEventListener("afterprint", cleanup);
+    setTimeout(cleanup, 2500);
+    window.print();
+  });
+  let jianpuResizeTimer = null;
+  window.addEventListener("resize", () => {
+    if (previewMode !== "jianpu" || stageLayout === "piano" || !currentXmlText) return;
+    if (jianpuResizeTimer !== null) clearTimeout(jianpuResizeTimer);
+    jianpuResizeTimer = setTimeout(() => {
+      jianpuResizeTimer = null;
+      const w = jianpuContainer?.clientWidth || 0;
+      if (Math.abs(w - jianpuLastWidth) > 24) {
+        jianpuRenderedKey = "";
+        renderPendingJianpuIfNeeded();
+        practiceCtrl?.onLayoutChanged?.();
+      }
+    }, 160);
+  });
   modePdfBtn.addEventListener("click", () => {
     previewMode = "pdf";
     applyPreviewMode();
     const song = getActiveSong();
     if (song && window.LyricsUI?.isShowLyrics?.() && song.has_lyrics) {
       renderViewer();
+    }
+  });
+
+  // Popover toggles for Display Settings & Header More menu
+  displaySettingsBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    headerMoreMenu?.classList.add("hidden");
+    downloadMenu?.classList.add("hidden");
+    displaySettingsPopover?.classList.toggle("hidden");
+  });
+  displaySettingsPopover?.addEventListener("click", (e) => {
+    e.stopPropagation();
+  });
+  headerMoreBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    displaySettingsPopover?.classList.add("hidden");
+    downloadMenu?.classList.add("hidden");
+    headerMoreMenu?.classList.toggle("hidden");
+  });
+  document.addEventListener("click", () => {
+    displaySettingsPopover?.classList.add("hidden");
+    headerMoreMenu?.classList.add("hidden");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      displaySettingsPopover?.classList.add("hidden");
+      headerMoreMenu?.classList.add("hidden");
     }
   });
   applyStageLayout(stageLayout);
@@ -3438,7 +3680,14 @@
     try { localStorage.setItem("pianosheet_zoom", String(zoomPct)); } catch { /* ignore */ }
   });
   zoomSlider.addEventListener("change", () => {
-    if (!osmd || !currentXmlKey || stageLayout === "piano") return;
+    if (!currentXmlKey || stageLayout === "piano") return;
+    if (previewMode === "jianpu") {
+      jianpuRenderedKey = "";
+      renderPendingJianpuIfNeeded();
+      practiceCtrl?.onLayoutChanged?.();
+      return;
+    }
+    if (!osmd) return;
     osmd.zoom = Number(zoomSlider.value) / 100.0;
     try {
       osmd.render();
@@ -3455,12 +3704,24 @@
     if (key === currentXmlKey) return;
     currentXmlKey = key;
     osmdRenderedKey = "";
+    jianpuRenderedKey = "";
+    practiceNotifiedXmlKey = "";
+    currentXmlText = "";
     pendingOsmdXml = null;
+    jianpuView?.clear();
     if (waitPlaying) {
       stopMidiWait(false);
     }
     if (pianoSampler?.isPlaying?.()) {
       stopPianoSampler(false);
+      stopRaf();
+    }
+    if (pianoWa.playing) {
+      stopPianoWa(false);
+      stopRaf();
+    }
+    if (!audioPiano.paused) {
+      audioPiano.pause();
       stopRaf();
     }
     currentSyncMap = null;
@@ -3501,14 +3762,22 @@
       syncHandPracticeUi();
       rebuildMidiPracticeEngines({ preserveSec: 0 });
       updateSolfegeKeyBadge(0);
+      currentXmlText = xmlText;
       pendingOsmdXml = xmlText;
 
       if (stageLayout === "piano") {
-        // Defer OSMD SVG rendering until the sheet pane becomes visible (non-zero width)
+        // Defer SVG rendering until the sheet pane becomes visible (non-zero width)
         syncStatus.textContent = "跟隨：就緒 (鋼琴模式)";
+        applyPendingSwitchResumeIfNeeded(getActiveSong());
+        return;
+      }
+      if (previewMode === "jianpu") {
+        renderPendingJianpuIfNeeded();
+        applyPendingSwitchResumeIfNeeded(getActiveSong());
         return;
       }
       await renderPendingOsmdIfNeeded();
+      applyPendingSwitchResumeIfNeeded(getActiveSong());
     } catch (err) {
       if (token !== renderToken) return;
       currentSyncMap = null;
@@ -3518,6 +3787,85 @@
       osmdStatus.textContent = `互動樂譜載入失敗：${err.message}`;
       osmdStatus.classList.remove("hidden");
       syncStatus.textContent = "跟隨：載入失敗";
+    }
+  }
+
+  function seekAudioPianoSafe(sec) {
+    const target = Math.max(0, Number(sec) || 0);
+    if (!audioPiano.dataset.src) return;
+    const apply = () => {
+      try {
+        const dur = Number.isFinite(audioPiano.duration) && audioPiano.duration > 0 ? audioPiano.duration : target;
+        audioPiano.currentTime = Math.max(0, Math.min(dur, target));
+      } catch { /* ignore */ }
+    };
+    if (audioPiano.readyState >= 1) {
+      apply();
+    } else {
+      const srcSnap = audioPiano.dataset.src;
+      audioPiano.addEventListener(
+        "loadedmetadata",
+        () => {
+          if (audioPiano.dataset.src === srcSnap) apply();
+        },
+        { once: true }
+      );
+      apply();
+    }
+  }
+  function captureInSongPlaybackState(song) {
+    if (!song) {
+      pendingSwitchResume = null;
+      return;
+    }
+    const { t, mode, playing } = getActiveTimeAndMode();
+    if (!playing && (!Number.isFinite(t) || t <= 0.01)) {
+      pendingSwitchResume = null;
+      return;
+    }
+    const wn = timeToWholeNotes(t, mode);
+    pendingSwitchResume = {
+      songId: song.song_id,
+      wn: Math.max(0, wn),
+      wasPlaying: Boolean(playing),
+      source: transportSource,
+    };
+  }
+  function applyPendingSwitchResumeIfNeeded(song) {
+    const snap = pendingSwitchResume;
+    if (!snap || !song || snap.songId !== song.song_id) return;
+    pendingSwitchResume = null;
+    const bpm = currentSyncMap?.bpm || 120;
+    if (transportSource === "stems") {
+      const targetAudioSec = wnToAudioSeconds(snap.wn);
+      if (!stemPlaying) {
+        stemOffsetSec = targetAudioSec;
+        updateTransportReadout(targetAudioSec, stemDurationSec || getPianoDuration());
+        syncVisualsToTime(targetAudioSec, "compare", false);
+        practiceCtrl?.notifyExternalSeek?.(targetAudioSec);
+        if (snap.wasPlaying) {
+          unlockAudioContextSync();
+          startStemPlayback(song, targetAudioSec);
+        }
+      } else {
+        const liveSec = getStemCurrentTime();
+        syncVisualsToTime(liveSec, "compare", true);
+      }
+      return;
+    }
+    const targetPianoSec = window.PianoSampler?.wnToPianoSec
+      ? window.PianoSampler.wnToPianoSec(snap.wn, bpm)
+      : Math.max(0, snap.wn * (240 / bpm));
+    samplerOffsetSec = targetPianoSec;
+    pianoWa.offsetSec = targetPianoSec;
+    seekAudioPianoSafe(targetPianoSec);
+    rebuildMidiPracticeEngines({ preserveSec: targetPianoSec });
+    updateTransportReadout(targetPianoSec, getPianoDuration());
+    syncVisualsToTime(targetPianoSec, "piano", snap.wasPlaying);
+    practiceCtrl?.notifyExternalSeek?.(targetPianoSec);
+    if (snap.wasPlaying) {
+      unlockAudioContextSync();
+      playActiveTransport();
     }
   }
 
@@ -3584,6 +3932,7 @@
     btn.addEventListener("click", () => {
       const song = getActiveSong();
       if (!song || btn.disabled || btn.classList.contains("is-unbundled")) return;
+      captureInSongPlaybackState(song);
       activeProfile = btn.dataset.profile;
       if (OFFLINE_PWA && activeProfile !== "original") {
         const hasF1 = Boolean(song.variants?.[makeVariantKey(activeProfile, activeKeyMode, true)]);
@@ -3606,6 +3955,7 @@
     btn.addEventListener("click", () => {
       const song = getActiveSong();
       if (!song || btn.disabled || btn.classList.contains("is-unbundled")) return;
+      captureInSongPlaybackState(song);
       activeKeyMode = btn.dataset.key;
       if (isSoloProfile(activeProfile) || (!song.has_track_a && song.has_track_b)) {
         activeViewKey = "variant_solo";
@@ -3618,6 +3968,7 @@
   fingeringCheck?.addEventListener("change", () => {
     const song = getActiveSong();
     if (!song) return;
+    captureInSongPlaybackState(song);
     activeFingering = fingeringCheck.checked;
     if (isSoloProfile(activeProfile) || (!song.has_track_a && song.has_track_b)) {
       activeViewKey = "variant_solo";
@@ -3640,16 +3991,33 @@
 
   function renderVariantToolbar(song) {
     if (!variantToolbar) return;
-    const show = activeViewKey === "a_piano" || activeViewKey === "variant_solo" || (!song.has_track_a && song.has_track_b);
+    const show = activeViewKey === "a_piano" || activeViewKey === "variant_solo";
     variantToolbar.classList.toggle("hidden", !show);
     if (!show) return;
+    const isSoloView = activeViewKey === "variant_solo";
     const needsA = new Set(["original", "accomp_novice", "accomp_beginner"]);
+    if (isSoloView && !isSoloProfile(activeProfile)) {
+      if (OFFLINE_PWA) {
+        const soloOrder = ["solo_standard", "solo_concert", "solo_novice"];
+        const picked = soloOrder.find((p) => hasBundledVariant(song.variants, p, activeKeyMode));
+        activeProfile = picked || "solo_standard";
+      } else {
+        activeProfile = "solo_standard";
+      }
+      activeFingering = true;
+    } else if (!isSoloView && isSoloProfile(activeProfile)) {
+      activeProfile = "original";
+      activeFingering = false;
+    }
     if (!song.has_track_a && needsA.has(activeProfile)) {
       activeProfile = "solo_novice";
       activeFingering = true;
     }
     profilePills.querySelectorAll(".vp-btn").forEach((btn) => {
       const p = btn.dataset.profile;
+      const pillIsSolo = isSoloProfile(p);
+      const hiddenForView = isSoloView ? !pillIsSolo : pillIsSolo;
+      btn.classList.toggle("hidden", hiddenForView);
       const missingA = !song.has_track_a && needsA.has(p);
       const unbundled =
         OFFLINE_PWA &&
@@ -3939,9 +4307,9 @@
         ]
       : [
           ["📄 彈唱總譜 (3行) PDF", pianoPdfUrl, "b_piano", null],
-          ["📄 主旋律簡譜 PDF", leadPdfUrl, "b_leadsheet", null],
+          ["📄 主旋律譜 PDF", leadPdfUrl, "b_leadsheet", null],
           ["🎼 彈唱總譜 MusicXML", pianoXmlUrl],
-          ["🎼 主旋律簡譜 MusicXML", leadXmlUrl],
+          ["🎼 主旋律譜 MusicXML", leadXmlUrl],
           ["🎹 下載 MIDI", urls.piano_mid],
           ...(!OFFLINE_PWA ? [["📝 校對報告 (proofread.md)", urls.proofread_md]] : []),
         ];
@@ -3950,7 +4318,7 @@
       ["🎹 去鋼琴伴奏 (no_piano.mp3)", stems.no_piano],
       ["🎶 去人聲伴奏 (no_vocals.mp3)", stems.no_vocals],
       ["🎤 純人聲軌 (vocals.mp3)", stems.vocals],
-      ["🔊 合成琴譜 (piano.wav)", urls.piano_wav],
+      ["🔊 合成音色 (piano.wav)", urls.piano_wav],
       ["🎧 左右聲道對照 (compare.wav)", urls.compare_wav],
     ];
     const renderGrp = (title, items) => {
@@ -4034,7 +4402,7 @@
     if (song.track_a) views.push({ key: "a_piano", label: "鋼琴譜" });
     if (song.track_b || song.track_a) views.push({ key: "variant_solo", label: "鋼琴獨奏譜" });
     if (song.track_b) views.push({ key: "b_piano", label: "彈唱總譜 (3行)" });
-    if (song.track_b?.urls?.leadsheet_pdf) views.push({ key: "b_leadsheet", label: "主旋律簡譜" });
+    if (song.track_b?.urls?.leadsheet_pdf) views.push({ key: "b_leadsheet", label: "主旋律譜" });
     if (!views.some((v) => v.key === activeViewKey)) {
       activeViewKey = song.track_a ? "a_piano" : "b_piano";
     }
@@ -4044,10 +4412,11 @@
       .join("");
     viewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
+        captureInSongPlaybackState(song);
         activeViewKey = btn.dataset.view;
         if (activeViewKey === "variant_solo" && !isSoloProfile(activeProfile)) {
           if (OFFLINE_PWA) {
-            const soloOrder = ["solo_standard", "solo_concert", "solo_beginner", "solo_novice"];
+            const soloOrder = ["solo_standard", "solo_concert", "solo_novice"];
             const picked = soloOrder.find((p) => hasBundledVariant(song.variants, p, activeKeyMode));
             activeProfile = picked || "solo_standard";
           } else {
@@ -4257,6 +4626,8 @@
         }
       },
       getOsmd: () => osmd,
+      getCustomMeasureBoxes: () =>
+        previewMode === "jianpu" && jianpuView ? jianpuView.getMeasureBoxes(osmdStageInner) : null,
       getOsmdContainer: () => osmdContainer,
       getOsmdStageInner: () => osmdStageInner,
       getOsmdWrap: () => osmdWrap,

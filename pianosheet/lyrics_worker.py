@@ -25,7 +25,7 @@ from pianosheet.common import (
     subprocess_text_kwargs,
 )
 from pianosheet.lyrics_dp import stitch_chunk_emissions
-from pianosheet.lyrics_parse import MMS_FA_LABELS
+from pianosheet.lyrics_parse import MMS_FA_LABELS, parse_lyrics_input, tokenize_line_runs
 
 SAMPLE_RATE = 16000
 CHUNK_SECONDS = 30.0
@@ -61,7 +61,7 @@ def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = SAMPLE_RATE) -> np
             str(sample_rate),
             str(tmp_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, **subprocess_text_kwargs())
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, **subprocess_text_kwargs())
         if proc.returncode != 0 or not tmp_wav.is_file():
             err = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"ffmpeg failed decoding {audio_path}: {err}")
@@ -295,6 +295,86 @@ def _should_release_weak_stanza(
     return alt_best_conf >= max(REPEAT_MIN_CONF, conf * 1.4)
 
 
+_TRUE_A_SURFACES = frozenset({"阿", "啊", "呵", "腌", "吖", "锕", "あ", "ア", "ぁ", "ァ"})
+
+
+def _retokenize_stanzas_from_request(request: dict) -> list[dict]:
+    """Re-tokenize lyrics inside `.venv-lyrics` where pypinyin/pykakasi/pyphen live."""
+    raw_text = request.get("raw_text")
+    source_format = str(request.get("source_format", "paste"))
+    language_hint = str(request.get("language_hint", "auto"))
+    bilingual_mode = str(request.get("bilingual_mode", "auto"))
+
+    if isinstance(raw_text, str) and raw_text.strip():
+        parsed_stanzas = parse_lyrics_input(
+            raw_text,
+            source_format=source_format,
+            language_hint=language_hint,
+            bilingual_mode=bilingual_mode,
+        )
+        if parsed_stanzas:
+            rebuilt: list[dict] = []
+            for st in parsed_stanzas:
+                lines_out: list[dict] = []
+                for l_idx, ln in enumerate(st.lines):
+                    lines_out.append(
+                        {
+                            "id": f"ln_{st.source_idx}_{l_idx}",
+                            "text": ln.text,
+                            "lrc_start_s": ln.lrc_start_s,
+                            "tokens": [
+                                {
+                                    "surface": t.surface,
+                                    "align_token": t.align_token,
+                                    "syllabic": t.syllabic,
+                                    "lang": t.lang,
+                                }
+                                for t in ln.tokens
+                            ],
+                        }
+                    )
+                rebuilt.append(
+                    {
+                        "source_idx": st.source_idx,
+                        "label": st.label,
+                        "lrc_start_s": st.lrc_start_s,
+                        "explicit_repeat": st.explicit_repeat,
+                        "lines": lines_out,
+                    }
+                )
+            return rebuilt
+
+    # Defense-in-depth fallback when raw_text is absent (legacy requests)
+    stanzas = [dict(st) for st in request.get("stanzas", ())]
+    for st in stanzas:
+        new_lines: list[dict] = []
+        for ln in st.get("lines", ()):
+            new_ln = dict(ln)
+            text = str(new_ln.get("text", "") or "")
+            toks = list(new_ln.get("tokens", ()))
+            needs_retok = bool(text.strip()) and any(
+                str(t.get("lang", "")) in ("zh", "ja")
+                and str(t.get("align_token", "")) == "a"
+                and str(t.get("surface", "")) not in _TRUE_A_SURFACES
+                for t in toks
+            )
+            if needs_retok:
+                rep = tokenize_line_runs(text, language_hint=language_hint)
+                if rep:
+                    new_ln["tokens"] = [
+                        {
+                            "surface": t.surface,
+                            "align_token": t.align_token,
+                            "syllabic": t.syllabic,
+                            "lang": t.lang,
+                        }
+                        for t in rep
+                    ]
+            new_lines.append(new_ln)
+        st["lines"] = new_lines
+    return stanzas
+
+
 def run_worker_request(request: dict) -> dict:
     """Execute Two-Pass Star-Wildcard chunked MMS_FA alignment."""
     import torch  # type: ignore
@@ -302,7 +382,7 @@ def run_worker_request(request: dict) -> dict:
     from torchaudio.functional import forced_align, merge_tokens  # type: ignore
 
     vocals_path = Path(request["vocals_path"])
-    stanzas: list[dict] = list(request.get("stanzas", ()))
+    stanzas: list[dict] = _retokenize_stanzas_from_request(request)
     requested_device = str(request.get("device", "auto"))
 
     device = _select_device(requested_device, torch)

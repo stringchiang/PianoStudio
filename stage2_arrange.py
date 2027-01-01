@@ -103,7 +103,15 @@ def main(argv: list | None = None) -> int:
     for i, jp in enumerate(picked, 1):
         song_id = sanitize_stage2_song_id(jp.stem)
         arr_path = args.out_dir / song_id / "arrangement.json"
-        if not args.force and output_is_ready(arr_path, pattern=args.pattern, n_policy=args.n_policy):
+        if not args.force and output_is_ready(
+            arr_path,
+            pattern=args.pattern,
+            n_policy=args.n_policy,
+            key_override=args.key_signature,
+            no_pdf=args.no_pdf,
+            source_json=jp,
+            check_key=True,
+        ):
             print(f"[{i}/{len(picked)}] {song_id}:resume(輸出已存在且過 schema)→ 跳過")
             n_ok += 1
             continue

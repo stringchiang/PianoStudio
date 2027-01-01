@@ -223,9 +223,16 @@ def build_pwa(out_dir: Path, *, force: bool = False) -> str:
     if out_dir.exists():
         has_entries = any(out_dir.iterdir())
         looks_like_pwa = (out_dir / "sw.js").is_file() and (out_dir / "manifest.webmanifest").is_file()
-        if has_entries and not looks_like_pwa and not force:
+        allowed_top = {p.name for p in UI_STATIC_DIR.iterdir()} | {
+            "sw.js",
+            "manifest.webmanifest",
+            "icons",
+            "samples",
+        }
+        unexpected = [p.name for p in out_dir.iterdir() if p.name not in allowed_top]
+        if has_entries and (not looks_like_pwa or unexpected) and not force:
             raise RuntimeError(
-                f"Refusing to delete non-empty non-PWA directory: {out_dir} (pass --force to override)"
+                f"Refusing to delete non-empty directory with non-PWA contents: {out_dir} (pass --force to override)"
             )
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -390,6 +397,8 @@ def verify_dist(out_dir: Path) -> list[str]:
                         )
                     if not valid_frame:
                         errors.append(f"Sample manifest note[{idx}] lacks valid MPEG audio frame header")
+                    elif not any(sl[fpos + 4 :]):
+                        errors.append(f"Sample manifest note[{idx}] has zeroed MPEG payload")
                 if not errors and expected_off != bin_size:
                     errors.append(f"Sample bank trailing/uncovered bytes: covered {expected_off} of {bin_size}")
 
@@ -427,10 +436,14 @@ def verify_dist(out_dir: Path) -> list[str]:
         if "發現新版本，點此更新" not in index_html:
             errors.append("index.html missing zh-TW SW update banner text")
 
+        out_resolved = out_dir.resolve()
         for match in re.finditer(r'(?:src|href)="(\./[^"#?]+)"', index_html):
             ref = match.group(1)
-            target = (out_dir / ref[2:]).resolve()
             if ref in ("./", "./sw.js"):
+                continue
+            target = (out_dir / ref[2:]).resolve()
+            if not target.is_relative_to(out_resolved):
+                errors.append(f"index.html references path outside dist: {ref}")
                 continue
             if not target.is_file():
                 errors.append(f"index.html references missing asset: {ref}")
@@ -449,12 +462,17 @@ def verify_dist(out_dir: Path) -> list[str]:
                 errors.append(f"manifest.start_url must be './', got {manifest.get('start_url')!r}")
             if manifest.get("scope") != "./":
                 errors.append(f"manifest.scope must be './', got {manifest.get('scope')!r}")
+            out_resolved = out_dir.resolve()
             for icon in manifest.get("icons", []):
                 src = icon.get("src", "")
                 if not src.startswith("./"):
                     errors.append(f"manifest icon src must be relative './...', got {src!r}")
-                elif not (out_dir / src[2:]).is_file():
-                    errors.append(f"manifest icon missing on disk: {src}")
+                else:
+                    icon_target = (out_dir / src[2:]).resolve()
+                    if not icon_target.is_relative_to(out_resolved):
+                        errors.append(f"manifest icon escapes dist: {src}")
+                    elif not icon_target.is_file():
+                        errors.append(f"manifest icon missing on disk: {src}")
 
     # 5. Validate sw.js precache parity
     sw_path = out_dir / "sw.js"

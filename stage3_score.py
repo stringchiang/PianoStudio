@@ -46,14 +46,15 @@ def a2_kind(symbol: str) -> tuple[str, bool]:
     _root, sep, qual = symbol.partition(":")
     if not sep:
         return A2_QUALITY_TO_KIND[""], False
-    kind = A2_QUALITY_TO_KIND.get(qual)
+    qual_base, _, _bass = qual.partition("/")
+    kind = A2_QUALITY_TO_KIND.get(qual_base)
     if kind is None:
         return FALLBACK_KIND, True
     return kind, False
 
 
-def make_chord_symbol(root_name: str, kind: str):
-    """ChordSymbol(root=, kind=) 構造。
+def make_chord_symbol(root_name: str, kind: str, bass_name: str | None = None):
+    """ChordSymbol(root=, kind=, bass=) 構造。
 
     不用 `ChordSymbol(figure=)`——實測 figure 語法吃不了降側根音
     ("Bbm"/"Ebmaj7" → ValueError);root=/kind= 22/22 kind 全通過(spike 後实測)。
@@ -61,8 +62,11 @@ def make_chord_symbol(root_name: str, kind: str):
     from music21 import harmony  # type: ignore
     if root_name not in ROOTS:
         raise LeadSheetError(f"和弦根音名无效:{root_name!r}")
+    kwargs: dict[str, str] = {"root": root_name, "kind": kind}
+    if bass_name is not None and bass_name in ROOTS:
+        kwargs["bass"] = bass_name
     try:
-        return harmony.ChordSymbol(root=root_name, kind=kind)
+        return harmony.ChordSymbol(**kwargs)
     except Exception:
         return harmony.ChordSymbol(root=root_name, kind=FALLBACK_KIND)
 

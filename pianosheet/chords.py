@@ -39,6 +39,16 @@ QUALITY_TABLE: dict[str, tuple[tuple[int, ...], str]] = {
     "maj7": ((0, 4, 7, 11), "major-seventh"),
     "min7": ((0, 3, 7, 10), "minor-seventh"),
     "m7": ((0, 3, 7, 10), "minor-seventh"),
+    "min7b5": ((0, 3, 6, 10), "half-diminished"),
+    "m7b5": ((0, 3, 6, 10), "half-diminished"),
+    "min7b9": ((0, 3, 7, 10, 13), "minor-seventh"),
+    "m7b9": ((0, 3, 7, 10, 13), "minor-seventh"),
+    "7b13": ((0, 4, 7, 10, 20), "dominant"),
+    "7#11": ((0, 4, 7, 10, 18), "dominant"),
+    "7b5": ((0, 4, 6, 10), "dominant"),
+    "7#5": ((0, 4, 8, 10), "dominant"),
+    "maj7b9": ((0, 4, 7, 11, 13), "major-seventh"),
+    "maj7#11": ((0, 4, 7, 11, 18), "major-seventh"),
     "minmaj7": ((0, 3, 7, 11), "minor-major-seventh"),
     "minMaj7": ((0, 3, 7, 11), "minor-major-seventh"),
     "dim": ((0, 3, 6), "diminished"),
@@ -219,34 +229,68 @@ def parse_harte_chord(symbol: str, key_tonic: str = "C", key_mode: str = "major"
     quality = qual_raw.strip()
     if quality in QUALITY_TABLE:
         intervals, kind = QUALITY_TABLE[quality]
-    elif quality.startswith("maj"):
-        intervals, kind = QUALITY_TABLE["maj"]
-    elif quality.startswith("min") or quality.startswith("m"):
-        intervals, kind = QUALITY_TABLE["min"]
-    elif quality.startswith("sus4"):
-        intervals, kind = QUALITY_TABLE["sus4"]
-    elif quality.startswith("sus2"):
-        intervals, kind = QUALITY_TABLE["sus2"]
-    elif quality.startswith("dim"):
-        intervals, kind = QUALITY_TABLE["dim"]
-    elif quality.startswith("aug"):
-        intervals, kind = QUALITY_TABLE["aug"]
-    elif quality.startswith("7"):
-        intervals, kind = QUALITY_TABLE["7"]
     else:
-        intervals, kind = ((0, 4, 7), "major")
-
-    # Apply common parenthesized degree additions (e.g. "(9)", "(b9)", "(#9)", "(b5)") when not exact-matched
-    if quality not in QUALITY_TABLE:
-        deg_add_map = {"9": 14, "b9": 13, "#9": 15, "11": 17, "#11": 18, "13": 21, "b13": 20, "b5": 6, "#5": 8, "2": 2, "4": 5, "6": 9, "7": 11, "b7": 10}
+        base_candidates = [k for k in QUALITY_TABLE if k and quality.startswith(k)]
+        if not base_candidates:
+            raise PianoSheetError(f"Unrecognized chord quality in {raw!r}")
+        base_q = max(base_candidates, key=len)
+        intervals, kind = QUALITY_TABLE[base_q]
+        rem = quality[len(base_q) :]
+        deg_add_map = {
+            "9": 14,
+            "b9": 13,
+            "#9": 15,
+            "11": 17,
+            "#11": 18,
+            "13": 21,
+            "b13": 20,
+            "b5": 6,
+            "#5": 8,
+            "2": 2,
+            "4": 5,
+            "6": 9,
+            "7": 11,
+            "b7": 10,
+            "add9": 14,
+            "add11": 17,
+            "add13": 21,
+        }
+        tokens: list[str] = []
+        pos = 0
+        bare_re = re.compile(r"^(?:add13|add11|add9|b13|#11|b9|#9|b5|#5|13|11|9|7|6|4|2)")
+        while pos < len(rem):
+            if rem[pos] == "(":
+                close = rem.find(")", pos + 1)
+                if close == -1:
+                    raise PianoSheetError(f"Unrecognized chord quality in {raw!r}")
+                inner = rem[pos + 1 : close]
+                for tok in inner.split(","):
+                    tk = tok.strip()
+                    if tk not in deg_add_map:
+                        raise PianoSheetError(f"Unrecognized chord quality in {raw!r}")
+                    tokens.append(tk)
+                pos = close + 1
+            else:
+                bm = bare_re.match(rem[pos:])
+                if not bm:
+                    raise PianoSheetError(f"Unrecognized chord quality in {raw!r}")
+                tokens.append(bm.group(0))
+                pos += bm.end()
         extra_iv = list(intervals)
-        for grp in re.findall(r"\(([^)]+)\)", quality):
-            for tok in grp.split(","):
-                tk = tok.strip()
-                if tk in deg_add_map and deg_add_map[tk] not in extra_iv:
-                    extra_iv.append(deg_add_map[tk])
-        if len(extra_iv) != len(intervals):
-            intervals = tuple(sorted(extra_iv))
+        for tk in tokens:
+            if tk == "b5":
+                extra_iv = [6 if x == 7 else x for x in extra_iv]
+                if 6 not in extra_iv:
+                    extra_iv.append(6)
+            elif tk == "#5":
+                extra_iv = [8 if x == 7 else x for x in extra_iv]
+                if 8 not in extra_iv:
+                    extra_iv.append(8)
+            else:
+                semi = deg_add_map[tk]
+                if semi not in extra_iv:
+                    extra_iv.append(semi)
+        intervals = tuple(sorted(extra_iv))
 
     bass_name: str | None = None
     bass_pc = root_pc

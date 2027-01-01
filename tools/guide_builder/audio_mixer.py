@@ -12,6 +12,7 @@ import numpy as np
 import soundfile as sf
 from PIL import Image, ImageDraw, ImageFont
 
+from pianosheet.common import PianoSheetError, validate_song_id
 from tools.guide_builder.subtitles import escape_ffmpeg_filter_path, merge_srts, write_ass_and_srt
 
 OUT_WIDTH = 1920
@@ -28,28 +29,41 @@ def resolve_audio_source(event: dict[str, Any], results_root: Path) -> dict[str,
     song_id = str(event.get("song_id") or "")
     track = str(event.get("track") or "track-a")
     variant_key = event.get("variant_key")
+    try:
+        validate_song_id(song_id)
+        if variant_key:
+            validate_song_id(str(variant_key))
+    except PianoSheetError as exc:
+        raise ValueError(str(exc)) from exc
+
+    rr_resolved = results_root.resolve()
+
+    def _check_inside(p: Path) -> Path:
+        if not p.resolve().is_relative_to(rr_resolved):
+            raise ValueError(f"Resolved audio path escapes results_root: {p}")
+        return p
 
     if source == "stems":
-        sdir = results_root / "v2-track-a" / song_id / "stems"
+        sdir = rr_resolved / "v2-track-a" / song_id / "stems"
         return {
             "kind": "stems",
             "paths": {
-                "vocals": sdir / "vocals.mp3",
-                "piano": sdir / "piano.mp3",
-                "band": sdir / "band.mp3",
+                "vocals": _check_inside(sdir / "vocals.mp3"),
+                "piano": _check_inside(sdir / "piano.mp3"),
+                "band": _check_inside(sdir / "band.mp3"),
             },
         }
     if source == "piano":
         if track == "variants" and variant_key:
-            path = results_root / "v2-variants" / song_id / str(variant_key) / f"{song_id}.piano.wav"
+            path = rr_resolved / "v2-variants" / song_id / str(variant_key) / f"{song_id}.piano.wav"
         elif track == "track-b":
-            path = results_root / "v2-track-b" / song_id / f"{song_id}.piano.wav"
+            path = rr_resolved / "v2-track-b" / song_id / f"{song_id}.piano.wav"
         else:
-            path = results_root / "v2-track-a" / song_id / f"{song_id}.piano.wav"
-        return {"kind": "file", "path": path}
+            path = rr_resolved / "v2-track-a" / song_id / f"{song_id}.piano.wav"
+        return {"kind": "file", "path": _check_inside(path)}
     if source == "compare":
         sub = "v2-track-b" if track == "track-b" else "v2-track-a"
-        return {"kind": "file", "path": results_root / sub / song_id / f"{song_id}.compare.wav"}
+        return {"kind": "file", "path": _check_inside(rr_resolved / sub / song_id / f"{song_id}.compare.wav")}
     raise ValueError(f"Unsupported audio source: {source!r}")
 
 
@@ -64,7 +78,7 @@ def _decode_to_stereo_48k(path: Path, cache: dict[Path, np.ndarray], speed: floa
     if abs(speed - 1.0) >= 0.01:
         cmd += ["-af", f"atempo={speed:.4f}"]
     cmd += ["-ac", "2", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_f32le", str(tmp_wav)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     try:
         if res.returncode != 0:
             raise RuntimeError(f"ffmpeg decode failed for {path}: {res.stderr.strip()}")
@@ -264,7 +278,7 @@ def detect_sync_flash_offset(video_path: Path, max_scan_s: float = 4.0) -> float
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(video_path),
         ],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=120,
     )
     fps = 24.0
     if probe.returncode == 0 and probe.stdout.strip():
@@ -275,7 +289,7 @@ def detect_sync_flash_offset(video_path: Path, max_scan_s: float = 4.0) -> float
         else:
             fps = float(rate_str)
 
-    res = subprocess.run(cmd, capture_output=True)
+    res = subprocess.run(cmd, capture_output=True, timeout=120)
     if res.returncode != 0 or not res.stdout:
         return 0.0
     frame_bytes = 64 * 32 * 3
@@ -298,7 +312,7 @@ def _probe_duration(path: Path) -> float:
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(path),
         ],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=120,
     )
     return float(res.stdout.strip())
 
@@ -350,7 +364,7 @@ def mix_scene(scene_dir: Path, results_root: Path, out_mp4: Path) -> Path:
         "-movflags", "+faststart",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg mix_scene failed:\n{res.stderr.strip()}")
     return out_mp4
@@ -405,7 +419,7 @@ def render_title_card(
         "-shortest",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg title card failed:\n{res.stderr.strip()}")
     return out_mp4
@@ -440,7 +454,7 @@ def concat_scenes(
         str(out_mp4),
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if res.returncode != 0:
             raise RuntimeError(f"ffmpeg concat_scenes failed:\n{res.stderr.strip()}")
     finally:

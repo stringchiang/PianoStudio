@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,18 @@ from pianosheet.score_assets import (
 )
 
 SCHEMA_VERSION = 1
+MAX_SINGLE_PACK_BYTES = int(3.5 * 1024 * 1024 * 1024)
+MAX_SINGLE_PACK_FILES = 65000
+
+
+def _safe_sort_ts(val: object, fallback: float) -> float:
+    if val is None:
+        return fallback
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if math.isfinite(parsed) else fallback
 
 _STORED_EXTS = {".mp3", ".pdf"}
 _SAFE_VKEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -407,7 +420,7 @@ def export_song_pack(
     for rep, rep_path in ((ta_rep, ta_rep_path), (tb_rep, tb_rep_path)):
         if rep is None:
             continue
-        ts_val = float(rep["sort_ts"]) if rep.get("sort_ts") is not None else rep_path.stat().st_mtime
+        ts_val = _safe_sort_ts(rep.get("sort_ts"), rep_path.stat().st_mtime)
         if ts_val > updated_ts:
             updated_ts = ts_val
 
@@ -418,18 +431,23 @@ def export_song_pack(
     try:
         with tempfile.TemporaryDirectory(prefix="pianosheet-pack-") as work_str:
             work_dir = Path(work_str)
-            with zipfile.ZipFile(tmp_zip_path, "w") as zf:
+            with zipfile.ZipFile(tmp_zip_path, "w", allowZip64=False) as zf:
 
                 def add_bytes(arcname: str, data: bytes) -> None:
                     nonlocal assets_total_bytes, file_count
+                    if file_count + 1 > MAX_SINGLE_PACK_FILES or assets_total_bytes + len(data) > MAX_SINGLE_PACK_BYTES:
+                        raise PianoSheetError("Single song pack exceeds ZIP32 size/file limit")
                     zf.writestr(arcname, data, compress_type=_zip_compress_type(arcname))
                     assets_total_bytes += len(data)
                     file_count += 1
 
                 def add_file(arcname: str, src: Path) -> None:
                     nonlocal assets_total_bytes, file_count
+                    src_size = int(src.stat().st_size)
+                    if file_count + 1 > MAX_SINGLE_PACK_FILES or assets_total_bytes + src_size > MAX_SINGLE_PACK_BYTES:
+                        raise PianoSheetError("Single song pack exceeds ZIP32 size/file limit")
                     zf.write(src, arcname=arcname, compress_type=_zip_compress_type(arcname))
-                    assets_total_bytes += int(src.stat().st_size)
+                    assets_total_bytes += src_size
                     file_count += 1
 
                 def add_wav_as_mp3(arcname: str, wav_src: Path, *, is_compare: bool) -> None:
@@ -716,6 +734,8 @@ def export_song_pack(
                 zf.writestr("manifest.json", manifest_bytes, compress_type=zipfile.ZIP_DEFLATED)
 
         os.replace(tmp_zip_path, zip_path)
+    except zipfile.LargeZipFile as exc:
+        raise PianoSheetError("Single song pack exceeds ZIP32 4 GiB limit") from exc
     finally:
         if tmp_zip_path.exists():
             try:
@@ -757,6 +777,18 @@ def export_song_pack(
 
 
 BUNDLE_SCHEMA_VERSION = 1
+MAX_SINGLE_PACK_BYTES = int(3.5 * 1024 * 1024 * 1024)
+MAX_SINGLE_PACK_FILES = 65000
+
+
+def _safe_sort_ts(val: object, fallback: float) -> float:
+    if val is None:
+        return fallback
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if math.isfinite(parsed) else fallback
 MAX_BUNDLE_SONGS = 50
 MAX_BUNDLE_BYTES = int(3.5 * 1024 * 1024 * 1024)
 DEFAULT_PREWARM_OPTIONS: dict[str, bool] = {

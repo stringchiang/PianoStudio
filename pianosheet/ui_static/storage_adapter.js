@@ -160,9 +160,38 @@
     return baseUrl || null;
   }
 
+  var MAX_SINGLE_PACK_ZIP_BYTES = 512 * 1024 * 1024;
+  var MAX_UNZIP_TOTAL_BYTES = 1024 * 1024 * 1024;
+  var MAX_ZIP_ENTRIES = 500;
+  var MAX_ZIP_COMPRESSION_RATIO = 100;
+  var MAX_BUNDLE_ITEMS = 50;
+
+  function _sanitizeSectionMeta(copy) {
+    var zeroDefaultNums = ["violations_count", "vocal_octave_shift", "n_slash_chords"];
+    var nullDefaultNums = ["notes_lh", "notes_rh", "rms_ratio", "bpm", "transpose_semitones", "pdf_pages", "leadsheet_pages"];
+    zeroDefaultNums.forEach(function (k) {
+      if (copy[k] !== undefined && copy[k] !== null) {
+        var n = Number(copy[k]);
+        copy[k] = Number.isFinite(n) ? n : 0;
+      }
+    });
+    nullDefaultNums.forEach(function (k) {
+      if (copy[k] !== undefined && copy[k] !== null) {
+        var n = Number(copy[k]);
+        copy[k] = Number.isFinite(n) ? n : null;
+      }
+    });
+    ["key", "meter", "title"].forEach(function (k) {
+      if (copy[k] !== undefined && copy[k] !== null) {
+        copy[k] = String(copy[k]);
+      }
+    });
+    return copy;
+  }
+
   function _mapSectionWithUrls(section, urlForRelPath) {
     if (!section || typeof section !== "object") return null;
-    var copy = Object.assign({}, section);
+    var copy = _sanitizeSectionMeta(Object.assign({}, section));
     var urls = {};
     if (section.files && typeof section.files === "object") {
       var keys = Object.keys(section.files);
@@ -508,13 +537,59 @@
         reject(new Error("缺少解壓縮元件（fflate），請重新整理頁面。"));
         return;
       }
-      root.fflate.unzip(uint8, function (err, data) {
-        if (err) {
-          reject(new Error("曲包檔案損毀或無法解壓縮。"));
-          return;
+      var entryCount = 0;
+      var totalUncompressed = 0;
+      var limitErr = null;
+      root.fflate.unzip(
+        uint8,
+        {
+          filter: function (file) {
+            if (limitErr) return false;
+            entryCount += 1;
+            if (entryCount > MAX_ZIP_ENTRIES) {
+              limitErr = new Error("曲包檔案數量超過安全上限。");
+              return false;
+            }
+            var origSize = Number(file && file.originalSize) || 0;
+            var compSize = Number(file && file.size) || 0;
+            if (origSize > 1024 * 1024 && (compSize === 0 || origSize / compSize > MAX_ZIP_COMPRESSION_RATIO)) {
+              limitErr = new Error("曲包壓縮比率異常，已拒絕解壓。");
+              return false;
+            }
+            totalUncompressed += origSize;
+            if (totalUncompressed > MAX_UNZIP_TOTAL_BYTES) {
+              limitErr = new Error("曲包解壓後總大小超過安全上限。");
+              return false;
+            }
+            return true;
+          },
+        },
+        function (err, data) {
+          if (limitErr) {
+            reject(limitErr);
+            return;
+          }
+          if (err) {
+            reject(new Error("曲包檔案損毀或無法解壓縮。"));
+            return;
+          }
+          var out = data || {};
+          var keys = Object.keys(out);
+          if (keys.length > MAX_ZIP_ENTRIES) {
+            reject(new Error("曲包檔案數量超過安全上限。"));
+            return;
+          }
+          var actualBytes = 0;
+          for (var i = 0; i < keys.length; i++) {
+            actualBytes += (out[keys[i]] && out[keys[i]].byteLength) || 0;
+            if (actualBytes > MAX_UNZIP_TOTAL_BYTES) {
+              reject(new Error("曲包解壓後總大小超過安全上限。"));
+              return;
+            }
+          }
+          resolve(out);
         }
-        resolve(data || {});
-      });
+      );
     });
   }
 
@@ -531,6 +606,9 @@
 
     if (!file || typeof file.arrayBuffer !== "function") {
       return Promise.reject(new Error("請選擇有效的 .pianosheet.zip 曲包檔案。"));
+    }
+    if ((Number(file.size) || 0) > MAX_SINGLE_PACK_ZIP_BYTES) {
+      return Promise.reject(new Error("曲包檔案超過單檔大小上限。"));
     }
 
     onProgress("讀取曲包檔案…", 10);
@@ -744,6 +822,9 @@
     var eocd = parseEocd32(new Uint8Array(tailBuf), fileSize);
     var cdBuf = await blob.slice(eocd.cdOffset, eocd.cdOffset + eocd.cdSize).arrayBuffer();
     var entries = parseCentralDirectory32(new Uint8Array(cdBuf), eocd.entryCount);
+    if (entries.length > MAX_ZIP_ENTRIES) {
+      throw new Error("曲包檔案數量超過安全上限。");
+    }
 
     var bmEntry = null;
     for (var k = 0; k < entries.length; k++) {
@@ -753,6 +834,19 @@
       }
     }
     if (!bmEntry) {
+      var totalUncomp = 0;
+      for (var u = 0; u < entries.length; u++) {
+        var ent = entries[u];
+        var origSz = Number(ent.uncompressedSize) || 0;
+        var compSz = Number(ent.compressedSize) || 0;
+        if (origSz > 1024 * 1024 && (compSz === 0 || origSz / compSz > MAX_ZIP_COMPRESSION_RATIO)) {
+          throw new Error("曲包壓縮比率異常，已拒絕匯入。");
+        }
+        totalUncomp += origSz;
+        if (totalUncomp > MAX_UNZIP_TOTAL_BYTES) {
+          throw new Error("曲包解壓後總大小超過安全上限。");
+        }
+      }
       var hasSingleManifest = entries.some(function (entry) {
         return entry.name === "manifest.json";
       });
@@ -775,6 +869,9 @@
       !Array.isArray(manifest.songs)
     ) {
       throw new Error("合輯 manifest 格式無效。");
+    }
+    if (manifest.songs.length > MAX_BUNDLE_ITEMS) {
+      throw new Error("合輯曲目數量超過上限。");
     }
     var entryMap = Object.create(null);
     entries.forEach(function (entry) {

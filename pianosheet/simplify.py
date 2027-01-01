@@ -654,10 +654,11 @@ def resolve_song_sources(
 ) -> dict:
     """Resolve raw_transkun.mid, ss2_dir, stage0_json, and original audio_path deterministically."""
     import json
-    from pianosheet.common import REPO_ROOT
+    from pianosheet.common import REPO_ROOT, safe_song_dir, validate_song_id
 
-    ta_dir = results_root / "v2-track-a" / song_id
-    tb_dir = results_root / "v2-track-b" / song_id
+    validate_song_id(song_id)
+    ta_dir = safe_song_dir(results_root / "v2-track-a", song_id)
+    tb_dir = safe_song_dir(results_root / "v2-track-b", song_id)
     raw_mid = ta_dir / "raw_transkun.mid"
     ta_report = ta_dir / "report.json"
     tb_report = tb_dir / "report.json"
@@ -817,7 +818,7 @@ def generate_variant(
     import json
     import tempfile
     from pianosheet.audio_render import build_sync_map, render_compare_wav, render_pdf, render_wav
-    from pianosheet.common import REPO_ROOT, PianoSheetError
+    from pianosheet.common import REPO_ROOT, PianoSheetError, safe_song_dir, validate_song_id
     from pianosheet.engrave import (
         build_piano_solo_score,
         build_synced_playback_score,
@@ -836,8 +837,10 @@ def generate_variant(
         raise PianoSheetError(f"Unsupported key_mode: {key_mode!r} (expected 'original' or 'c_am')")
 
     use_fingering = default_fingering_for_profile(profile) if fingering is None else bool(fingering)
+    validate_song_id(song_id)
     r_root = (results_root or (REPO_ROOT / "results")).resolve()
     v_base = (out_dir or (r_root / "v2-variants")).resolve()
+    song_var_root = safe_song_dir(v_base, song_id)
     variant_key = make_variant_key(profile, key_mode, use_fingering)
 
     srcs = resolve_song_sources(song_id, r_root, audio_path=audio_path, ss2_dir=ss2_dir, stage0_json=stage0_json)
@@ -856,7 +859,9 @@ def generate_variant(
         rep["out_dir"] = str(srcs["ta_dir"])
         return rep
 
-    var_dir = v_base / song_id / variant_key
+    var_dir = song_var_root / variant_key
+    if not var_dir.resolve().is_relative_to(v_base):
+        raise PianoSheetError(f"variant path escapes output directory: {variant_key!r}")
     rep_file = var_dir / "report.json"
     pdf_file = var_dir / f"{song_id}.piano.pdf"
     wav_file = var_dir / f"{song_id}.piano.wav"
@@ -1159,7 +1164,9 @@ def generate_variant(
     import shutil
     import uuid
 
-    staging_dir = v_base / song_id / f".{variant_key}.staging.{uuid.uuid4().hex[:8]}"
+    staging_dir = song_var_root / f".{variant_key}.staging.{uuid.uuid4().hex[:8]}"
+    if not staging_dir.resolve().is_relative_to(v_base):
+        raise PianoSheetError(f"staging path escapes output directory: {variant_key!r}")
     staging_dir.mkdir(parents=True, exist_ok=True)
     solo_metrics_doc: dict | None = None
 
@@ -1343,7 +1350,7 @@ def generate_variant(
 def main(argv: list[str] | None = None) -> int:
     import argparse
     import sys
-    from pianosheet.common import REPO_ROOT, PianoSheetError
+    from pianosheet.common import REPO_ROOT, PianoSheetError, safe_song_dir, validate_song_id
 
     parser = argparse.ArgumentParser(
         description="PianoSheet Beginner Simplification, White-Key Transposition & Fingering CLI"

@@ -226,6 +226,22 @@ def _page_url(token: str, suffix: str = "") -> str:
     return f"/s/{token}{suffix}"
 
 
+DEFAULT_PWA_RETURN_URL = "https://stringchiang.github.io/PianoStudio/"
+
+
+def _sanitize_return_url(raw: str | None) -> str:
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        if trimmed:
+            try:
+                parsed = urllib.parse.urlparse(trimmed)
+                if parsed.scheme in {"http", "https"} and parsed.netloc:
+                    return trimmed
+            except ValueError:
+                pass
+    return DEFAULT_PWA_RETURN_URL
+
+
 def _mobile_page(
     token: str,
     *,
@@ -235,25 +251,72 @@ def _mobile_page(
     song_ids: list[str],
     titles: dict[str, str],
     total_bytes: int,
+    ready_song_ids: list[str] | None = None,
+    return_url: str | None = None,
 ) -> str:
     title = "PianoStudio 曲包分享"
+    safe_return = html.escape(_sanitize_return_url(return_url), quote=True)
+    ready_ids = list(ready_song_ids or [])
 
     if status == "preparing":
+        n_total = max(1, len(song_ids))
+        n_done = len(ready_ids)
+        pct = min(99, int(round((n_done / n_total) * 100)))
+        ready_items = []
+        for sid in ready_ids:
+            stitle = html.escape(titles.get(sid, sid))
+            enc = urllib.parse.quote(sid, safe="")
+            shref = html.escape(_page_url(token, f"/song/{enc}.pianosheet.zip"), quote=True)
+            ready_items.append(f'<li><a href="{shref}">⬇ {stitle}</a></li>')
+        ready_block = (
+            f'<div id="ready-list-wrap" class="ready-list">'
+            f'<p class="size">以下曲目已就緒，可先單首下載（無須等全部完成）：</p>'
+            f'<ul id="ready-list">{"".join(ready_items)}</ul></div>'
+            if ready_items
+            else '<div id="ready-list-wrap" class="ready-list" style="display:none">'
+            '<p class="size">以下曲目已就緒，可先單首下載（無須等全部完成）：</p>'
+            '<ul id="ready-list"></ul></div>'
+        )
         state = f"""
-<h1>正在準備曲包</h1>
+<h1>正在準備曲包（<span id="done-count">{n_done}</span> / {len(song_ids)} 首）</h1>
+<div class="bar-wrap"><div id="bar-fill" class="bar-fill" style="width:{pct}%"></div></div>
 <p class="progress">{html.escape(progress or '準備打包中...')}</p>
-<p>請保持此頁面開啟，準備完成後會自動顯示下載按鈕。</p>
+<p class="size">首次打包較多難度或自動移調時會較久，完成後會自動快取，下次只需幾秒。</p>
 <div class="spinner" aria-hidden="true"></div>
+{ready_block}
 <script>
 (() => {{
   const url = {json.dumps(_page_url(token, '/status'), ensure_ascii=False)};
   const progress = document.querySelector('.progress');
+  const doneEl = document.getElementById('done-count');
+  const barEl = document.getElementById('bar-fill');
+  const wrapEl = document.getElementById('ready-list-wrap');
+  const listEl = document.getElementById('ready-list');
+  const total = {n_total};
   window.setInterval(async () => {{
     try {{
       const response = await fetch(url, {{cache: 'no-store'}});
       if (!response.ok) return;
       const data = await response.json();
       if (data.progress) progress.textContent = data.progress;
+      if (typeof data.ready_count === 'number') {{
+        if (doneEl) doneEl.textContent = String(data.ready_count);
+        if (barEl) barEl.style.width = Math.min(99, Math.round((data.ready_count / total) * 100)) + '%';
+      }}
+      if (Array.isArray(data.ready_songs) && listEl && wrapEl) {{
+        if (data.ready_songs.length > 0) {{
+          wrapEl.style.display = '';
+          listEl.innerHTML = '';
+          for (const item of data.ready_songs) {{
+            const li = document.createElement('li');
+            const a = document.createElement('a');
+            a.href = item.url;
+            a.textContent = '⬇ ' + item.title;
+            li.appendChild(a);
+            listEl.appendChild(li);
+          }}
+        }}
+      }}
       if (data.status !== 'preparing') window.location.reload();
     }} catch (_) {{}}
   }}, 1500);
@@ -288,17 +351,33 @@ def _mobile_page(
 <h1>曲包已準備完成</h1>
 <p>共 {len(song_ids)} 首歌曲，可一次下載並匯入。</p>
 {size_text}
-<a class="download" href="{dl_href}">
+<a id="dl-main-btn" class="download" href="{dl_href}">
 ⬇ 一鍵下載曲包（{len(song_ids)} 首）</a>
+<p id="dl-feedback" class="progress" style="display:none">✅ 已開始下載！下載完成後請點下方「返回 PianoStudio 主畫面」→ 點「📥 匯入曲包」。</p>
+<a class="back-btn" href="{safe_return}">← 返回 PianoStudio 主畫面</a>
 <ol class="steps">
-<li>① 點擊上方按鈕下載至 iPad「檔案 → 下載項目」</li>
-<li>② 切回主畫面 PianoStudio 點「📥 匯入曲包」一次匯入全部歌曲</li>
+<li>① 點擊上方藍色按鈕下載至 iPad「檔案 → 下載項目」</li>
+<li>② 點「← 返回 PianoStudio 主畫面」後點「📥 匯入曲包」一次匯入全部歌曲</li>
 </ol>
 <p class="reminder">匯入完成後，可至 iPad「檔案 → 下載項目」刪除此壓縮檔以釋放空間</p>
-{individual}"""
+{individual}
+<script>
+(() => {{
+  const btn = document.getElementById('dl-main-btn');
+  const fb = document.getElementById('dl-feedback');
+  if (btn && fb) {{
+    btn.addEventListener('click', () => {{
+      fb.style.display = 'block';
+    }});
+  }}
+}})();
+</script>"""
     else:
         message = error or progress or "目前沒有可下載的曲包"
-        state = f"<h1>無法下載</h1><p>{html.escape(message)}</p>"
+        state = (
+            f"<h1>無法下載</h1><p>{html.escape(message)}</p>"
+            f'<a class="back-btn" href="{safe_return}">← 返回 PianoStudio 主畫面</a>'
+        )
 
     return f"""<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8">
@@ -309,27 +388,40 @@ def _mobile_page(
 *{{box-sizing:border-box}}
 body{{margin:0;background:#f4f6fa;color:#20242b;
 font:17px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang TC",sans-serif}}
-main{{max-width:580px;margin:0 auto;padding:34px 20px 48px}}
-.card{{background:#fff;border-radius:22px;padding:26px 22px;
+main{{max-width:580px;margin:0 auto;padding:20px 20px 48px}}
+.topbar{{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}}
+.top-back{{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:12px;
+background:#e8eefc;color:#1e40af;text-decoration:none;font-size:15px;font-weight:700}}
+.card{{background:#fff;border-radius:22px;padding:24px 22px;
 box-shadow:0 8px 32px #18345b12}}
-h1{{margin:0 0 14px;font-size:27px;line-height:1.35}}
+h1{{margin:0 0 14px;font-size:25px;line-height:1.35}}
 p{{margin:12px 0}}.progress{{color:#315efb;font-weight:600}}
 .size,.reminder,.song-id{{color:#69717e;font-size:14px}}
+.bar-wrap{{width:100%;height:10px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin:12px 0}}
+.bar-fill{{height:100%;background:#315efb;transition:width .35s ease}}
 .download{{display:flex;align-items:center;justify-content:center;
-min-height:62px;margin:24px 0;padding:14px 18px;border-radius:16px;
-background:#315efb;color:#fff;text-decoration:none;font-size:21px;
+min-height:60px;margin:20px 0 12px;padding:14px 18px;border-radius:16px;
+background:#315efb;color:#fff;text-decoration:none;font-size:20px;
 font-weight:800;text-align:center;box-shadow:0 5px 16px #315efb44}}
 .download:active{{transform:scale(.985);background:#2449ce}}
-.steps{{margin:22px 0;padding-left:0;list-style:none}}
-.steps li{{margin:12px 0}}.reminder{{padding:13px;background:#fff7df;
-border-radius:10px}}details{{margin-top:24px}}summary{{cursor:pointer;
-font-weight:700}}ul{{padding-left:22px}}li{{margin:12px 0}}
-li a{{color:#315efb;text-decoration:none;display:block}}
+.back-btn{{display:flex;align-items:center;justify-content:center;
+min-height:48px;margin:12px 0 20px;padding:12px 16px;border-radius:14px;
+background:#eef2ff;color:#1e3a8a;border:1px solid #c7d2fe;
+text-decoration:none;font-size:17px;font-weight:700;text-align:center}}
+.back-btn:active{{background:#dbeafe}}
+.ready-list{{margin-top:16px;padding-top:12px;border-top:1px solid #e5e7eb}}
+.steps{{margin:18px 0;padding-left:0;list-style:none}}
+.steps li{{margin:10px 0}}.reminder{{padding:13px;background:#fff7df;
+border-radius:10px}}details{{margin-top:20px}}summary{{cursor:pointer;
+font-weight:700}}ul{{padding-left:22px}}li{{margin:10px 0}}
+li a{{color:#315efb;text-decoration:none;display:block;font-weight:600}}
 .song-id{{display:block;word-break:break-all}}
-.spinner{{width:34px;height:34px;margin:28px auto;border:4px solid #dce3f5;
+.spinner{{width:32px;height:32px;margin:20px auto;border:4px solid #dce3f5;
 border-top-color:#315efb;border-radius:50%;animation:spin 1s linear infinite}}
 @keyframes spin{{to{{transform:rotate(360deg)}}}}
-</style></head><body><main><section class="card">{state}</section>
+</style></head><body><main>
+<div class="topbar"><a class="top-back" href="{safe_return}">← 返回 PianoStudio</a></div>
+<section class="card">{state}</section>
 </main></body></html>"""
 
 
@@ -379,6 +471,7 @@ class LanShareManager:
         self._total_bytes: int = 0
         self._expires_at: float | None = None
         self._active_downloads: int = 0
+        self._ready_song_ids: list[str] = []
         self._cancel_event = threading.Event()
         self._worker_thread = None
         self._gen = 0
@@ -487,6 +580,7 @@ class LanShareManager:
             self._token = secrets.token_urlsafe(16)
             self._song_ids = list(clean_ids)
             self._song_titles = {}
+            self._ready_song_ids = []
             self._options = opts
             self._status = "preparing"
             self._error = None
@@ -576,6 +670,11 @@ class LanShareManager:
                         "zip_path": Path(result["zip_path"]),
                     }
                 )
+                with self._lock:
+                    if self._gen == gen and not cancel_ev.is_set():
+                        if song_id not in self._ready_song_ids:
+                            self._ready_song_ids.append(song_id)
+                        self._progress = f"已完成 {len(self._ready_song_ids)}/{len(song_ids)} 首：{title}"
 
             if cancel_ev.is_set():
                 return
@@ -715,6 +814,7 @@ class LanShareManager:
         self._download_path = None
         self._download_name = None
         self._total_bytes = 0
+        self._ready_song_ids = []
         self._port = None
         to_delete = set(self._owned_bundles)
         if self._bundle_path is not None:
@@ -782,8 +882,17 @@ class LanShareManager:
             total_bytes = self._total_bytes
             song_ids = list(self._song_ids)
             titles = dict(self._song_titles)
+            ready_ids = list(self._ready_song_ids)
 
             if route == "status":
+                ready_songs = [
+                    {
+                        "id": sid,
+                        "title": titles.get(sid, sid),
+                        "url": _page_url(req_token, f"/song/{urllib.parse.quote(sid, safe='')}.pianosheet.zip"),
+                    }
+                    for sid in ready_ids
+                ]
                 resp = Response(
                     _json_bytes(
                         {
@@ -791,6 +900,8 @@ class LanShareManager:
                             "progress": progress,
                             "error": error,
                             "song_count": len(song_ids),
+                            "ready_count": len(ready_ids),
+                            "ready_songs": ready_songs,
                             "total_bytes": total_bytes,
                             "download_url": (
                                 _page_url(req_token, "/download")
@@ -813,18 +924,24 @@ class LanShareManager:
                     song_ids=song_ids,
                     titles=titles,
                     total_bytes=total_bytes,
+                    ready_song_ids=ready_ids,
+                    return_url=req.args.get("return"),
                 )
                 return _html_response(page)(environ, start_response)
 
-            if current_status != "ready":
-                return _error_html("曲包尚未準備完成或已過期，請稍後再試。")(environ, start_response)
-
             if song_id is not None:
+                song_is_ready = current_status == "ready" or (
+                    current_status == "preparing" and song_id in ready_ids
+                )
+                if not song_is_ready:
+                    return _error_html("此歌曲尚未打包完成，請稍候再試。")(environ, start_response)
                 if song_id not in song_ids or not _is_valid_segment(song_id):
                     return _error_html("找不到此歌曲。", "404 NOT FOUND")(environ, start_response)
                 file_path = pack_zip_path(song_id, self.results_root)
                 download_name = f"{song_id}.pianosheet.zip"
             else:
+                if current_status != "ready":
+                    return _error_html("曲包尚未準備完成或已過期，請稍後再試。")(environ, start_response)
                 file_path = self._download_path
                 download_name = self._download_name
 

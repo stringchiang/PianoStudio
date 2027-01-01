@@ -666,7 +666,7 @@ class SongPackTests(unittest.TestCase):
             self.assertIn(("accomp_novice", "c_am", True), targets_wk)
             self.assertIn(("accomp_beginner", "c_am", True), targets_wk)
 
-            # Case 2: Track A report exists, NO raw_transkun.mid, Track B ss2 exists -> fallback to solo_novice/solo_beginner
+            # Case 2: Track A report exists, NO raw_transkun.mid, Track B ss2 exists -> fallback to solo_novice
             ta_no_raw = root / "v2-track-a" / "tb_only_song"
             tb_only_ss2 = root / "v2-track-b" / "tb_only_song" / "ss2"
             ta_no_raw.mkdir(parents=True, exist_ok=True)
@@ -680,7 +680,6 @@ class SongPackTests(unittest.TestCase):
                 targets_fb,
                 [
                     ("solo_novice", "original", True),
-                    ("solo_beginner", "original", True),
                 ],
             )
 

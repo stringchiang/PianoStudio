@@ -847,21 +847,14 @@ def resolve_prewarm_targets(
 
         if opts["solo_simplified"]:
             add("solo_novice", "original", True)
-            add("solo_beginner", "original", True)
             if opts["white_key"]:
                 add("solo_novice", "c_am", True)
-                add("solo_beginner", "c_am", True)
 
     elif has_ss2:
         if opts["solo_simplified"] or opts["accomp_novice"]:
             add("solo_novice", "original", True)
             if opts["white_key"]:
                 add("solo_novice", "c_am", True)
-
-        if opts["solo_simplified"] or opts["accomp_beginner"]:
-            add("solo_beginner", "original", True)
-            if opts["white_key"]:
-                add("solo_beginner", "c_am", True)
 
     if has_raw_mid or has_ss2:
         for opt_key in ("solo_standard", "solo_concert"):
@@ -1029,10 +1022,16 @@ def prewarm_and_pack_song(
                 if (results_root / "v2-track-b" / song_id / f"{song_id}.leadsheet.musicxml").is_file():
                     candidates.append(("b_leadsheet", None, "b_leadsheet"))
 
+                selected_vkeys = {
+                    make_variant_key(profile, key_mode, fingering)
+                    for profile, key_mode, fingering in targets
+                }
                 variants_root = results_root / "v2-variants" / song_id
                 if variants_root.is_dir():
                     for vdir in sorted(variants_root.iterdir()):
                         if not vdir.is_dir():
+                            continue
+                        if selected_vkeys and vdir.name not in selected_vkeys:
                             continue
                         if (vdir / f"{song_id}.piano.musicxml").is_file():
                             candidates.append(("variant", vdir.name, f"variant_{vdir.name}"))

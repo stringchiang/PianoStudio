@@ -5194,9 +5194,20 @@
   function showScannedQrUrl(safeUrl) {
     stopQrCamera();
     qrViewfinder?.classList.add("hidden");
+    let openHref = safeUrl;
+    try {
+      const u = new URL(safeUrl);
+      if (u.pathname.startsWith("/s/") && !u.searchParams.has("return")) {
+        const ret = `${window.location.origin}${window.location.pathname}`;
+        if (ret.startsWith("http://") || ret.startsWith("https://")) {
+          u.searchParams.set("return", ret);
+          openHref = u.href;
+        }
+      }
+    } catch { /* ignore */ }
     if (qrScanStatus) qrScanStatus.textContent = "✅ 掃描成功！";
     if (qrScanUrlText) qrScanUrlText.textContent = safeUrl;
-    if (qrScanOpenLink) qrScanOpenLink.href = safeUrl;
+    if (qrScanOpenLink) qrScanOpenLink.href = openHref;
     qrScanResult?.classList.remove("hidden");
   }
 

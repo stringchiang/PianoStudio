@@ -686,6 +686,10 @@
       </div>
       <canvas id="qr-scan-canvas" hidden></canvas>
       <p id="qr-scan-status" class="muted small qr-scan-status">請將鏡頭對準電腦螢幕上的 PianoStudio QR 碼…</p>
+      <div class="modal-actions" style="justify-content:center;margin:6px 0 8px">
+        <button id="qr-photo-fallback-btn" type="button" class="btn btn-ghost small">📸 拍照／從相簿辨識 QR</button>
+        <input id="qr-photo-input" type="file" accept="image/*" capture="environment" hidden />
+      </div>
       <div id="qr-scan-result" class="qr-scan-result hidden">
         <div class="small muted">已掃描到下載連結：</div>
         <div id="qr-scan-url-text" class="mono small qr-scan-url-text"></div>

@@ -5172,6 +5172,8 @@
   const qrScanUrlText = document.getElementById("qr-scan-url-text");
   const qrScanOpenLink = document.getElementById("qr-scan-open-link");
   const qrScanRetryBtn = document.getElementById("qr-scan-retry-btn");
+  const qrPhotoFallbackBtn = document.getElementById("qr-photo-fallback-btn");
+  const qrPhotoInput = document.getElementById("qr-photo-input");
 
   let qrStream = null;
   let qrRafId = null;
@@ -5187,6 +5189,15 @@
       if (u.protocol === "http:" || u.protocol === "https:") return u.href;
     } catch { /* ignore */ }
     return null;
+  }
+
+  function showScannedQrUrl(safeUrl) {
+    stopQrCamera();
+    qrViewfinder?.classList.add("hidden");
+    if (qrScanStatus) qrScanStatus.textContent = "✅ 掃描成功！";
+    if (qrScanUrlText) qrScanUrlText.textContent = safeUrl;
+    if (qrScanOpenLink) qrScanOpenLink.href = safeUrl;
+    qrScanResult?.classList.remove("hidden");
   }
 
   function stopQrCamera() {
@@ -5226,15 +5237,23 @@
       return;
     }
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-      if (qrScanStatus) qrScanStatus.textContent = "此瀏覽器不支援網頁相機，請直接使用 iPad 內建相機掃描 QR 碼。";
+      if (qrScanStatus) qrScanStatus.textContent = "此瀏覽器不支援即時相機預覽，請點下方「📸 拍照／從相簿辨識 QR」。";
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
+      qrScanVideo.setAttribute("playsinline", "");
+      qrScanVideo.setAttribute("webkit-playsinline", "");
+      qrScanVideo.muted = true;
+      let stream = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" } },
+          audio: false,
+        });
+      } catch (_firstErr) {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
       if (myGen !== qrScanGen) {
         for (const tr of stream.getTracks()) tr.stop();
         return;
@@ -5261,12 +5280,7 @@
           if (decoded && decoded.data) {
             const safeUrl = parseSafeQrHttpUrl(decoded.data);
             if (safeUrl) {
-              stopQrCamera();
-              qrViewfinder?.classList.add("hidden");
-              if (qrScanStatus) qrScanStatus.textContent = "✅ 掃描成功！";
-              if (qrScanUrlText) qrScanUrlText.textContent = safeUrl;
-              if (qrScanOpenLink) qrScanOpenLink.href = safeUrl;
-              qrScanResult?.classList.remove("hidden");
+              showScannedQrUrl(safeUrl);
               return;
             }
             if (qrScanStatus) qrScanStatus.textContent = "掃描到的不是有效網址，請繼續對準 PianoStudio QR 碼…";
@@ -5279,11 +5293,51 @@
       if (myGen !== qrScanGen) return;
       const msg =
         err?.name === "NotAllowedError"
-          ? "未取得相機權限：請在 iPad「設定 → Safari → 相機」允許權限，或改用系統相機掃描。"
-          : `無法開啟相機（${err?.message || err?.name || "未知錯誤"}），請改用系統相機掃描。`;
+          ? "未取得即時相機權限：可點下方「📸 拍照／從相簿辨識 QR」，或至 iPad 設定允許相機。"
+          : `無法開啟即時相機（${err?.message || err?.name || "未知錯誤"}），請點下方「📸 拍照／從相簿辨識 QR」。`;
       if (qrScanStatus) qrScanStatus.textContent = msg;
     }
   }
+
+  qrPhotoFallbackBtn?.addEventListener("click", () => {
+    qrPhotoInput?.click();
+  });
+  qrPhotoInput?.addEventListener("change", () => {
+    const file = qrPhotoInput.files?.[0];
+    qrPhotoInput.value = "";
+    if (!file || !qrScanCanvas || typeof window.jsQR !== "function") return;
+    if (qrScanStatus) qrScanStatus.textContent = "正在辨識照片中的 QR 碼…";
+    const objUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, 1024 / Math.max(1, img.naturalWidth || img.width));
+        const cw = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+        const ch = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+        qrScanCanvas.width = cw;
+        qrScanCanvas.height = ch;
+        const ctx2d = qrScanCanvas.getContext("2d", { willReadFrequently: true });
+        ctx2d.drawImage(img, 0, 0, cw, ch);
+        const imgData = ctx2d.getImageData(0, 0, cw, ch);
+        const decoded = window.jsQR(imgData.data, cw, ch, { inversionAttempts: "attemptBoth" });
+        const safeUrl = decoded && decoded.data ? parseSafeQrHttpUrl(decoded.data) : null;
+        if (safeUrl) {
+          showScannedQrUrl(safeUrl);
+        } else {
+          if (qrScanStatus) qrScanStatus.textContent = "照片中未辨識到有效 QR 碼網址，請對準重拍一次。";
+        }
+      } catch (err) {
+        if (qrScanStatus) qrScanStatus.textContent = `辨識失敗：${err?.message || err}`;
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      if (qrScanStatus) qrScanStatus.textContent = "無法讀取該照片，請重試。";
+    };
+    img.src = objUrl;
+  });
 
   scanQrPackBtn?.addEventListener("click", startQrScanner);
   emptyScanQrBtn?.addEventListener("click", startQrScanner);

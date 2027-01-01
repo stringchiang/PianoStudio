@@ -37,11 +37,11 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(
-    caches.match(req).then((cached) => {
+    caches.match(req, { ignoreSearch: true }).then((cached) => {
       if (cached) return cached;
       return fetch(req).catch(() => {
         if (req.mode === "navigate") {
-          return caches.match("./index.html");
+          return caches.match("./index.html", { ignoreSearch: true });
         }
         return Response.error();
       });

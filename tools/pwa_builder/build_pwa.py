@@ -260,7 +260,20 @@ def build_pwa(out_dir: Path, *, force: bool = False) -> str:
         icon_img = generate_piano_icon(size)
         icon_img.save(icons_dir / f"icon-{size}.png", format="PNG")
 
-    # Hash all sorted files excluding sw.js
+    # Compute asset hash first to cache-bust local JS/CSS references in index.html
+    # so Safari HTTP cache can never pair a freshly fetched index.html with a stale app.js.
+    asset_hash = compute_build_hash(iter_output_files(out_dir), out_dir)
+    index_out = out_dir / "index.html"
+    if index_out.is_file():
+        idx_html = index_out.read_text(encoding="utf-8")
+        idx_html = re.sub(
+            r'((?:src|href)="\./[^"#?]+\.(?:js|css))"',
+            rf'\1?v={asset_hash}"',
+            idx_html,
+        )
+        index_out.write_text(idx_html, encoding="utf-8", newline="\n")
+
+    # Hash all final sorted files excluding sw.js for exact CACHE_NAME verification
     all_files = iter_output_files(out_dir)
     build_hash = compute_build_hash(all_files, out_dir)
     cache_name = f"pianostudio-pwa-{build_hash}"

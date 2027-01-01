@@ -5159,6 +5159,146 @@
     getAudioCtxCurrentTime: () => (audioCtx ? audioCtx.currentTime : 0),
   };
 
+  // ---- PWA Camera QR Scanner (Option A: scan LAN share QR -> open download page) ----
+  const scanQrPackBtn = document.getElementById("scan-qr-pack-btn");
+  const emptyScanQrBtn = document.getElementById("empty-scan-qr-btn");
+  const qrScanModal = document.getElementById("qr-scan-modal");
+  const qrScanCloseBtn = document.getElementById("qr-scan-close-btn");
+  const qrScanVideo = document.getElementById("qr-scan-video");
+  const qrScanCanvas = document.getElementById("qr-scan-canvas");
+  const qrViewfinder = document.getElementById("qr-viewfinder");
+  const qrScanStatus = document.getElementById("qr-scan-status");
+  const qrScanResult = document.getElementById("qr-scan-result");
+  const qrScanUrlText = document.getElementById("qr-scan-url-text");
+  const qrScanOpenLink = document.getElementById("qr-scan-open-link");
+  const qrScanRetryBtn = document.getElementById("qr-scan-retry-btn");
+
+  let qrStream = null;
+  let qrRafId = null;
+  let qrLastDecodeMs = 0;
+  let qrScanGen = 0;
+
+  function parseSafeQrHttpUrl(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  function stopQrCamera() {
+    qrScanGen += 1;
+    if (qrRafId !== null) {
+      cancelAnimationFrame(qrRafId);
+      qrRafId = null;
+    }
+    if (qrStream) {
+      try {
+        for (const tr of qrStream.getTracks()) tr.stop();
+      } catch { /* ignore */ }
+      qrStream = null;
+    }
+    if (qrScanVideo) {
+      try { qrScanVideo.pause(); } catch { /* ignore */ }
+      qrScanVideo.srcObject = null;
+    }
+  }
+
+  function closeQrScanModal() {
+    stopQrCamera();
+    qrScanModal?.classList.add("hidden");
+  }
+
+  async function startQrScanner() {
+    if (!qrScanModal || !qrScanVideo || !qrScanCanvas) return;
+    stopQrCamera();
+    const myGen = qrScanGen;
+    qrScanModal.classList.remove("hidden");
+    qrViewfinder?.classList.remove("hidden");
+    qrScanResult?.classList.add("hidden");
+    if (qrScanStatus) qrScanStatus.textContent = "正在開啟相機…";
+
+    if (typeof window.jsQR !== "function") {
+      if (qrScanStatus) qrScanStatus.textContent = "QR 解碼模組尚未載入，請重新整理後再試。";
+      return;
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+      if (qrScanStatus) qrScanStatus.textContent = "此瀏覽器不支援網頁相機，請直接使用 iPad 內建相機掃描 QR 碼。";
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+        audio: false,
+      });
+      if (myGen !== qrScanGen) {
+        for (const tr of stream.getTracks()) tr.stop();
+        return;
+      }
+      qrStream = stream;
+      qrScanVideo.srcObject = stream;
+      await qrScanVideo.play();
+      if (myGen !== qrScanGen) return;
+      if (qrScanStatus) qrScanStatus.textContent = "請將鏡頭對準電腦螢幕上的 PianoStudio QR 碼…";
+
+      const ctx2d = qrScanCanvas.getContext("2d", { willReadFrequently: true });
+      const tick = (now) => {
+        if (myGen !== qrScanGen || !qrStream) return;
+        if (now - qrLastDecodeMs >= 150 && qrScanVideo.readyState >= 2 && qrScanVideo.videoWidth > 0) {
+          qrLastDecodeMs = now;
+          const scale = Math.min(1, 640 / qrScanVideo.videoWidth);
+          const cw = Math.max(1, Math.round(qrScanVideo.videoWidth * scale));
+          const ch = Math.max(1, Math.round(qrScanVideo.videoHeight * scale));
+          if (qrScanCanvas.width !== cw) qrScanCanvas.width = cw;
+          if (qrScanCanvas.height !== ch) qrScanCanvas.height = ch;
+          ctx2d.drawImage(qrScanVideo, 0, 0, cw, ch);
+          const imgData = ctx2d.getImageData(0, 0, cw, ch);
+          const decoded = window.jsQR(imgData.data, cw, ch, { inversionAttempts: "dontInvert" });
+          if (decoded && decoded.data) {
+            const safeUrl = parseSafeQrHttpUrl(decoded.data);
+            if (safeUrl) {
+              stopQrCamera();
+              qrViewfinder?.classList.add("hidden");
+              if (qrScanStatus) qrScanStatus.textContent = "✅ 掃描成功！";
+              if (qrScanUrlText) qrScanUrlText.textContent = safeUrl;
+              if (qrScanOpenLink) qrScanOpenLink.href = safeUrl;
+              qrScanResult?.classList.remove("hidden");
+              return;
+            }
+            if (qrScanStatus) qrScanStatus.textContent = "掃描到的不是有效網址，請繼續對準 PianoStudio QR 碼…";
+          }
+        }
+        qrRafId = requestAnimationFrame(tick);
+      };
+      qrRafId = requestAnimationFrame(tick);
+    } catch (err) {
+      if (myGen !== qrScanGen) return;
+      const msg =
+        err?.name === "NotAllowedError"
+          ? "未取得相機權限：請在 iPad「設定 → Safari → 相機」允許權限，或改用系統相機掃描。"
+          : `無法開啟相機（${err?.message || err?.name || "未知錯誤"}），請改用系統相機掃描。`;
+      if (qrScanStatus) qrScanStatus.textContent = msg;
+    }
+  }
+
+  scanQrPackBtn?.addEventListener("click", startQrScanner);
+  emptyScanQrBtn?.addEventListener("click", startQrScanner);
+  qrScanCloseBtn?.addEventListener("click", closeQrScanModal);
+  qrScanRetryBtn?.addEventListener("click", startQrScanner);
+  qrScanModal?.addEventListener("click", (e) => {
+    if (e.target === qrScanModal) closeQrScanModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && qrScanModal && !qrScanModal.classList.contains("hidden")) {
+      closeQrScanModal();
+    }
+  });
+  window.addEventListener("pagehide", stopQrCamera);
+
   refreshBtn?.addEventListener("click", loadSongs);
   loadSongs();
   if (!OFFLINE_PWA) {

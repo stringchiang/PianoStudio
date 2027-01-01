@@ -72,12 +72,14 @@ STATIC_ALLOWED_FILES = frozenset({
     "opensheetmusicdisplay.min.js",
     "storage_adapter.js",
     "vendor/fflate.min.js",
+    "vendor/jsQR.min.js",
     "samples/piano/manifest.json",
     "samples/piano/piano_bank.bin",
 })
 _STATIC_IMMUTABLE_FILES = frozenset({
     "opensheetmusicdisplay.min.js",
     "vendor/fflate.min.js",
+    "vendor/jsQR.min.js",
     "samples/piano/manifest.json",
     "samples/piano/piano_bank.bin",
 })

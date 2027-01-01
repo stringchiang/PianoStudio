@@ -2056,8 +2056,19 @@ def _test_26_jianpu_and_leadsheet_rename() -> str:
                 assert sym in jp_js, f"jianpu_renderer.js missing symbol: {sym}"
 
             html = c.get("/").data.decode("utf-8")
-            for marker in ("mode-jianpu-btn", "jianpu-container", "jianpu-system-select", "jianpu-print-btn"):
-                assert marker in html, f"index.html missing Jianpu marker: {marker}"
+            for marker in (
+                "mode-jianpu-btn",
+                "jianpu-container",
+                "jianpu-system-select",
+                "jianpu-print-btn",
+                "scan-qr-pack-btn",
+                "qr-scan-modal",
+                "vendor/jsQR.min.js",
+            ):
+                assert marker in html, f"index.html missing Jianpu/QR marker: {marker}"
+            r_qr = c.get("/static/vendor/jsQR.min.js")
+            assert r_qr.status_code == 200, f"/static/vendor/jsQR.min.js returned {r_qr.status_code}"
+            assert b"/static/" not in r_qr.data, "Forbidden '/static/' literal in jsQR.min.js"
             idx_jp = html.find("/static/jianpu_renderer.js")
             idx_app = html.find("/static/app.js")
             assert 0 <= idx_jp < idx_app, "jianpu_renderer.js must be loaded before app.js"

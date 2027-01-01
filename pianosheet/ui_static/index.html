@@ -27,6 +27,9 @@
         <button id="import-pack-btn" class="btn btn-primary small pwa-only" type="button">
           📥 匯入曲包
         </button>
+        <button id="scan-qr-pack-btn" class="btn btn-ghost small pwa-only" type="button" title="開啟相機掃描電腦端的 QR 碼下載曲包">
+          📷 掃描 QR
+        </button>
         <input id="pack-file-input" type="file" accept=".zip,.pianosheet,application/zip,application/octet-stream" multiple hidden />
         <button id="toggle-upload-btn" class="btn btn-ghost small" type="button">
           ➕ 轉新歌 / YouTube ▾
@@ -246,7 +249,10 @@
       </div>
       <div class="pwa-only">
         <p>離線曲庫目前沒有歌曲。請先匯入由電腦版 PianoStudio 匯出的 <code class="mono">.pianosheet.zip</code> 曲包。</p>
-        <button id="empty-import-pack-btn" type="button" class="btn btn-primary" style="margin-top:12px">📥 匯入曲包</button>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px">
+          <button id="empty-import-pack-btn" type="button" class="btn btn-primary">📥 匯入曲包</button>
+          <button id="empty-scan-qr-btn" type="button" class="btn btn-ghost">📷 掃描 QR 下載</button>
+        </div>
       </div>
     </section>
 
@@ -667,6 +673,31 @@
     <div class="muted small lyric-pop-hint">Enter 儲存 · Tab 下一個 · Shift+Tab 上一個 · Esc 取消</div>
   </div>
 
+  <!-- PWA Camera QR Scanner Modal -->
+  <div id="qr-scan-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="掃描 QR 碼下載曲包">
+    <div class="modal-card qr-scan-card">
+      <div class="lan-modal-head">
+        <h3>📷 掃描電腦端 QR 碼</h3>
+        <button id="qr-scan-close-btn" type="button" class="btn btn-ghost small">✕ 關閉</button>
+      </div>
+      <div id="qr-viewfinder" class="qr-viewfinder">
+        <video id="qr-scan-video" playsinline muted autoplay></video>
+        <div class="qr-reticle" aria-hidden="true"></div>
+      </div>
+      <canvas id="qr-scan-canvas" hidden></canvas>
+      <p id="qr-scan-status" class="muted small qr-scan-status">請將鏡頭對準電腦螢幕上的 PianoStudio QR 碼…</p>
+      <div id="qr-scan-result" class="qr-scan-result hidden">
+        <div class="small muted">已掃描到下載連結：</div>
+        <div id="qr-scan-url-text" class="mono small qr-scan-url-text"></div>
+        <div class="modal-actions">
+          <button id="qr-scan-retry-btn" type="button" class="btn btn-ghost small">🔄 重新掃描</button>
+          <a id="qr-scan-open-link" class="btn btn-primary small" href="#" target="_blank" rel="noopener">⬇ 開啟下載頁</a>
+        </div>
+        <p class="muted small" style="margin:6px 0 0">下載 <code class="mono">.pianosheet.zip</code> 後，回到本頁點「📥 匯入曲包」選檔即可。</p>
+      </div>
+    </div>
+  </div>
+
   <!-- Non-blocking Lyrics Toast -->
   <div id="lyrics-toast" class="lyrics-toast hidden"></div>
 
@@ -675,6 +706,7 @@
 
   <script src="/static/opensheetmusicdisplay.min.js"></script>
   <script src="/static/vendor/fflate.min.js"></script>
+  <script src="/static/vendor/jsQR.min.js"></script>
   <script src="/static/storage_adapter.js"></script>
   <script src="/static/piano_roll.js"></script>
   <script src="/static/jianpu_renderer.js"></script>
